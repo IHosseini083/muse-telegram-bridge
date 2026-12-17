@@ -13,7 +13,7 @@ import os
 import sys
 import threading
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 if sys.platform != "win32":
@@ -39,10 +39,8 @@ def set_private_mode(path: Path, mode: int) -> None:
     """Best-effort chmod to restrict permissions on POSIX systems."""
     if os.name != "posix":
         return
-    try:
+    with suppress(OSError):
         os.chmod(path, mode)
-    except OSError:
-        pass
 
 
 def ensure_private_dir(path: Path) -> None:
@@ -71,7 +69,5 @@ def file_lock(lock_path: Path) -> Iterator[None]:
                 yield
             finally:
                 handle.seek(0)
-                try:
+                with suppress(OSError):
                     msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-                except OSError:
-                    pass

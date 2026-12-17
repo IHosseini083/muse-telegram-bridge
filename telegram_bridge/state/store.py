@@ -9,6 +9,7 @@ Concurrency ownership:
 
 from __future__ import annotations
 
+import contextlib
 import gzip
 import json
 import logging
@@ -191,7 +192,7 @@ class StateStore:
         gzip_archive: bool = False,
         lock_path: Path | None = None,
     ) -> int:
-        """Trim a JSONL file under its lock (with 1.2x hysteresis) without losing concurrent appends."""
+        """Trim a JSONL file under its lock (1.2x hysteresis) without losing concurrent appends."""
         if not path.exists():
             return 0
         threshold = int(cap * self.config.timing.rotate_hysteresis)
@@ -312,13 +313,11 @@ class StateStore:
     def clear_pending(self, chat_id: int | str, message_id: int | str) -> None:
         """Remove a single task key from pending.json without clobbering concurrent tasks."""
         key = task_key(chat_id, message_id)
-        try:
+        with contextlib.suppress(OSError):
             self.update_dict(
                 self.paths.pending,
                 lambda cur: {k: v for k, v in cur.items() if k != key},
             )
-        except OSError:
-            pass
 
     def read_pending(self) -> dict[str, float]:
         """Return currently tracked active task keys."""
@@ -430,17 +429,23 @@ class StateStore:
                 log_event(_LOGGER, logging.WARNING, "rotate_failed", file=name, error=str(exc))
 
         self._prune_ttl_map(self.paths.cancel, self.config.timing.cancel_ttl_s, current_ts)
-        self._prune_ts_records(self.paths.suggestions, self.config.timing.suggestion_ttl_s, current_ts)
-        self._prune_ts_records(self.paths.photo_menu, self.config.timing.photo_menu_ttl_s, current_ts)
+        self._prune_ts_records(
+            self.paths.suggestions, self.config.timing.suggestion_ttl_s, current_ts
+        )
+        self._prune_ts_records(
+            self.paths.photo_menu, self.config.timing.photo_menu_ttl_s, current_ts
+        )
         self._prune_done_thinking(current_ts)
         self.prune_pending(current_ts)
-        self._prune_old_files(self.paths.exports_dir, self.config.timing.export_retention_s, current_ts)
+        self._prune_old_files(
+            self.paths.exports_dir, self.config.timing.export_retention_s, current_ts
+        )
         self._prune_temp_tg_files(current_ts)
 
     def _prune_ttl_map(self, path: Path, ttl: float, now: float) -> None:
         if not path.exists():
             return
-        try:
+        with contextlib.suppress(OSError):
             self.update_dict(
                 path,
                 lambda cur: {
@@ -449,13 +454,11 @@ class StateStore:
                     if isinstance(v, (int, float)) and now - float(v) < ttl
                 },
             )
-        except OSError:
-            pass
 
     def _prune_ts_records(self, path: Path, ttl: float, now: float) -> None:
         if not path.exists():
             return
-        try:
+        with contextlib.suppress(OSError):
             self.update_dict(
                 path,
                 lambda cur: {
@@ -464,14 +467,12 @@ class StateStore:
                     if isinstance(v, dict) and now - float(v.get("ts", 0)) < ttl
                 },
             )
-        except OSError:
-            pass
 
     def _prune_done_thinking(self, now: float) -> None:
         if not self.paths.thinking.exists():
             return
         retention = self.config.timing.thinking_done_retention_s
-        try:
+        with contextlib.suppress(OSError):
             self.update_dict(
                 self.paths.thinking,
                 lambda cur: {
@@ -481,8 +482,6 @@ class StateStore:
                     and (not v.get("done") or now - float(v.get("start", 0)) < retention)
                 },
             )
-        except OSError:
-            pass
 
     def _prune_old_files(self, directory: Path, max_age: float, now: float) -> None:
         if not directory.exists():
