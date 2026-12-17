@@ -1,0 +1,118 @@
+"""Atomic non-blocking approval workflow and session grant tracking."""
+
+from __future__ import annotations
+
+import time
+import uuid
+from typing import Any
+
+from telegram_bridge.config import BridgeConfig
+from telegram_bridge.state.store import StateStore
+
+
+class ApprovalService:
+    """Manages approval requests with TTL expiry and single-use atomic consumption."""
+
+    def __init__(self, config: BridgeConfig, store: StateStore) -> None:
+        self.config = config
+        self.store = store
+
+    def is_granted(self, category: str, now: float | None = None) -> bool:
+        """Return True if an active session grant exists for `category`."""
+        current_ts = now if now is not None else time.time()
+        grants = self.store.read_dict(self.store.paths.grants)
+        expires = grants.get(category)
+        return isinstance(expires, (int, float)) and float(expires) > current_ts
+
+    def clear_grants(self) -> None:
+        """Revoke all session grants (invoked on /new)."""
+        self.store.update_dict(self.store.paths.grants, lambda _cur: {})
+
+    def create(
+        self,
+        *,
+        chat_id: int | str,
+        reply_to: int | str | None,
+        title: str,
+        details: str,
+        plan: str,
+        category: str,
+        risk: str,
+        ttl: int | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Store a new pending approval record atomically."""
+        current_ts = now if now is not None else time.time()
+        effective_ttl = max(
+            1, ttl if ttl is not None else self.config.timing.approval_default_ttl_s
+        )
+        aid = uuid.uuid4().hex[:10]
+        rec: dict[str, Any] = {
+            "id": aid,
+            "title": title,
+            "details": details,
+            "plan": plan,
+            "category": category,
+            "risk": risk,
+            "expires": current_ts + effective_ttl,
+            "reply_to": reply_to,
+            "chat_id": chat_id,
+        }
+        self.store.update_dict(self.store.paths.approvals, lambda cur: {**cur, aid: rec})
+        return rec
+
+    def consume(
+        self,
+        aid: str,
+        decision: str,
+        now: float | None = None,
+    ) -> dict[str, Any] | None:
+        """Atomically pop a pending approval (preventing double-approval races).
+
+        Returns the record if valid and unexpired, or None otherwise.
+        When `decision == "session"`, records a 24h session grant for its category.
+        """
+        current_ts = now if now is not None else time.time()
+        popped: list[dict[str, Any] | None] = [None]
+
+        def _pop(cur: dict[str, Any]) -> dict[str, Any]:
+            rec = cur.get(aid)
+            if not isinstance(rec, dict):
+                return cur
+            out = {k: v for k, v in cur.items() if k != aid}
+            expires = rec.get("expires")
+            if isinstance(expires, (int, float)) and float(expires) >= current_ts:
+                popped[0] = rec
+            return out
+
+        self.store.update_dict(self.store.paths.approvals, _pop)
+        rec = popped[0]
+        if rec is None:
+            return None
+        if decision == "session":
+            category = str(rec.get("category") or "")
+            if category:
+                grant_until = current_ts + self.config.timing.session_grant_ttl_s
+                self.store.update_dict(
+                    self.store.paths.grants,
+                    lambda cur: {**cur, category: grant_until},
+                )
+        return rec
+
+    def expire(self, now: float | None = None) -> int:
+        """Atomically prune expired approval records without clobbering live ones."""
+        current_ts = now if now is not None else time.time()
+        removed = 0
+
+        def _prune(cur: dict[str, Any]) -> dict[str, Any]:
+            nonlocal removed
+            live: dict[str, Any] = {}
+            for k, v in cur.items():
+                if isinstance(v, dict) and float(v.get("expires", 0)) > current_ts:
+                    live[k] = v
+                else:
+                    removed += 1
+            return live
+
+        self.store.update_dict(self.store.paths.approvals, _prune)
+        return removed
