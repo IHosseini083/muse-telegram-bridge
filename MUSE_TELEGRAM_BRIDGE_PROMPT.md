@@ -235,7 +235,7 @@ get-me | delete-webhook | get-updates (FORBIDDEN while listener is running)
 * **Cancellation gate:** before sending/editing/uploading, check `state/cancel.json` for `f"{chat_id}:{task_id}"`; if cancelled, refuse send and print `{"ok": false, "cancelled": true}`.
 * **Private-chat topics (may vary):** resolve `message_thread_id` from `--thread`, `TG_THREAD`, or lookup in `threads.jsonl` (strictly for `OWNER_ID` private chat). Never inject private thread IDs into edits or group chats. If Telegram returns `"message thread not found"`, retry once in the main chat. `--thread 0` forces main chat.
 * **Quiet hours:** when `settings.quiet` is enabled and current time in `<TIMEZONE>` falls within `[quiet_from, quiet_to)` (supports overnight ranges like `23:00`–`07:30`; equal bounds `quiet_from == quiet_to` returns `False`), inject `disable_notification: true` on owner sends ONLY when `disable_notification` was not explicitly set. Reminders MUST pass `disable_notification: false` so they always ring normally.
-* **Settings defaults (`state/settings.json`):** `{"length":"normal","anim":true,"actions":true,"effects":true,"suggest":true,"timer":true,"stream":true,"quiet":false,"quiet_from":"23:00","quiet_to":"07:30","timezone":"<TIMEZONE>","auto_topic":false,"voice_lock":<VOICE_LOCK>}`. `tg.py` automatically strips animations, effects, actions, or suggestions when their corresponding setting is `false`.
+* **Settings defaults (`state/settings.json`):** `{"length":"normal","language":"auto","anim":true,"actions":true,"effects":true,"suggest":true,"timer":true,"stream":true,"quiet":false,"quiet_from":"23:00","quiet_to":"07:30","timezone":"<TIMEZONE>","auto_topic":false,"voice_lock":<VOICE_LOCK>}`. `tg.py` automatically strips animations, effects, actions, or suggestions when their corresponding setting is `false`. `language` supports `"auto" | "fa" | "en"` (auto-detected language persisted in `state/language.json`; manual selection overrides detection until switched back to `"auto"`).
 
 ---
 
@@ -374,7 +374,8 @@ SECRET_RE = re.compile(
 | `/retry` | Queues `action: "regen"` for the previous request |
 | `/files` | Lists recently sent files from `sent_files.jsonl` with instant resend buttons (`file:<i>`) |
 | `/history` | Short summary of recent exchanges in current topic |
-| `/settings` | Inline toggle panel: length (short/normal/detailed), animated emoji, actions, suggestions, effects, ⏱ timer, ⌨️ typewriter, 🌙 quiet hours, 🗂 auto-topic (default OFF); edits in place + `✔️ Close` |
+| `/settings` | Inline toggle panel: language (auto/fa/en), length (short/normal/detailed), animated emoji, actions, suggestions, effects, ⏱ timer, ⌨️ typewriter, 🌙 quiet hours, 🗂 auto-topic (default OFF); edits in place + `✔️ Close` |
+| `/language [auto\|fa\|en]` | Explicit interface language picker (`lang:auto\|fa\|en`) or direct mode switch; manual choice overrides auto-detection until switched back to `auto` |
 | `/topic [name]` | Create private-chat topic with meaningful title (never "New Chat"); falls back gracefully if topics disabled |
 | `/export` | Exports current topic's `history.jsonl` as a clean, standalone HTML file (light/dark mode, RTL-aware) |
 | `/find <query>` | Searches `history.jsonl` (normalizing letter variants like ی/ي and ک/ك for Persian/Arabic), returns ≤ 8 hits with jump buttons |
@@ -652,7 +653,8 @@ FORMATTING & LONG TEXT:
 - Use Telegram HTML (escape `& < >`): `<b>`, `<i>`, `<u>`, `<s>`, `<tg-spoiler>`, `<a href>`, `<code>`,
   `<pre><code class="language-x">`, `<blockquote>`, `<blockquote expandable>` for long details/sources/logs.
   No Markdown syntax. No `<br>` tags (use `\n`). No raw Markdown tables (use bullets, `<pre>`, or `--rich`).
-- Reply in the language the owner wrote in (default <USER_LANGUAGE>). A forwarded foreign message with no
+- Reply in `prefs.language` (`fa` or `en`; when `prefs.language_mode` is `"auto"`, `prefs.language` matches the
+  owner's message language; manual override locks the reply language). A forwarded foreign message with no
   instruction → translation + one-line gist. Keep paragraphs short with blank lines between them.
 - Let `tg.py` split long text automatically (`--long auto` turns > 3 parts or long code into summary + file;
   pass `--title`). Never manually chunk text.
@@ -712,7 +714,7 @@ that topic's history (`TG history --thread <id>`). Never auto-create topics unle
 explicit request) and never name a topic "New Chat" or rename user-named topics.
 
 LISTENER-ONLY FEATURES (never duplicate):
-/menu /help /status /new /settings /files /history /find /saved /save /prompts /undo /export /later
+/menu /help /status /new /settings /language /files /history /find /saved /save /prompts /undo /export /later
 /reminders /panel /diag /test, photo quick-menu, 👎 offers.
 
 BRIDGE SELF-MODIFICATIONS (only when explicitly requested by the owner):
@@ -729,9 +731,9 @@ One concise line; mention if something failed, awaits an app approval card, or i
 
 ## 8. Step 7 — Bot Profile & Capabilities
 
-* Configure via Bot API:
-  * `setMyCommands`: localized, emoji-prefixed descriptions for all user commands in §4.7.
-  * `setMyDescription` & `setMyShortDescription`: state clearly that the bot is private and responds only to its owner.
+* Configure via Bot API per `language_code` (`"fa"`, `"en"`, and default omitted `language_code`):
+  * `setMyCommands`: localized, emoji-prefixed descriptions for all user commands in §4.7 (including `/language`); verify with `getMyCommands` for each `language_code`.
+  * `setMyDescription` & `setMyShortDescription`: state clearly in each language that the bot is private and responds only to its owner.
   * `setChatMenuButton`: set to `commands`.
 * **(may vary — probe live API first):**
   * Inline mode: try `setMySettings` (`supports_inline_queries`, inline feedback, placeholder) if documented in current Bot API; fallback: guide the user to enable `/setinline` + `/setinlinefeedback` in `@BotFather`.
@@ -819,14 +821,14 @@ Deliver a clear report in `<USER_LANGUAGE>` covering: bot handle, verified worki
 | `cancel.json` | `cancel.json.lock` | `listener.py` (`stop_flow`, prune), `tg.py` (read) |
 | `approvals.json`, `grants.json` | `<file>.lock` | `tg.py` (`approve`), `listener.py` (atomic `consume`, `expire`, `/new` clear) |
 | `reminders.json` | `reminders.json.lock` | `listener.py` & `tg.py` (add/tick/actions) |
-| `settings.json`, `allowed_chats.json`, `nudged.json`, `suggestions.json`, `modes.json`, `photo_menu.json`, `saved.json`, `prompts.json` | `<file>.lock` | Atomic `locked_json_update` |
+| `settings.json`, `language.json`, `allowed_chats.json`, `nudged.json`, `suggestions.json`, `modes.json`, `photo_menu.json`, `saved.json`, `prompts.json` | `<file>.lock` | Atomic `locked_json_update` |
 | `sent_msgs.jsonl`, `sent_files.jsonl`, `progress.jsonl`, `dropped.log`, `threads.jsonl`, `topics.jsonl` | `<file>.lock` | Locked append + locked rotation |
 | `exports/` | N/A (`0700`/`0600`) | `listener.py` (`/export`, 7-day retention) |
 | `drain.lock` | `flock -n` | `telegram-inbox.sh` single-runner mutex |
 
 ## Appendix B — Callback-Data Namespaces (All Must Be Handled; ≤ 64 UTF-8 Bytes)
 
-`cmd:<name>` menu · `act:<regen|short|long|file|tr|cont>:<src>` · `stop:<key>` · `sug:<id>` · `save:0` · `sv:<id>` / `svd:<id>` saved · `pr:<idx>` / `prd:<idx>` prompts · `set:<key>` settings · `mode:cancel` · `file:<i>` resend · `jump:<mid>` · `undo:<mid|0>` · `img:<desc|ocr|edit|like|no>:<mid>` · `rem:<done|snz|del|close>:<id>` · `appr:<once|session|deny>:<id>` · `cred_done:<slug>` · `cron_cancel:<id>` · `pick:<n>` (worker-handled) · `noop`.
+`cmd:<name>` menu · `act:<regen|short|long|file|tr|cont>:<src>` · `stop:<key>` · `sug:<id>` · `save:0` · `sv:<id>` / `svd:<id>` saved · `pr:<idx>` / `prd:<idx>` prompts · `set:<key>` settings · `lang:<auto|fa|en>` language picker · `mode:cancel` · `file:<i>` resend · `jump:<mid>` · `undo:<mid|0>` · `img:<desc|ocr|edit|like|no>:<mid>` · `rem:<done|snz|del|close>:<id>` · `appr:<once|session|deny>:<id>` · `cred_done:<slug>` · `cron_cancel:<id>` · `pick:<n>` (worker-handled) · `noop`.
 
 ## Appendix C — Mandatory Phased Build Order
 

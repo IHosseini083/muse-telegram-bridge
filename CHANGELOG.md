@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- Bilingual localization layer (`telegram_bridge/presentation/i18n.py`) with complete `fa` and `en` catalogs, missing-key fallback to `fa` (logged once), and Unicode BiDi isolate helpers (`LRI`/`PDI`) for mixed RTL/LTR strings.
+- Stdlib-only script-based language auto-detection (`telegram_bridge/domain/language.py`) ignoring slash commands, code blocks, URLs, `@mentions`, and short (<10 letter) messages, persisting `detected_language` in `state/language.json`.
+- `language` setting (`"auto" | "fa" | "en"`, default `"auto"`) in `settings.json`, exposed as an inline cycle button in `/settings` (`set:language`) and via the new `/language` command + picker (`lang:auto|fa|en`).
+- Telegram-native per-`language_code` (`fa`, `en`, and default) registration in `set-profile` (`setMyCommands`, `setMyDescription`, `setMyShortDescription`) with `getMyCommands` verification and new CLI subcommand `bin/tg.py get-commands [--lang fa|en]`.
+- Automatic `🌐 Translate` (`act:tr:<id>`) answer-action button whenever outgoing answer language differs from the active UI language.
+- Resolved `prefs.language` and `prefs.language_mode` fields on queued `inbox.jsonl` items for Muse workers.
+- Comprehensive language & i18n test suite (`tests/test_i18n_language.py`) enforcing 100% key and placeholder parity between `fa` and `en` catalogs.
+
+### Changed
+- Extracted all remaining user-facing strings from domain, gateway, daemon, and presentation modules into `i18n.py`.
+- Updated `render_export_html()` to emit locale-matched `dir='rtl'|'ltr'`, `dir='auto'`, and `unicode-bidi: plaintext`.
+
 ## [1.0.0] - 2026-12-17
 
 ### Added

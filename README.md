@@ -40,9 +40,9 @@ Dependencies point strictly inward with zero circular imports:
 | --- | --- | --- |
 | **Core** | `config.py`, `errors.py`, `logging_utils.py` | Frozen typed configuration (`BridgeConfig`, `BridgePaths`, `TelegramLimits`, `BridgeTiming`), typed exception hierarchy, secret-scrubbing structured JSON logger |
 | **State** | `state/locking.py`, `state/store.py` | Cross-platform exclusive locking (`fcntl.flock` + per-path `RLock` on POSIX; `msvcrt` + `RLock` on Windows), atomic `tmp.<pid>.<tid>` + `fsync` + `os.replace`, `0700`/`0600` permissions, corruption quarantine, locked JSONL log rotation |
-| **Presentation** | `presentation/html_render.py`, `presentation/keyboards.py` | UTF-16 length measurement, tag-balanced `html_split` (entity- and surrogate-pair-safe), `rich_to_basic` fallback, RTL HTML export, 64-byte UTF-8 callback & `copy_text` validation, optional style stripping |
+| **Presentation** | `presentation/i18n.py`, `presentation/html_render.py`, `presentation/keyboards.py` | Typed `fa`/`en` localization catalogs with fallback & BiDi isolates (`LRI`/`PDI`), UTF-16 `html_split`, `rich_to_basic`, RTL/LTR HTML export, 64-byte UTF-8 callback & `copy_text` validation |
 | **Transport** | `transport/protocol.py`, `transport/client.py` | `TelegramTransport` & `CredentialProvider` Protocols, unescaped surrogate URL builder, no-redirect opener, hard `chat_ok` guard, quiet hours, 429 `retry_after` retry, 50 MB upload / 20 MB streaming download caps, error scrubbing |
-| **Domain** | `domain/security.py`, `reminders.py`, `approvals.py`, `thinking.py`, `commands.py`, `callbacks.py`, `router.py` | Owner firewall, secret guard, Persian/English reminder parser & service, atomic single-use approvals, per-bubble-locked thinking lifecycle, zero-token commands, Appendix B callback handlers, album buffering & queue-first routing |
+| **Domain** | `domain/security.py`, `language.py`, `reminders.py`, `approvals.py`, `thinking.py`, `commands.py`, `callbacks.py`, `router.py` | Owner firewall, secret guard, stdlib script-based language detection (`auto`/`fa`/`en`), Persian/English reminders, atomic single-use approvals, per-bubble-locked thinking lifecycle, localized zero-token commands & callbacks, album buffering & queue-first routing |
 | **Entrypoints** | `entrypoints/gateway.py`, `entrypoints/daemon.py` | High-level `TelegramGateway` + CLI parser and `ListenerDaemon` (`getUpdates`, `wake_check`, `_health`, `_thinker`, `sd_notify`, graceful `SIGTERM` album flush) |
 | **Bin / Hooks** | `bin/tg.py`, `bin/listener.py`, `bin/ensure-listener.sh`, `hooks/telegram-inbox.sh` | Thin backward-compatible CLI/daemon facades, systemd watchdog starter, and atomic inbox-drain platform hook |
 
@@ -91,7 +91,8 @@ All runtime parameters are centralized in `BridgeConfig` and overrideable via en
 - `/status`, `/panel`, `/diag`, `/test` — live status, diagnostics, and owner-only self-test
 - `/new` — new conversation marker + revokes 24h session approval grants
 - `/image`, `/video`, `/code`, `/search` — specialized modes (with 10-min auto-closing prompt if no args)
-- `/settings` — inline toggle panel (length, actions, suggestions, effects, timer, stream, quiet hours, anim, auto-topic)
+- `/settings` — inline toggle panel (language, length, actions, suggestions, effects, timer, stream, quiet hours, anim, auto-topic)
+- `/language [auto|fa|en]` — interactive language picker (or direct mode switch)
 - `/files`, `/history`, `/find <query>`, `/export` — file resend, recent history, Persian-normalized search, RTL HTML export
 - `/saved`, `/bookmark`, `/save name | text`, `/prompts` — stable-ID bookmarks (up to 100) and prompt templates
 - `/later <when> <text>`, `/remind`, `/reminders` — zero-token Persian/English reminders (exempt from quiet hours)
@@ -102,9 +103,11 @@ All runtime parameters are centralized in `BridgeConfig` and overrideable via en
 # Send HTML text from stdin
 printf '<b>سلام</b>' | python3 bin/tg.py send --chat <OWNER_ID> --html --text -
 
-# Check bot identity / settings / cancel state
+# Check bot identity / settings / localized commands / cancel state
 python3 bin/tg.py get-me
 python3 bin/tg.py settings
+python3 bin/tg.py get-commands --lang fa
+python3 bin/tg.py get-commands --lang en
 python3 bin/tg.py check-cancel --chat <OWNER_ID> --message-id 42
 
 # Send code, media, album, poll, non-blocking approval, or secure link
@@ -116,6 +119,38 @@ python3 bin/tg.py secure-link --chat <OWNER_ID> --url https://example.com/auth -
 
 ---
 
+---
+
+## Language System (`fa` / `en` / `auto`)
+
+All user-facing UI strings (menus, keyboards, thinking phases, stop/continue, settings, reminders, approvals, diagnostics, warnings, wake/nudge notices) are centralized in [telegram_bridge/presentation/i18n.py](telegram_bridge/presentation/i18n.py) with complete `fa` and `en` catalogs. Missing keys fall back to `fa` and log a warning once.
+
+### Modes & Switching
+- **`auto` (default):** Detects the language of each incoming owner text message and persists it in `language.json` (`detected_language`). UI replies, keyboards, and worker `prefs.language` follow the detected language.
+- **`fa` / `en` (manual override):** Locks UI strings and worker `prefs.language` to the chosen language regardless of incoming message script until switched back to `auto`.
+- Switch via `/settings` (cycles `auto → fa → en → auto` and re-renders the panel in place) or `/language` (inline picker `lang:auto|fa|en` or direct `/language fa|en|auto`). Existing old messages are not rewritten; stale buttons from the other language continue to work cleanly.
+
+### Auto-Detection Heuristic & Limits
+Implemented in [telegram_bridge/domain/language.py](telegram_bridge/domain/language.py) using Python stdlib only:
+1. Slash commands (`/menu`, `/find ...`), fenced/inline/HTML code blocks, URLs, and `@mentions` are stripped before inspection.
+2. Arabic/Persian script letters vs. Latin letters are counted. Messages with fewer than **10** script letters (short replies like `"ok"`, `"سلام"`, emojis, digits, or code/URL-only messages) return `None` and keep the previous `detected_language`.
+3. If the Arabic-script ratio is `>= 0.35`, the message is classified as `fa` (handling mixed Persian sentences containing English tech terms such as `API`, `Docker`, `Python`); otherwise `en`.
+- **Known limits:** Romanized Persian ("Finglish") uses Latin script and is detected as `en`; other Arabic-script languages (e.g. Arabic) map to `fa`. Use manual `/language fa` or `/language en` whenever you want fixed behavior.
+
+### RTL/BiDi Safety, Answer Actions, Worker & Telegram Profile
+- **BiDi isolation:** LTR tokens embedded inside RTL Persian UI strings (`@handle`, `PID`, `/commands`, `M:SS` timers, `X / Y` counts) are wrapped in Unicode directional isolates (`\u2066...\u2069`), and HTML exports use `dir='rtl'|'ltr'`, `dir='auto'`, and `unicode-bidi: plaintext`.
+- **Translate button:** On `send --actions`, `tg.py` detects the answer's language and automatically appends `🌐 ترجمه` / `🌐 Translate` (`act:tr:<msg_id>`) when the answer language differs from the active UI language.
+- **Worker integration:** Every queued `inbox.jsonl` item includes `prefs.language` (`"fa"|"en"`) and `prefs.language_mode` (`"auto"|"fa"|"en"`).
+- **Telegram-native localization:** `bin/tg.py set-profile` registers `setMyCommands`, `setMyDescription`, and `setMyShortDescription` for `language_code="fa"`, `language_code="en"`, and default, and verifies them via `getMyCommands`.
+
+### How to Add a New Language
+1. Add the locale code to `Locale`, `SUPPORTED_LOCALES`, `normalize_locale()`, and `normalize_language_mode()` in `telegram_bridge/presentation/i18n.py`.
+2. Add a new `<LANG>_CATALOG` dict matching every key and `{placeholder}` in `FA_CATALOG`, plus `COMMANDS_<LANG>` and `BOT_PROFILE_BY_LOCALE[<lang>]`.
+3. Extend `detect_language()` in `telegram_bridge/domain/language.py` (or keep it manual-only if script overlaps with an existing locale) and add its picker button to `build_language_buttons()`.
+4. Run `pytest tests/test_i18n_language.py` — the catalog completeness test enforces 100% key and placeholder parity across catalogs.
+
+---
+
 ## Concurrency & State Files (`~/hooks/state/telegram/`)
 
 | State File | Lock File | Writers |
@@ -124,7 +159,7 @@ python3 bin/tg.py secure-link --chat <OWNER_ID> --url https://example.com/auth -
 | `inbox.archive.jsonl` | `inbox.archive.jsonl.lock` | `telegram-inbox.sh` (append), `listener.py` (locked rotation + `.old.gz`) |
 | `history.jsonl` | `history.jsonl.lock` | `listener.py` (user/markers/reactions), `tg.py` CLI (assistant), `listener.py` (rotation + `.old.gz`) |
 | `thinking.json` | `thinking.json.lock` + `bubble_<chat>_<msg>.lock` | `listener.py` (`_thinker`), `tg.py` (`consume_thinking`, `phase`) |
-| `pending.json`, `cancel.json`, `approvals.json`, `grants.json`, `reminders.json`, `settings.json`, `saved.json`, `prompts.json`, `modes.json`, `photo_menu.json`, `suggestions.json`, `allowed_chats.json`, `nudged.json` | `<file>.lock` | Atomic `locked_json_update` (`tmp.<pid>.<tid>` + `fsync` + `os.replace`) |
+| `pending.json`, `cancel.json`, `approvals.json`, `grants.json`, `reminders.json`, `settings.json`, `language.json`, `saved.json`, `prompts.json`, `modes.json`, `photo_menu.json`, `suggestions.json`, `allowed_chats.json`, `nudged.json` | `<file>.lock` | Atomic `locked_json_update` (`tmp.<pid>.<tid>` + `fsync` + `os.replace`) |
 | `offset` | `offset.lock` | `listener.py` only |
 | `loop.heartbeat`, `listener.heartbeat` | atomic replace | `listener.py`, `ensure-listener.sh` |
 | `last_send` | atomic replace | `tg.py` CLI only |
