@@ -138,5 +138,6 @@ def bridge_env(tmp_path: Path) -> BridgeEnv:
         thinking=daemon.thinking,
         approvals=daemon.approvals,
         reminders=daemon.reminders,
+        sleep_fn=lambda _s: None,
     )
     return BridgeEnv(config=cfg, store=store, transport=transport, daemon=daemon, gateway=gateway)

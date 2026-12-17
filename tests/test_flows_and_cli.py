@@ -27,6 +27,8 @@ def test_clean_finish_deletes_thinking_bubble_on_multichunk_and_media(
     bridge_env: BridgeEnv, tmp_path: Path
 ) -> None:
     owner = bridge_env.config.owner_id
+    # Exercise bubble mode explicitly (draft streaming is ON by default in private chat).
+    bridge_env.store.update_settings({"stream": False})
     # Start a thinking bubble for message 40
     bubble_id = bridge_env.daemon.thinking.start(owner, 40, bridge_env.daemon.commands.send_local)
     assert bubble_id is not None
@@ -56,6 +58,8 @@ def test_clean_finish_deletes_thinking_bubble_on_multichunk_and_media(
 
 def test_stop_cancel_continue_and_clean_bubble_cleanup(bridge_env: BridgeEnv) -> None:
     owner = bridge_env.config.owner_id
+    # Exercise bubble cleanup path explicitly (draft stop/cancel is tested in test_streaming.py).
+    bridge_env.store.update_settings({"stream": False})
     router = bridge_env.daemon.router
     items = router.dispatch(_owner_msg(bridge_env, "do heavy task", mid=60))
     router.queue_items(items)
