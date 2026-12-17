@@ -12,12 +12,18 @@ from __future__ import annotations
 
 import hashlib
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any
 
-from telegram_bridge.config import BridgeConfig, is_streaming_enabled, task_key
+from telegram_bridge.config import (
+    BridgeConfig,
+    is_rich_enabled,
+    is_streaming_enabled,
+    task_key,
+)
 from telegram_bridge.domain.security import SecretGuard
 from telegram_bridge.presentation.html_render import strip_html
+from telegram_bridge.presentation.rich_render import rich_to_plain_text
 from telegram_bridge.state.store import StateStore
 from telegram_bridge.transport.protocol import ApiResponse, TelegramTransport
 
@@ -135,6 +141,64 @@ class DraftStreamer:
     def is_enabled(self) -> bool:
         """Return True iff streaming is enabled in settings and not overridden by TG_NO_STREAM=1."""
         return is_streaming_enabled(self.store.get_settings())
+
+    def is_rich_enabled(self) -> bool:
+        """Return True iff both streaming AND rich messages are enabled."""
+        settings = self.store.get_settings()
+        return is_streaming_enabled(settings) and is_rich_enabled(settings)
+
+    def send_rich_draft(
+        self,
+        chat_id: int | str,
+        draft_id: int,
+        rich_message: Mapping[str, Any],
+        *,
+        thread_id: int | None = None,
+        can_stop: bool = True,
+        keep_on_stop: bool = False,
+        now: float | None = None,
+    ) -> tuple[bool, ApiResponse]:
+        """Emit one rate-limited, secret-checked `sendRichMessageDraft` in private chat.
+
+        Reuses the exact per-chat `DraftRateLimiter` (<= 2/s) and 429 cooldown path as
+        plain `sendMessageDraft`. Never raises.
+        """
+        if not self.is_private_owner_chat(chat_id) or not self.is_rich_enabled():
+            return False, {"ok": False, "skipped": True}
+        plain = rich_to_plain_text(rich_message)
+        if not plain.strip():
+            return False, {"ok": False, "skipped": True}
+        if self.secret_guard.contains_secret(plain):
+            return False, {"ok": False, "secret_blocked": True}
+        if not self.rate_limiter.try_acquire(chat_id, now=now):
+            return False, {"ok": False, "rate_limited": True}
+
+        payload: dict[str, Any] = {
+            "chat_id": chat_id,
+            "draft_id": int(draft_id),
+            "rich_message": dict(rich_message),
+            "can_stop": bool(can_stop),
+        }
+        if keep_on_stop:
+            payload["keep_on_stop"] = True
+        if thread_id is not None and thread_id > 0:
+            payload["message_thread_id"] = int(thread_id)
+
+        try:
+            res = self.transport.call("sendRichMessageDraft", payload, no_log=True)
+        except Exception as exc:
+            return False, {"ok": False, "description": f"{type(exc).__name__}: {exc}"}
+
+        if not res.get("ok"):
+            params = res.get("parameters")
+            retry_after = params.get("retry_after") if isinstance(params, dict) else None
+            if retry_after is not None or res.get("error_code") == 429:
+                delay = float(retry_after) if retry_after is not None else 5.0
+                self.rate_limiter.record_retry_after(chat_id, delay, now=now)
+                res = {**res, "rate_limit_429": True}
+            return False, res
+
+        return True, res
 
     def send_draft(
         self,

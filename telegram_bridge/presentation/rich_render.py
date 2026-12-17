@@ -19,7 +19,7 @@ from typing import Any
 
 from telegram_bridge.config import TelegramLimits
 from telegram_bridge.errors import ValidationError
-from telegram_bridge.presentation.html_render import strip_html
+from telegram_bridge.presentation.html_render import build_typewriter_frames, strip_html
 
 _RICH_CONSTRUCT_RE = re.compile(
     r"<\s*(?:table|details|h[1-6]|ul|ol|hr|math)\b"
@@ -616,8 +616,17 @@ def split_rich_html(
 
 def rich_to_plain_text(rich_message: Mapping[str, Any]) -> str:
     """Extract plain text from any `InputRichMessage` (`html`, `markdown`, or `blocks`)."""
-    if isinstance(rich_message.get("html"), str):
-        return strip_html(rich_message["html"])
+    html_val = rich_message.get("html")
+    if isinstance(html_val, str):
+        # Insert whitespace on tag boundaries so adjacent blocks don't glue tokens together
+        # (critical for SecretGuard word/token boundary matching and clean history logs).
+        spaced = re.sub(
+            r"</?(?:p|div|h[1-6]|ul|ol|li|table|tr|td|th|blockquote|details|summary|pre|hr|math)\b[^>]*>",
+            " ",
+            html_val,
+            flags=re.IGNORECASE,
+        )
+        return re.sub(r"[ \t]+", " ", strip_html(spaced)).strip()
     md = rich_message.get("markdown")
     if isinstance(md, str):
         return md.strip()
@@ -646,3 +655,74 @@ def rich_to_plain_text(rich_message: Mapping[str, Any]) -> str:
 
     _collect(blocks)
     return "\n".join(parts)
+
+
+def build_rich_typewriter_frames(
+    html_text: str,
+    *,
+    fractions: Sequence[float] = (0.30, 0.65, 0.90),
+    cursor: str = "▍",
+    ui_lang: str = "fa",
+    is_rtl: bool | None = None,
+    limits: TelegramLimits | None = None,
+) -> list[dict[str, Any]]:
+    """Build up to 3 structurally valid `InputRichMessage` frames for `sendRichMessageDraft`.
+
+    Reveals top-level blocks progressively so tables, `<details>`, and LaTeX formulas are
+    never sliced mid-structure. Every emitted frame is locally validated against Bot API
+    10.5 limits and carries a consistent `is_rtl` flag.
+    """
+    lim = limits or TelegramLimits()
+    normalized = normalize_rich_html(html_text)
+    if not normalized or not validate_rich_html(normalized, limits=lim).ok:
+        return []
+
+    resolved_rtl = detect_rich_rtl(normalized, ui_lang) if is_rtl is None else bool(is_rtl)
+    segments = _extract_top_level_segments(normalized)
+    raw_frames: list[str] = []
+
+    if len(segments) >= 2:
+        cum_lengths: list[int] = []
+        running = 0
+        for seg in segments:
+            running += max(1, len(strip_html(seg)))
+            cum_lengths.append(running)
+        total = cum_lengths[-1]
+        seen_counts: set[int] = set()
+        for frac in fractions:
+            target = max(1, int(total * frac))
+            count = 1
+            for idx, cum in enumerate(cum_lengths, start=1):
+                count = idx
+                if cum >= target:
+                    break
+            if count >= len(segments) and len(seen_counts) > 0:
+                continue
+            if count in seen_counts:
+                continue
+            seen_counts.add(count)
+            joined = "\n\n".join(segments[:count])
+            raw_frames.append(f"{joined}\n{cursor}")
+    else:
+        # Single block: only slice safely if it contains no atomic table/formula/details.
+        if re.search(r"<\s*(?:table|details|math)\b|\$\$", normalized, re.IGNORECASE):
+            raw_frames.append(f"{normalized}\n{cursor}")
+        else:
+            raw_frames.extend(
+                build_typewriter_frames(normalized, fractions=fractions, cursor=cursor)
+            )
+
+    validated: list[dict[str, Any]] = []
+    for frame_html in raw_frames:
+        try:
+            validated.append(
+                build_input_rich_message(
+                    frame_html,
+                    is_rtl=resolved_rtl,
+                    ui_lang=ui_lang,
+                    limits=lim,
+                )
+            )
+        except ValidationError:
+            continue
+    return validated

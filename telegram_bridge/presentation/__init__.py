@@ -46,6 +46,7 @@ from telegram_bridge.presentation.keyboards import (
 from telegram_bridge.presentation.rich_render import (
     RichValidationResult,
     build_input_rich_message,
+    build_rich_typewriter_frames,
     detect_rich_rtl,
     normalize_rich_html,
     rich_to_plain_text,
@@ -77,6 +78,7 @@ __all__ = [
     "build_keyboard",
     "build_language_buttons",
     "build_menu_buttons",
+    "build_rich_typewriter_frames",
     "build_settings_buttons",
     "build_typewriter_frames",
     "detect_code_extension",

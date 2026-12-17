@@ -53,6 +53,8 @@ from telegram_bridge.presentation.i18n import (
 from telegram_bridge.presentation.keyboards import build_keyboard
 from telegram_bridge.presentation.rich_render import (
     build_input_rich_message,
+    build_rich_typewriter_frames,
+    rich_to_plain_text,
     should_use_rich,
     split_rich_html,
 )
@@ -204,7 +206,9 @@ class TelegramGateway:
             long_mode != "file"
             and is_rich_enabled(user_settings)
             and should_use_rich(raw_body, explicit=rich, limits=self.config.limits)
-            and not self.thinking.streamer.secret_guard.contains_secret(strip_html(raw_body))
+            and not self.thinking.streamer.secret_guard.contains_secret(
+                rich_to_plain_text({"html": raw_body})
+            )
         ):
             rich_res = self._try_send_rich(
                 chat_id=chat_id,
@@ -362,8 +366,7 @@ class TelegramGateway:
         user_settings: Mapping[str, Any],
         no_log: bool,
     ) -> ApiResponse | None:
-        """Attempt Bot API 10.5 `sendRichMessage` delivery; return None to fall back cleanly."""
-        del active_draft_id  # Reserved for Phase 2 rich draft streaming
+        """Attempt Bot API 10.5 `sendRichMessage` (with optional rich draft reveal)."""
         rich_chunks = split_rich_html(html_text, limits=self.config.limits)
         if not rich_chunks:
             return None
@@ -376,6 +379,21 @@ class TelegramGateway:
                 )
             except ValidationError:
                 return None
+
+        # Single-part private-chat rich draft streaming (reuses existing DraftRateLimiter).
+        if len(rich_payloads) == 1 and bubble_id is None:
+            cancelled = self._maybe_rich_typewriter_reveal(
+                chat_id=chat_id,
+                task_id=task_id,
+                html_chunk=rich_chunks[0],
+                ui_lang=ui_lang,
+                draft_id=active_draft_id,
+                thread_id=resolved_thread,
+                silent=silent,
+                user_settings=user_settings,
+            )
+            if cancelled:
+                return {"ok": False, "cancelled": True}
 
         last: ApiResponse | None = None
         for idx, rich_msg in enumerate(rich_payloads):
@@ -435,6 +453,87 @@ class TelegramGateway:
             last = res
 
         return last
+
+    def _maybe_rich_typewriter_reveal(
+        self,
+        *,
+        chat_id: int | str,
+        task_id: int | str | None,
+        html_chunk: str,
+        ui_lang: str,
+        draft_id: int | None,
+        thread_id: int | None,
+        silent: bool,
+        user_settings: Mapping[str, Any],
+    ) -> bool:
+        """Stream up to 3 rich draft frames via `sendRichMessageDraft` before `sendRichMessage`.
+
+        Reuses the shared per-chat `DraftRateLimiter`, deterministic 32-bit `draft_id`,
+        and cooperative cancel checks. Secret guard & quiet-hours run BEFORE framing.
+        """
+        streamer = self.thinking.streamer
+        if not streamer.is_private_owner_chat(chat_id) or not streamer.is_rich_enabled():
+            return False
+
+        vis = visible_len(html_chunk)
+        if not (
+            self.config.limits.typewriter_min_chars <= vis <= self.config.limits.rich_max_chars
+        ):
+            return False
+
+        # Secret guard and quiet-hours checks MUST run BEFORE rich framing or any draft call.
+        if streamer.secret_guard.contains_secret(rich_to_plain_text({"html": html_chunk})):
+            return False
+        if silent or is_quiet_time(user_settings, default_tz=self.config.timezone):
+            return False
+
+        frames = build_rich_typewriter_frames(
+            html_chunk,
+            fractions=self.config.timing.typewriter_fractions,
+            ui_lang=ui_lang,
+            limits=self.config.limits,
+        )
+        if not frames:
+            return False
+
+        eff_draft_id = (
+            draft_id
+            if isinstance(draft_id, int) and draft_id > 0
+            else derive_draft_id(
+                chat_id,
+                task_id if task_id is not None else int(self._clock()),
+            )
+        )
+        reveal_start = self._clock()
+        spacing = self.config.timing.typewriter_frame_interval_s
+        max_total = self.config.timing.typewriter_max_total_s
+
+        for idx, rich_frame in enumerate(frames):
+            if self.store.is_cancelled(chat_id, task_id):
+                return True
+            if idx > 0:
+                elapsed = self._clock() - reveal_start
+                if elapsed + spacing > max_total:
+                    break
+                self._sleep(spacing)
+                if self.store.is_cancelled(chat_id, task_id):
+                    return True
+            elif (self._clock() - reveal_start) >= max_total:
+                break
+
+            ok, res = streamer.send_rich_draft(
+                chat_id,
+                eff_draft_id,
+                rich_frame,
+                thread_id=thread_id,
+                can_stop=True,
+                now=self._clock(),
+            )
+            if not ok and not res.get("rate_limited"):
+                # Rejection, 429, or transport error: stop rich drafting & deliver final reply now.
+                break
+
+        return self.store.is_cancelled(chat_id, task_id)
 
     def _maybe_typewriter_reveal(
         self,
@@ -724,7 +823,9 @@ class TelegramGateway:
         if (
             is_rich_enabled(user_settings)
             and should_use_rich(text, explicit=rich, limits=self.config.limits)
-            and not self.thinking.streamer.secret_guard.contains_secret(strip_html(text))
+            and not self.thinking.streamer.secret_guard.contains_secret(
+                rich_to_plain_text({"html": text})
+            )
         ):
             try:
                 rich_msg = build_input_rich_message(
