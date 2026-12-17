@@ -286,16 +286,22 @@ class CommandHandler:
             self.send_local(chat_id, t("help.body", lang))
             return []
         if cmd in ("/status", "/panel"):
-            self.send_local(
-                chat_id,
-                self.status_text(),
-                buttons=[
+            rows = [
+                [
+                    {"text": t("status.btn.refresh", lang), "data": "cmd:status"},
+                    {"text": t("status.btn.diag", lang), "data": "cmd:diag"},
+                ]
+            ]
+            if self.approvals.list_grants():
+                rows.append(
                     [
-                        {"text": t("status.btn.refresh", lang), "data": "cmd:status"},
-                        {"text": t("status.btn.diag", lang), "data": "cmd:diag"},
+                        {
+                            "text": t("status.btn.revoke_grants", lang),
+                            "data": "grant:revoke_all",
+                        }
                     ]
-                ],
-            )
+                )
+            self.send_local(chat_id, self.status_text(), buttons=rows)
             return []
         if cmd == "/diag":
             self.send_local(
@@ -557,13 +563,23 @@ class CommandHandler:
             self.language.mode(), lang, self.language.detected()
         )
         bot_handle = bidi_ltr(f"@{html.escape(self.config.bot_username)}")
-        return t(
+        body = t(
             "status.body",
             lang,
             bot=bot_handle,
             pending=len(pending),
             lang_label=html.escape(lang_label),
         )
+        grants = self.approvals.list_grants()
+        if grants:
+            now = time.time()
+            listing = ", ".join(
+                f"{html.escape(cat)} ({max(1, int((exp - now) // 60))}m)"
+                for cat, exp in sorted(grants.items())
+            )
+        else:
+            listing = t("status.grants.none", lang)
+        return body + "\n" + t("status.grants", lang, grants=listing)
 
     def diag_text(self) -> str:
         """Render localized operational diagnostics (no content or secrets)."""

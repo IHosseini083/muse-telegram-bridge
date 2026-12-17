@@ -41,7 +41,7 @@ bash ~/workspace/custom-connectors/custom.telegram-bot/bin/ensure-listener.sh
 - `getMe` ok, `setMyCommands`, description, short description, and menu button set in Persian.
 - Inline queries and private topics enabled through `setMySettings`, confirmed in `getMe`. `allows_users_to_create_topics` stays `false`.
 - `sendRichMessage` accepted by Telegram; `tg.py --rich` currently uses the `rich_to_basic()` fallback renderer.
-- Offline test suite (`tests/test_listener.py` + `pytest`, 42 tests) passes with 0 failures, including the full stranger zero-call suite across all update types.
+- Offline test suite (`tests/test_listener.py` + `pytest`, 104+ tests) passes with 0 failures, including the full stranger zero-call suite across all update types. Rich messages/drafts, ephemeral messages, and `setMySettings` sync are implemented (v1.1.0); HTML widgets remain deferred pending a live probe.
 - `ruff check`, `ruff format --check`, `mypy --strict`, `compileall`, and `bash -n` pass with 0 errors.
 - `kill -9` on the listener restarted through systemd within seconds with a fresh heartbeat.
 - Welcome message delivered to the owner chat, so Start was already pressed.
