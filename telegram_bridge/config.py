@@ -135,7 +135,7 @@ class BridgeTiming:
     rotate_hysteresis: float = 1.2
     cancel_ttl_s: float = 3600.0
     approval_default_ttl_s: int = 300
-    session_grant_ttl_s: float = 86400.0
+    session_grant_ttl_s: float = 7200.0  # 2h max; visible/revocable in /panel
     suggestion_ttl_s: float = 7 * 86400.0
     mode_prompt_ttl_s: float = 600.0
     photo_menu_ttl_s: float = 600.0

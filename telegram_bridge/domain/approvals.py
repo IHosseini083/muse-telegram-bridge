@@ -24,6 +24,32 @@ class ApprovalService:
         expires = grants.get(category)
         return isinstance(expires, (int, float)) and float(expires) > current_ts
 
+    def list_grants(self, now: float | None = None) -> dict[str, float]:
+        """Return active (unexpired) session grants as {category: expires_ts}."""
+        current_ts = now if now is not None else time.time()
+        grants = self.store.read_dict(self.store.paths.grants)
+        return {
+            str(k): float(v)
+            for k, v in grants.items()
+            if isinstance(v, (int, float)) and float(v) > current_ts
+        }
+
+    def revoke_grant(self, category: str | None = None) -> int:
+        """Revoke one category grant, or all when category is None. Returns count removed."""
+        removed = [0]
+
+        def _revoke(cur: dict[str, Any]) -> dict[str, Any]:
+            if category is None:
+                removed[0] = len(cur)
+                return {}
+            if category in cur:
+                removed[0] = 1
+                return {k: v for k, v in cur.items() if k != category}
+            return cur
+
+        self.store.update_dict(self.store.paths.grants, _revoke)
+        return removed[0]
+
     def clear_grants(self) -> None:
         """Revoke all session grants (invoked on /new)."""
         self.store.update_dict(self.store.paths.grants, lambda _cur: {})
@@ -70,7 +96,8 @@ class ApprovalService:
         """Atomically pop a pending approval (preventing double-approval races).
 
         Returns the record if valid and unexpired, or None otherwise.
-        When `decision == "session"`, records a 24h session grant for its category.
+        When `decision == "session"`, records a short session grant (config TTL, default 2h)
+        for its category. Grants are listed and revocable via /panel.
         """
         current_ts = now if now is not None else time.time()
         popped: list[dict[str, Any] | None] = [None]

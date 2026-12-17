@@ -142,6 +142,10 @@ class CallbackHandler:
 
         if data == "noop":
             return []
+        if data == "grant:revoke_all":
+            self.commands.approvals.revoke_grant()
+            self.commands.send_local(chat_id, t("grants.revoked", lang))
+            return []
         if data.startswith("cmd:"):
             name = data[4:]
             fake_msg = {

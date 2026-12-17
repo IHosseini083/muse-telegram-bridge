@@ -104,6 +104,10 @@ FA_CATALOG: dict[str, str] = {
     ),
     "status.btn.refresh": "🔄 تازه‌سازی",
     "status.btn.diag": "🩺 عیب‌یابی",
+    "status.grants": "🔐 مجوزهای نشست فعال: {grants}",
+    "status.grants.none": "ندارد",
+    "status.btn.revoke_grants": "🚫 لغو همه مجوزها",
+    "grants.revoked": "🚫 همه مجوزهای نشست لغو شدند.",
     "diag.body": (
         "🩺 <b>عیب‌یابی</b>\n"
         "آپتایم شنونده: {uptime} دقیقه · {pid}\n"
@@ -316,6 +320,10 @@ EN_CATALOG: dict[str, str] = {
     ),
     "status.btn.refresh": "🔄 Refresh",
     "status.btn.diag": "🩺 Diagnostics",
+    "status.grants": "🔐 Active session grants: {grants}",
+    "status.grants.none": "none",
+    "status.btn.revoke_grants": "🚫 Revoke all grants",
+    "grants.revoked": "🚫 All session grants revoked.",
     "diag.body": (
         "🩺 <b>Diagnostics</b>\n"
         "Listener uptime: {uptime} min · {pid}\n"
