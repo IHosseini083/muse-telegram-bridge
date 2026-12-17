@@ -37,9 +37,9 @@ credentials*.json
 *.log
 *.jsonl
 *.jsonl.old.gz
-state/
-exports/
-backup/
+/state/
+/exports/
+/backup/
 offset
 last_send
 *.heartbeat
