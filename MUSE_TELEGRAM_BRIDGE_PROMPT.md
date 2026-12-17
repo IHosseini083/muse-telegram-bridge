@@ -70,7 +70,7 @@ You are Muse. The user uploaded this specification and asked you to execute it e
 * Telegram is not a native Muse channel. Calling an external LLM API directly would create a separate agent without Muse's memory, files, and tools. Therefore, the bridge **relays Telegram updates into real Muse worker runs** via a platform hook, and the worker replies through `bin/tg.py`.
 * Platform hooks poll every few seconds, which is too slow for responsive chat UX. An **always-on `bin/listener.py` daemon** maintains Telegram's long-poll (`getUpdates`), enforces the owner-only firewall, gives instant feedback (👀 reaction, typing, thinking indicator), handles zero-token utility commands locally, and appends work items to `inbox.jsonl`. The hook script (`telegram-inbox.sh`) watches `inbox.jsonl` at 0.2 s intervals and wakes a Muse worker immediately.
 * **Recommended code organization (Python 3.11+ stdlib only at runtime):** keep `bin/tg.py` and `bin/listener.py` as thin executable facades backed by a clean layered `telegram_bridge/` package (`config`, `errors`, `logging_utils`, `state`, `presentation`, `transport`, `domain`, `entrypoints`) with inward-only dependencies and Protocol-based transport injection so every component is testable in isolation.
-* **VM Sleep Behavior:** when the Muse app is closed for a while, the VM pauses and all local processes/hooks/crons stop. Telegram retains undelivered updates (~24 h), which `listener.py` processes on wake. Muse's native **WhatsApp** channel *does* wake the VM on incoming user messages, making it a reliable manual wake button.
+* **Availability (sleep/inactive):** the bridge's availability depends on Muse being awake and active — when Muse is asleep or inactive, the bot does not reply until Muse wakes up. Telegram retains undelivered updates (~24 h), which `listener.py` processes after wake. Muse's native **WhatsApp** channel can wake Muse on incoming user messages, making it a reliable manual wake button.
 
 ```
 Telegram ──long-poll──▶ bin/listener.py (supervised daemon, sole getUpdates consumer)
@@ -820,7 +820,7 @@ Deliver a clear report in `<USER_LANGUAGE>` covering: bot handle, verified worki
 
 ## 12. Known Limits & Troubleshooting (Share Honestly with User)
 
-* **VM Sleep:** when the Muse app stays closed for a while, the VM pauses and listener/hooks/crons stop. Telegram holds updates for ~24 h and delivers them on wake. Wake Muse by opening the app or sending any WhatsApp message to Muse.
+* **Availability (sleep/inactive):** when Muse is asleep or inactive, the bot does not reply until Muse wakes up. Telegram holds updates for ~24 h and the listener processes them after wake. Wake Muse by opening the app or sending any WhatsApp message to Muse.
 * **Latency:** typical simple replies take ~8–12 s (worker cold start + generation + Telegram API RTT). Listener reactions and zero-token commands are instant.
 * **App-only approvals:** Muse's native permission, login, and payment cards can only be approved inside the Muse app.
 * **Quota:** only messages that wake a Muse worker consume Muse quota; zero-token listener commands do not.
