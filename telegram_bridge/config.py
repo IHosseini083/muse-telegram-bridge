@@ -36,6 +36,7 @@ ALLOWED_UPDATES: tuple[str, ...] = (
 SEND_METHODS: frozenset[str] = frozenset(
     {
         "sendMessage",
+        "sendRichMessage",
         "sendPhoto",
         "sendVideo",
         "sendAnimation",
@@ -86,6 +87,12 @@ class TelegramLimits:
     nudged_max_items: int = 100
     typewriter_min_chars: int = 60
     typewriter_max_chars: int = 3600
+    # Bot API 10.5 Rich Messages limits
+    rich_max_chars: int = 32_768
+    rich_max_blocks: int = 500
+    rich_max_nesting: int = 16
+    rich_max_media: int = 50
+    rich_max_table_cols: int = 20
 
 
 @dataclass(frozen=True, slots=True)
@@ -331,6 +338,7 @@ class BridgeConfig:
             "suggest": True,
             "timer": True,
             "stream": True,
+            "rich": True,
             "quiet": False,
             "quiet_from": "23:00",
             "quiet_to": "07:30",
@@ -465,3 +473,15 @@ def is_streaming_enabled(settings: dict[str, Any]) -> bool:
     if is_stream_env_disabled():
         return False
     return bool(settings.get("stream", True))
+
+
+def is_rich_env_disabled() -> bool:
+    """Return True when TG_NO_RICH=1 hard-overrides settings.rich."""
+    return os.environ.get("TG_NO_RICH", "").strip() == "1"
+
+
+def is_rich_enabled(settings: dict[str, Any]) -> bool:
+    """Return True when Bot API 10.5 Rich Messages are allowed by env and user settings."""
+    if is_rich_env_disabled():
+        return False
+    return bool(settings.get("rich", True))

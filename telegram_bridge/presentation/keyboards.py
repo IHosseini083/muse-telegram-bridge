@@ -5,7 +5,11 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from telegram_bridge.config import TelegramLimits, is_stream_env_disabled
+from telegram_bridge.config import (
+    TelegramLimits,
+    is_rich_env_disabled,
+    is_stream_env_disabled,
+)
 from telegram_bridge.errors import ValidationError
 from telegram_bridge.presentation.i18n import (
     DEFAULT_LOCALE,
@@ -154,6 +158,11 @@ def build_settings_buttons(
         if is_stream_env_disabled()
         else t("settings.stream", ui_lang, on=_on(settings.get("stream", True)))
     )
+    rich_btn_text = (
+        t("settings.rich_locked", ui_lang)
+        if is_rich_env_disabled()
+        else t("settings.rich", ui_lang, on=_on(settings.get("rich", True)))
+    )
 
     return [
         [{"text": t("settings.language", ui_lang, value=lang_label), "data": "set:language"}],
@@ -180,17 +189,20 @@ def build_settings_buttons(
         ],
         [
             {"text": stream_btn_text, "data": "set:stream"},
+            {"text": rich_btn_text, "data": "set:rich"},
+        ],
+        [
             {
                 "text": t("settings.quiet", ui_lang, on=_on(settings.get("quiet"))),
                 "data": "set:quiet",
             },
+            {"text": t("settings.anim", ui_lang, on=_on(settings.get("anim"))), "data": "set:anim"},
         ],
         [
-            {"text": t("settings.anim", ui_lang, on=_on(settings.get("anim"))), "data": "set:anim"},
             {
                 "text": t("settings.auto_topic", ui_lang, on=_on(settings.get("auto_topic"))),
                 "data": "set:auto_topic",
             },
+            {"text": t("settings.close", ui_lang), "data": "set:close"},
         ],
-        [{"text": t("settings.close", ui_lang), "data": "set:close"}],
     ]

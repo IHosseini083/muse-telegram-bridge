@@ -19,6 +19,7 @@ from typing import Any
 from telegram_bridge.config import (
     MESSAGE_EFFECTS,
     BridgeConfig,
+    is_rich_enabled,
     task_key,
 )
 from telegram_bridge.domain.approvals import ApprovalService
@@ -50,6 +51,11 @@ from telegram_bridge.presentation.i18n import (
     t,
 )
 from telegram_bridge.presentation.keyboards import build_keyboard
+from telegram_bridge.presentation.rich_render import (
+    build_input_rich_message,
+    should_use_rich,
+    split_rich_html,
+)
 from telegram_bridge.state.locking import set_private_mode
 from telegram_bridge.state.store import StateStore
 from telegram_bridge.transport.client import TelegramClient, is_quiet_time
@@ -137,7 +143,7 @@ class TelegramGateway:
             return {"ok": False, "cancelled": True}
 
         user_settings = self.store.get_settings()
-        body = rich_to_basic(text) if rich else text
+        raw_body = text
 
         bubble_id: int | None = None
         start_ts: float | None = None
@@ -156,26 +162,11 @@ class TelegramGateway:
             elapsed = time.time() - start_ts
             if elapsed >= self.config.timing.timer_threshold_s:
                 dur = int(elapsed)
-                body += t("timer.footer", ui_lang, duration=bidi_ltr(f"{dur // 60}:{dur % 60:02d}"))
+                raw_body += t(
+                    "timer.footer", ui_lang, duration=bidi_ltr(f"{dur // 60}:{dur % 60:02d}")
+                )
 
-        chunks = html_split(body, limit=self.config.limits.text_limit)
-        auto_file = long_mode == "auto" and (
-            len(chunks) > self.config.limits.max_auto_chunks or is_primarily_code_block(body)
-        )
         resolved_thread = self._resolve_thread(chat_id, thread, reply_to)
-
-        if long_mode == "file" or auto_file:
-            self.thinking.cleanup_bubble(chat_id, bubble_id)
-            return self._send_as_file(
-                chat_id=chat_id,
-                text=body,
-                reply_to=reply_to,
-                title=title,
-                file_name=file_name,
-                summary=summary,
-                thread=resolved_thread,
-                no_log=no_log,
-            )
 
         extra_rows: list[list[dict[str, Any]]] = []
         if actions and reply_to is not None and user_settings.get("actions"):
@@ -186,7 +177,7 @@ class TelegramGateway:
                 {"text": t("action.file", ui_lang), "data": f"act:file:{reply_to}"},
                 {"text": t("action.save", ui_lang), "data": "save:0"},
             ]
-            answer_lang = detect_language(strip_html(body), ignore_commands=False)
+            answer_lang = detect_language(strip_html(raw_body), ignore_commands=False)
             if answer_lang is not None and answer_lang != ui_lang:
                 action_row.append(
                     {"text": t("action.translate", ui_lang), "data": f"act:tr:{reply_to}"}
@@ -206,6 +197,56 @@ class TelegramGateway:
                     lambda cur: {**cur, **new_entries},
                 )
                 extra_rows.append(row)
+
+        # Bot API 10.5 Rich Messages: selectively used for structured/long rich answers.
+        # Secret guard runs BEFORE any rich conversion; rejects/limit errors fall back cleanly.
+        if (
+            long_mode != "file"
+            and is_rich_enabled(user_settings)
+            and should_use_rich(raw_body, explicit=rich, limits=self.config.limits)
+            and not self.thinking.streamer.secret_guard.contains_secret(strip_html(raw_body))
+        ):
+            rich_res = self._try_send_rich(
+                chat_id=chat_id,
+                task_id=task_id,
+                html_text=raw_body,
+                ui_lang=ui_lang,
+                reply_to=reply_to,
+                quote=quote,
+                buttons=buttons,
+                extra_rows=extra_rows,
+                silent=silent,
+                effect=effect,
+                resolved_thread=resolved_thread,
+                bubble_id=bubble_id,
+                active_draft_id=active_draft_id,
+                user_settings=user_settings,
+                no_log=no_log,
+            )
+            if rich_res is not None:
+                if keep_typing and task_id is not None:
+                    self.store.record_pending([task_key(chat_id, task_id)])
+                return rich_res
+
+        body = rich_to_basic(raw_body) if rich else raw_body
+
+        chunks = html_split(body, limit=self.config.limits.text_limit)
+        auto_file = long_mode == "auto" and (
+            len(chunks) > self.config.limits.max_auto_chunks or is_primarily_code_block(body)
+        )
+
+        if long_mode == "file" or auto_file:
+            self.thinking.cleanup_bubble(chat_id, bubble_id)
+            return self._send_as_file(
+                chat_id=chat_id,
+                text=body,
+                reply_to=reply_to,
+                title=title,
+                file_name=file_name,
+                summary=summary,
+                thread=resolved_thread,
+                no_log=no_log,
+            )
 
         # Multi-chunk answers cannot reuse the single thinking bubble; clean it up immediately.
         if bubble_id is not None and len(chunks) > 1:
@@ -301,6 +342,99 @@ class TelegramGateway:
             self.store.record_pending([task_key(chat_id, task_id)])
 
         return last or {"ok": False, "description": "no chunks"}
+
+    def _try_send_rich(
+        self,
+        *,
+        chat_id: int | str,
+        task_id: int | str | None,
+        html_text: str,
+        ui_lang: str,
+        reply_to: int | str | None,
+        quote: str | None,
+        buttons: Sequence[Sequence[Mapping[str, Any]]] | None,
+        extra_rows: list[list[dict[str, Any]]],
+        silent: bool,
+        effect: str | None,
+        resolved_thread: int | None,
+        bubble_id: int | None,
+        active_draft_id: int | None,
+        user_settings: Mapping[str, Any],
+        no_log: bool,
+    ) -> ApiResponse | None:
+        """Attempt Bot API 10.5 `sendRichMessage` delivery; return None to fall back cleanly."""
+        del active_draft_id  # Reserved for Phase 2 rich draft streaming
+        rich_chunks = split_rich_html(html_text, limits=self.config.limits)
+        if not rich_chunks:
+            return None
+
+        rich_payloads: list[dict[str, Any]] = []
+        for chunk in rich_chunks:
+            try:
+                rich_payloads.append(
+                    build_input_rich_message(chunk, ui_lang=ui_lang, limits=self.config.limits)
+                )
+            except ValidationError:
+                return None
+
+        last: ApiResponse | None = None
+        for idx, rich_msg in enumerate(rich_payloads):
+            if self.store.is_cancelled(chat_id, task_id):
+                return {"ok": False, "cancelled": True}
+            payload: dict[str, Any] = {
+                "chat_id": chat_id,
+                "rich_message": rich_msg,
+            }
+            if idx == 0 and reply_to is not None:
+                rp: dict[str, Any] = {
+                    "message_id": int(reply_to),
+                    "allow_sending_without_reply": True,
+                }
+                if quote:
+                    rp["quote"] = quote[: self.config.limits.quote_limit]
+                payload["reply_parameters"] = rp
+            if resolved_thread is not None:
+                payload["message_thread_id"] = resolved_thread
+            if silent:
+                payload["disable_notification"] = True
+            if (
+                effect
+                and user_settings.get("effects")
+                and str(chat_id) == str(self.config.owner_id)
+                and idx == 0
+            ):
+                payload["message_effect_id"] = MESSAGE_EFFECTS.get(effect, effect)
+            if idx == len(rich_payloads) - 1:
+                combined_rows = [list(r) for r in (buttons or [])] + extra_rows
+                if combined_rows:
+                    payload["reply_markup"] = build_keyboard(
+                        combined_rows, limits=self.config.limits
+                    )
+
+            res = self.transport.call("sendRichMessage", payload, no_log=no_log)
+            if not res.get("ok") and "message_effect_id" in payload:
+                payload.pop("message_effect_id", None)
+                res = self.transport.call("sendRichMessage", payload, no_log=no_log)
+            if (
+                not res.get("ok")
+                and "message_thread_id" in payload
+                and "message thread not found" in str(res.get("description") or "").lower()
+            ):
+                payload.pop("message_thread_id", None)
+                res = self.transport.call("sendRichMessage", payload, no_log=no_log)
+
+            if not res.get("ok"):
+                if idx == 0:
+                    # First rich chunk rejected -> fall back silently to plain HTML delivery.
+                    return None
+                return res
+
+            if idx == 0 and bubble_id is not None:
+                self.thinking.cleanup_bubble(chat_id, bubble_id)
+                bubble_id = None
+            last = res
+
+        return last
 
     def _maybe_typewriter_reveal(
         self,
@@ -574,9 +708,47 @@ class TelegramGateway:
         buttons: Sequence[Sequence[Mapping[str, Any]]] | None = None,
         no_log: bool = False,
         task: int | str | None = None,
+        rich: bool = False,
     ) -> ApiResponse:
-        """Edit an existing message or inline message safely."""
-        chunks = html_split(text, limit=self.config.limits.text_limit)
+        """Edit an existing message or inline message safely (supports Bot API 10.5 rich edit)."""
+        user_settings = self.store.get_settings()
+        ui_lang = self.language.resolve()
+        if not inline_message_id:
+            if chat_id is None or message_id is None:
+                return {"ok": False, "description": "edit requires --chat and --message-id"}
+            if self.store.is_cancelled(chat_id, task):
+                return {"ok": False, "cancelled": True}
+            self.thinking.consume(chat_id, task)
+
+        # Bot API 10.5 `editMessageText` with `rich_message` (falls back silently to plain HTML).
+        if (
+            is_rich_enabled(user_settings)
+            and should_use_rich(text, explicit=rich, limits=self.config.limits)
+            and not self.thinking.streamer.secret_guard.contains_secret(strip_html(text))
+        ):
+            try:
+                rich_msg = build_input_rich_message(
+                    text, ui_lang=ui_lang, limits=self.config.limits
+                )
+            except ValidationError:
+                rich_msg = None
+            if rich_msg is not None:
+                rich_payload: dict[str, Any] = {"rich_message": rich_msg}
+                if inline_message_id:
+                    rich_payload["inline_message_id"] = inline_message_id
+                else:
+                    rich_payload["chat_id"] = chat_id
+                    rich_payload["message_id"] = int(message_id)  # type: ignore[arg-type]
+                if buttons is not None:
+                    rich_payload["reply_markup"] = build_keyboard(
+                        buttons, limits=self.config.limits
+                    )
+                rich_res = self.transport.call("editMessageText", rich_payload, no_log=no_log)
+                if rich_res.get("ok"):
+                    return rich_res
+
+        plain_body = rich_to_basic(text) if rich else text
+        chunks = html_split(plain_body, limit=self.config.limits.text_limit)
         first_chunk = chunks[0] if chunks else ""
         if inline_message_id:
             payload: dict[str, Any] = {
@@ -585,14 +757,9 @@ class TelegramGateway:
                 "parse_mode": "HTML",
             }
         else:
-            if chat_id is None or message_id is None:
-                return {"ok": False, "description": "edit requires --chat and --message-id"}
-            if self.store.is_cancelled(chat_id, task):
-                return {"ok": False, "cancelled": True}
-            self.thinking.consume(chat_id, task)
             payload = {
                 "chat_id": chat_id,
-                "message_id": int(message_id),
+                "message_id": int(message_id),  # type: ignore[arg-type]
                 "text": first_chunk,
                 "parse_mode": "HTML",
             }
@@ -751,6 +918,7 @@ def build_arg_parser(default_owner_id: int) -> argparse.ArgumentParser:
     e.add_argument("--text", default="-")
     e.add_argument("--html", action="store_true")
     e.add_argument("--buttons")
+    e.add_argument("--rich", action="store_true")
     e.add_argument("--no-log", action="store_true")
     e.add_argument("--task")
 
@@ -913,6 +1081,7 @@ def dispatch_cli(gateway: TelegramGateway, args: argparse.Namespace) -> ApiRespo
             buttons=buttons,
             no_log=args.no_log,
             task=args.task,
+            rich=args.rich,
         )
 
     if cmd == "phase":

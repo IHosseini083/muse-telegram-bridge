@@ -7,7 +7,12 @@ import time
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from telegram_bridge.config import BridgeConfig, is_streaming_enabled, task_key
+from telegram_bridge.config import (
+    BridgeConfig,
+    is_rich_enabled,
+    is_streaming_enabled,
+    task_key,
+)
 from telegram_bridge.domain.approvals import ApprovalService
 from telegram_bridge.domain.callbacks import CallbackHandler
 from telegram_bridge.domain.commands import CommandHandler, message_to_item
@@ -112,6 +117,7 @@ class UpdateRouter:
             for key in ("length", "voice_lock", "actions", "suggest", "timer")
         }
         subset["stream"] = is_streaming_enabled(settings)
+        subset["rich"] = is_rich_enabled(settings)
         subset["language"] = self.language.resolve()
         subset["language_mode"] = self.language.mode()
         return subset

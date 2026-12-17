@@ -37,6 +37,7 @@ from telegram_bridge.errors import SecurityError, TransportError, ValidationErro
 from telegram_bridge.logging_utils import scrub_secrets
 from telegram_bridge.presentation.html_render import strip_html
 from telegram_bridge.presentation.keyboards import strip_keyboard_styles
+from telegram_bridge.presentation.rich_render import rich_to_plain_text
 from telegram_bridge.state.locking import set_private_mode
 from telegram_bridge.state.store import StateStore
 from telegram_bridge.transport.protocol import ApiResponse, CredentialProvider
@@ -503,6 +504,8 @@ class TelegramClient:
                     or payload.get("caption")
                     or ""
                 )
+                if not text and isinstance(payload.get("rich_message"), Mapping):
+                    text = rich_to_plain_text(payload["rich_message"])
                 if isinstance(text, str) and text:
                     hist.append(
                         {
