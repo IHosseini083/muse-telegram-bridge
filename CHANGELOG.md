@@ -8,6 +8,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Live private-chat draft & typewriter streaming via Telegram's official `sendMessageDraft` API (`telegram_bridge/domain/streaming.py`, `build_typewriter_frames()` in `html_render.py`):
+  - Thinking phase drafts in the owner's private chat with deterministic positive 32-bit `draft_id` per `chat_id:message_id`, `can_stop: true`, 10 s keepalive refresh, and immediate rate-limited `tg.py phase` pushes.
+  - 3-frame tag-balanced HTML typewriter reveal (30/65/90% + `▍` cursor, ~0.55 s spacing, capped at ~1.7 s total budget) for single-part replies (60–3600 visible UTF-16 chars) before the byte-identical final `sendMessage` replaces the draft.
+  - Cross-process per-chat flood limiter (`DraftRateLimiter`, `state/draft_rate.json`) enforcing `<= 2` draft calls/sec (`min_interval >= 0.5 s`), coalescing excess frames, honoring `429 retry_after`, and falling back silently to the thinking bubble on any rejection or `429`.
+  - Pre-slice `SecretGuard` and quiet-hours checks before any draft emission, plus cooperative `stopped_message_generation` cancel routing matching by `draft_id`/`message_id` with most-recent-draft tie-breaker.
+  - `TG_NO_STREAM=1` hard override (forwarded by `bin/ensure-listener.sh` and visibly indicated in `/settings` in `fa`/`en`) alongside the existing `settings.stream` toggle (ON by default for private chat).
+  - Unit & non-interference test suite (`tests/test_streaming.py`) covering tag balance, 32-bit `draft_id` isolation, 2/s rate limiting, 429/rejection fallback, `stopped_message_generation` cancel, keepalive/phase updates, secret/quiet-hours blocking, long/media/multi-part skips, group/inline exclusion, clean timeout/media finish, and byte-identical final `sendMessage` payloads.
 - Bilingual localization layer (`telegram_bridge/presentation/i18n.py`) with complete `fa` and `en` catalogs, missing-key fallback to `fa` (logged once), and Unicode BiDi isolate helpers (`LRI`/`PDI`) for mixed RTL/LTR strings.
 - Stdlib-only script-based language auto-detection (`telegram_bridge/domain/language.py`) ignoring slash commands, code blocks, URLs, `@mentions`, and short (<10 letter) messages, persisting `detected_language` in `state/language.json`.
 - `language` setting (`"auto" | "fa" | "en"`, default `"auto"`) in `settings.json`, exposed as an inline cycle button in `/settings` (`set:language`) and via the new `/language` command + picker (`lang:auto|fa|en`).

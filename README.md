@@ -16,7 +16,7 @@ Private, owner-only Telegram bridge for Muse. Relays owner Telegram messages int
 - **Feature limits:**
   - **Voice locked by default:** Voice notes, audio, and video notes are blocked locally (`voice_lock: true`) due to STT/TTS reliability (especially in Persian) until you explicitly unlock them.
   - **Telegram file limits:** Bot downloads are capped at **20 MB** and bot uploads at **50 MB** (enforced in code, alongside Telegram's 4096 UTF-16 text limit / 3900 safe cap, 1024 caption limit, and 10-item album cap).
-  - **No live typewriter/draft streaming:** Native `sendMessageDraft` streaming is not implemented yet; the bridge shows an edited thinking bubble with progress phases instead (and `--rich` uses the `rich_to_basic()` HTML fallback).
+  - **Live draft & typewriter streaming (private chat only):** Uses Telegram's official `sendMessageDraft` API in the owner's private chat for live thinking updates (`can_stop: true`, 10 s keepalive) and a 3-frame tag-balanced typewriter reveal (30/65/90% + `▍`, ~0.55 s spacing, capped at ~1.7 s) for single-part replies of 60–3600 chars before the final `sendMessage` replaces the draft. Enforces a hard per-chat flood limit (`<= 2` draft calls/sec, coalescing excess frames), respects `settings.stream` (ON by default) and `TG_NO_STREAM=1` (hard override), and falls back silently to the thinking bubble on any rejection or `429`. Groups, inline queries, long/multi-part answers, files, media, and `--rich` replies (`rich_to_basic()` fallback) keep the standard non-draft delivery.
   - **Group chats:** Accepted only when sent by the owner **and** explicitly mentioning `@<YOUR_BOT>` (word-boundary/entity match) or replying directly to one of the bot's own messages (`bot_id`).
 - **Privacy & local storage:** Conversation history (`history.jsonl`), inbox queue, reminders, settings, language state, bookmarks, exports, and logs are stored **locally on your Muse machine** under `~/hooks/state/telegram/` (`0700` directory, `0600` files; overrideable via `TG_STATE` or `config.local.json`), with short-lived temporary attachments in the system temp directory (`/tmp/tg_*`, auto-deleted after 24 h). Nothing is sent anywhere except `api.telegram.org` (Telegram Bot API) and Muse's normal operation.
 - **Support & updates:** Report bugs or issues in this repository — Meta/Muse and Telegram do not support this project. Updates are manual: pull the latest version, run the test suite, and redeploy (`systemctl stop telegram-listener && bash bin/ensure-listener.sh`).
@@ -80,7 +80,7 @@ Telegram Bot API
   │        │  2. SecretGuard (text, caption, edits) & Voice Lock
   │        │  3. Zero-token local commands & safe callback routing
   │        │  4. Queue-first: atomic append to inbox.jsonl under inbox.lock
-  │        │  5. Async UX feedback (👀 reaction, thinking bubble, typing)
+  │        │  5. Async UX feedback (👀 reaction, private-chat draft or thinking bubble, typing)
   │        ▼
   │   ~/hooks/state/telegram/inbox.jsonl
   │        │  atomic move under inbox.lock + orphan recovery + poison-pill quarantine
@@ -105,9 +105,9 @@ Dependencies point strictly inward with zero circular imports:
 | --- | --- | --- |
 | **Core** | `config.py`, `errors.py`, `logging_utils.py` | Frozen typed configuration (`BridgeConfig`, `BridgePaths`, `TelegramLimits`, `BridgeTiming`), typed exception hierarchy, secret-scrubbing structured JSON logger |
 | **State** | `state/locking.py`, `state/store.py` | Cross-platform exclusive locking (`fcntl.flock` + per-path `RLock` on POSIX; `msvcrt` + `RLock` on Windows), atomic `tmp.<pid>.<tid>` + `fsync` + `os.replace`, `0700`/`0600` permissions, corruption quarantine, locked JSONL log rotation |
-| **Presentation** | `presentation/i18n.py`, `presentation/html_render.py`, `presentation/keyboards.py` | Typed `fa`/`en` localization catalogs with fallback & BiDi isolates (`LRI`/`PDI`), UTF-16 `html_split`, `rich_to_basic`, RTL/LTR HTML export, 64-byte UTF-8 callback & `copy_text` validation |
+| **Presentation** | `presentation/i18n.py`, `presentation/html_render.py`, `presentation/keyboards.py` | Typed `fa`/`en` localization catalogs with fallback & BiDi isolates (`LRI`/`PDI`), UTF-16 `html_split`, tag-balanced `build_typewriter_frames`, `rich_to_basic`, RTL/LTR HTML export, 64-byte UTF-8 callback & `copy_text` validation |
 | **Transport** | `transport/protocol.py`, `transport/client.py` | `TelegramTransport` & `CredentialProvider` Protocols, unescaped surrogate URL builder, no-redirect opener, hard `chat_ok` guard, quiet hours, 429 `retry_after` retry, 50 MB upload / 20 MB streaming download caps, error scrubbing |
-| **Domain** | `domain/security.py`, `language.py`, `reminders.py`, `approvals.py`, `thinking.py`, `commands.py`, `callbacks.py`, `router.py` | Owner firewall, secret guard, stdlib script-based language detection (`auto`/`fa`/`en`), Persian/English reminders, atomic single-use approvals, per-bubble-locked thinking lifecycle, localized zero-token commands & callbacks, album buffering & queue-first routing |
+| **Domain** | `domain/security.py`, `language.py`, `streaming.py`, `reminders.py`, `approvals.py`, `thinking.py`, `commands.py`, `callbacks.py`, `router.py` | Owner firewall, secret guard, stdlib script-based language detection (`auto`/`fa`/`en`), `sendMessageDraft` streamer & cross-process per-chat flood limiter (`<= 2`/s), Persian/English reminders, atomic single-use approvals, draft/bubble thinking lifecycle, localized zero-token commands & callbacks, album buffering & queue-first routing |
 | **Entrypoints** | `entrypoints/gateway.py`, `entrypoints/daemon.py` | High-level `TelegramGateway` + CLI parser and `ListenerDaemon` (`getUpdates`, `wake_check`, `_health`, `_thinker`, `sd_notify`, graceful `SIGTERM` album flush) |
 | **Bin / Hooks** | `bin/tg.py`, `bin/listener.py`, `bin/ensure-listener.sh`, `hooks/telegram-inbox.sh` | Thin backward-compatible CLI/daemon facades, systemd watchdog starter, and atomic inbox-drain platform hook |
 
@@ -170,6 +170,7 @@ Precedence: **environment variables** > **`TG_CONFIG`** > **`./config.local.json
 | `TG_STATE` | `~/hooks/state/telegram` | Persistent runtime state directory (`0700`) |
 | `TG_HOST` | `api.telegram.org` | Telegram Bot API host |
 | `TG_CRED` | `custom.telegram-bot` | Muse `dynamic_credentials` provider ID |
+| `TG_NO_STREAM` | unset (`1` disables) | Hard-disables `sendMessageDraft` thinking & typewriter streaming (overrides `settings.stream`, indicated in `/settings`) |
 | `TG_SYNC_BG` | unset (`1` in tests) | Run post-queue feedback synchronously for deterministic tests |
 
 ---
@@ -246,7 +247,8 @@ Implemented in [telegram_bridge/domain/language.py](telegram_bridge/domain/langu
 | `inbox.jsonl` | `inbox.lock` | `listener.py` (append), `telegram-inbox.sh` (atomic move + orphan recovery) |
 | `inbox.archive.jsonl` | `inbox.archive.jsonl.lock` | `telegram-inbox.sh` (append), `listener.py` (locked rotation + `.old.gz`) |
 | `history.jsonl` | `history.jsonl.lock` | `listener.py` (user/markers/reactions), `tg.py` CLI (assistant), `listener.py` (rotation + `.old.gz`) |
-| `thinking.json` | `thinking.json.lock` + `bubble_<chat>_<msg>.lock` | `listener.py` (`_thinker`), `tg.py` (`consume_thinking`, `phase`) |
+| `thinking.json` | `thinking.json.lock` + `bubble_<chat>_<msg>.lock` | `listener.py` (`_thinker`), `tg.py` (`consume_state`, `phase`) |
+| `draft_rate.json` | `draft_rate.json.lock` | `listener.py` & `tg.py` (shared per-chat `<= 2`/s draft rate limiter & `429` cooldown) |
 | `pending.json`, `cancel.json`, `approvals.json`, `grants.json`, `reminders.json`, `settings.json`, `language.json`, `saved.json`, `prompts.json`, `modes.json`, `photo_menu.json`, `suggestions.json`, `allowed_chats.json`, `nudged.json` | `<file>.lock` | Atomic `locked_json_update` (`tmp.<pid>.<tid>` + `fsync` + `os.replace`) |
 | `offset` | `offset.lock` | `listener.py` only |
 | `loop.heartbeat`, `listener.heartbeat` | atomic replace | `listener.py`, `ensure-listener.sh` |
@@ -319,6 +321,5 @@ This repository ships ready-to-use agent customizations following the standard `
 
 ## Roadmap
 
-- Native `sendMessageDraft` typewriter streaming with runtime capability probing & caching
 - Structured `sendRichMessage` renderer when full schema stabilizes across Bot API clients
 - Optional animated emoji map (`animated_emoji.json`) builder and HTML injector

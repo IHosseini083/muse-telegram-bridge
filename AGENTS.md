@@ -14,7 +14,7 @@ Dependencies point strictly inward (zero circular imports):
 2. **State:** `telegram_bridge/state/locking.py`, `store.py` (atomic locked JSON/JSONL I/O)
 3. **Presentation:** `telegram_bridge/presentation/i18n.py`, `html_render.py`, `keyboards.py`
 4. **Transport:** `telegram_bridge/transport/protocol.py`, `client.py`
-5. **Domain:** `telegram_bridge/domain/security.py`, `language.py`, `reminders.py`, `approvals.py`, `thinking.py`, `commands.py`, `callbacks.py`, `router.py`
+5. **Domain:** `telegram_bridge/domain/security.py`, `language.py`, `streaming.py`, `reminders.py`, `approvals.py`, `thinking.py`, `commands.py`, `callbacks.py`, `router.py`
 6. **Entrypoints:** `telegram_bridge/entrypoints/gateway.py`, `daemon.py`
 7. **Facades & Ops:** `bin/tg.py`, `bin/listener.py`, `bin/ensure-listener.sh`, `hooks/telegram-inbox.sh`
 
