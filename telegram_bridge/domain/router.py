@@ -1,0 +1,552 @@
+"""Update dispatcher, album collector, and queue-first inbox pipeline."""
+
+from __future__ import annotations
+
+import threading
+import time
+from collections.abc import Mapping, Sequence
+from typing import Any
+
+from telegram_bridge.config import BridgeConfig, task_key
+from telegram_bridge.domain.approvals import ApprovalService
+from telegram_bridge.domain.callbacks import CallbackHandler
+from telegram_bridge.domain.commands import CommandHandler, message_to_item
+from telegram_bridge.domain.reminders import ReminderService, parse_when
+from telegram_bridge.domain.security import OwnerFirewall, SecretGuard
+from telegram_bridge.domain.thinking import ThinkingManager
+from telegram_bridge.presentation.keyboards import build_keyboard
+from telegram_bridge.state.store import StateStore
+from telegram_bridge.transport.protocol import TelegramTransport
+
+
+def _as_map(value: Any) -> Mapping[str, Any]:
+    return value if isinstance(value, Mapping) else {}
+
+
+class AlbumCollector:
+    """Buffers media_group_id items briefly and emits a single combined album item."""
+
+    def __init__(self, buffer_seconds: float = 1.2) -> None:
+        self._buffer_seconds = buffer_seconds
+        self._groups: dict[str, dict[str, Any]] = {}
+
+    @property
+    def has_pending(self) -> bool:
+        return bool(self._groups)
+
+    def clear(self) -> None:
+        self._groups.clear()
+
+    def collect(self, items: Sequence[dict[str, Any]], now: float) -> list[dict[str, Any]]:
+        """Buffer album items and release any groups whose buffer window elapsed."""
+        passthrough: list[dict[str, Any]] = []
+        for item in items:
+            gid = item.get("media_group_id")
+            if isinstance(gid, str) and gid:
+                entry = self._groups.setdefault(gid, {"items": [], "ts": now})
+                entry["items"].append(item)
+            else:
+                passthrough.append(item)
+
+        ready: list[dict[str, Any]] = []
+        for gid in list(self._groups):
+            if now - float(self._groups[gid]["ts"]) >= self._buffer_seconds:
+                ready.append(self._combine(self._groups.pop(gid)["items"]))
+        return passthrough + ready
+
+    def flush_all(self) -> list[dict[str, Any]]:
+        """Immediately emit all buffered albums (used on graceful shutdown)."""
+        ready: list[dict[str, Any]] = []
+        for gid in list(self._groups):
+            ready.append(self._combine(self._groups.pop(gid)["items"]))
+        return ready
+
+    @staticmethod
+    def _combine(group: list[dict[str, Any]]) -> dict[str, Any]:
+        base = dict(group[0])
+        base["photos"] = [g["photo_file_id"] for g in group if g.get("photo_file_id")]
+        base["documents"] = [g["document"] for g in group if g.get("document")]
+        base["videos"] = [g["video"] for g in group if g.get("video")]
+        base["text"] = next((str(g["text"]) for g in group if g.get("text")), "")
+        return base
+
+
+class UpdateRouter:
+    """Enforces owner firewall, secret guard, voice lock, and queue-first dispatch."""
+
+    def __init__(
+        self,
+        config: BridgeConfig,
+        store: StateStore,
+        transport: TelegramTransport,
+        firewall: OwnerFirewall,
+        secret_guard: SecretGuard,
+        reminders: ReminderService,
+        approvals: ApprovalService,
+        thinking: ThinkingManager,
+        commands: CommandHandler,
+        callbacks: CallbackHandler,
+        albums: AlbumCollector | None = None,
+    ) -> None:
+        self.config = config
+        self.store = store
+        self.transport = transport
+        self.firewall = firewall
+        self.secret_guard = secret_guard
+        self.reminders = reminders
+        self.approvals = approvals
+        self.thinking = thinking
+        self.commands = commands
+        self.callbacks = callbacks
+        self.albums = albums or AlbumCollector(config.timing.album_buffer_s)
+
+    def settings_subset(self) -> dict[str, Any]:
+        """Return compact user preference flags attached to queued worker items."""
+        settings = self.store.get_settings()
+        return {
+            key: settings.get(key)
+            for key in ("length", "voice_lock", "actions", "suggest", "timer", "stream")
+        }
+
+    def dispatch(self, update: Mapping[str, Any]) -> list[dict[str, Any]]:
+        """Process one Telegram Update behind the HARD owner-only firewall."""
+        sid, kind, drop_chat_id = self.firewall.extract_sender(update)
+        if not self.firewall.is_owner(sid):
+            # HARD INVARIANT: non-owners get ZERO API calls, ZERO queued items, IDs-only log.
+            self.store.log_dropped(
+                update_id=update.get("update_id"),
+                reason="not_owner" if sid is not None else "unsupported",
+                from_id=sid,
+                chat_id=drop_chat_id,
+            )
+            return []
+
+        if kind == "message":
+            msg = update.get("message")
+            return self._handle_message(msg) if isinstance(msg, Mapping) else []
+        if kind == "edited_message":
+            msg = update.get("edited_message")
+            return self._handle_edited_message(msg) if isinstance(msg, Mapping) else []
+        if kind == "callback_query":
+            cb = update.get("callback_query")
+            return self.callbacks.handle(cb) if isinstance(cb, Mapping) else []
+        if kind == "inline_query":
+            iq = update.get("inline_query")
+            if isinstance(iq, Mapping):
+                self._handle_inline_query(iq)
+            return []
+        if kind == "chosen_inline_result":
+            res = update.get("chosen_inline_result")
+            if not isinstance(res, Mapping):
+                return []
+            return [
+                {
+                    "type": "inline",
+                    "inline_message_id": res.get("inline_message_id"),
+                    "inline_kind": res.get("result_id"),
+                    "inline_task": res.get("query"),
+                    "chat_id": self.config.owner_id,
+                    "message_id": None,
+                    "text": str(res.get("query") or ""),
+                }
+            ]
+        if kind == "message_reaction":
+            reaction = update.get("message_reaction")
+            if isinstance(reaction, Mapping):
+                self._handle_reaction(reaction)
+            return []
+        if kind == "stopped_message_generation":
+            stopped = update.get("stopped_message_generation")
+            if isinstance(stopped, Mapping):
+                chat = _as_map(stopped.get("chat"))
+                cid = chat.get("id", self.config.owner_id)
+                self.commands.stop_flow(cid, None)
+            return []
+        return []
+
+    def _redact_secret_message(self, message: Mapping[str, Any]) -> list[dict[str, Any]]:
+        chat = _as_map(message.get("chat"))
+        chat_id = chat.get("id", self.config.owner_id)
+        mid = message.get("message_id")
+        res = self.transport.call("deleteMessage", {"chat_id": chat_id, "message_id": mid})
+        if res.get("ok"):
+            self.commands.send_local(
+                chat_id,
+                "🗑 حذف شد — اطلاعات محرمانه را فقط از فرم امن وارد کن، هرگز در چت نفرست.",
+            )
+        else:
+            self.commands.send_local(
+                chat_id,
+                "⚠️ این پیام حاوی اطلاعات محرمانه است؛ "
+                "خودت همین حالا حذفش کن و فقط از فرم امن واردش کن.",
+            )
+        return [
+            {
+                "type": None,
+                "message_id": mid,
+                "chat_id": chat_id,
+                "message_thread_id": message.get("message_thread_id"),
+                "text": "[REDACTED-SECRET]",
+                "thinking": "bubble",
+            }
+        ]
+
+    def _handle_edited_message(self, message: Mapping[str, Any]) -> list[dict[str, Any]]:
+        chat = _as_map(message.get("chat"))
+        if chat.get("type") != "private" and not self.firewall.is_group_invoked(message):
+            return []
+        body = str(message.get("text") or message.get("caption") or "")
+        if self.secret_guard.contains_secret(body):
+            return self._redact_secret_message(message)
+        return [message_to_item(message, "edit")]
+
+    def _handle_message(self, message: Mapping[str, Any]) -> list[dict[str, Any]]:
+        chat = _as_map(message.get("chat"))
+        chat_id = chat.get("id", self.config.owner_id)
+        text = str(message.get("text") or "")
+        caption = str(message.get("caption") or "")
+        combined_text = text or caption
+
+        # Record topic service messages without queueing.
+        if (
+            message.get("forum_topic_created")
+            or message.get("forum_topic_edited")
+            or message.get("forum_topic_closed")
+        ):
+            self.store.append_jsonl_locked(
+                self.store.paths.topics,
+                [
+                    {
+                        "ts": time.time(),
+                        "thread": message.get("message_thread_id"),
+                        "chat_id": chat_id,
+                    }
+                ],
+            )
+            return []
+
+        if chat.get("type") in ("group", "supergroup"):
+            if not self.firewall.is_group_invoked(message):
+                return []
+            self.store.allow_chat(chat_id)
+
+        # Record private topic thread mapping on inbound owner messages.
+        if (
+            str(chat_id) == str(self.config.owner_id)
+            and isinstance(message.get("message_thread_id"), int)
+            and isinstance(message.get("message_id"), int)
+        ):
+            self.store.record_thread(int(message["message_id"]), int(message["message_thread_id"]))
+
+        # Secret guard covers BOTH text AND caption before any queueing or history logging.
+        if self.secret_guard.contains_secret(combined_text):
+            return self._redact_secret_message(message)
+
+        # Voice lock
+        if self.store.get_settings().get("voice_lock") and (
+            message.get("voice") or message.get("audio") or message.get("video_note")
+        ):
+            self.commands.send_local(
+                chat_id,
+                "🔒 ورودی صوتی خاموش است — لطفاً تایپ کن.",
+                reply_to=message.get("message_id"),
+            )
+            return []
+
+        # Slash commands
+        if text.startswith("/"):
+            return self.commands.handle(message, text)
+
+        # Pending mode prompt continuation
+        pending_mode = self._pop_active_mode(chat_id)
+        if pending_mode is not None:
+            prompt_id = pending_mode.get("prompt_id")
+            if isinstance(prompt_id, int):
+                self.transport.call(
+                    "editMessageText",
+                    {
+                        "chat_id": chat_id,
+                        "message_id": prompt_id,
+                        "text": "✅ دریافت شد، در حال انجام…",
+                        "parse_mode": "HTML",
+                        "reply_markup": build_keyboard([]),
+                    },
+                    no_log=True,
+                )
+            item = message_to_item(message)
+            item["mode"] = pending_mode.get("mode")
+            return [item]
+
+        # Photo without caption (single photo, not part of an album) -> quick menu
+        if (
+            message.get("photo")
+            and not caption
+            and not message.get("media_group_id")
+            and chat.get("type") == "private"
+        ):
+            mid = message.get("message_id")
+            photos = message["photo"]
+            if isinstance(mid, int) and isinstance(photos, list) and photos:
+                file_id = photos[-1].get("file_id")
+                menu_res = self.commands.send_local(
+                    chat_id,
+                    "📷 با این عکس چه کار کنم؟",
+                    reply_to=mid,
+                    buttons=[
+                        [
+                            {"text": "📝 توضیح بده", "data": f"img:desc:{mid}"},
+                            {"text": "🔤 متن را بخوان", "data": f"img:ocr:{mid}"},
+                        ],
+                        [
+                            {"text": "🎨 ویرایش کن", "data": f"img:edit:{mid}"},
+                            {"text": "✨ مشابه بساز", "data": f"img:like:{mid}"},
+                        ],
+                    ],
+                )
+                menu_res_obj = menu_res.get("result")
+                menu_msg_id = (
+                    menu_res_obj.get("message_id") if isinstance(menu_res_obj, dict) else None
+                )
+                self.store.update_dict(
+                    self.store.paths.photo_menu,
+                    lambda cur: {
+                        **cur,
+                        str(mid): {
+                            "file_id": file_id,
+                            "menu_msg_id": menu_msg_id,
+                            "chat_id": chat_id,
+                            "ts": time.time(),
+                        },
+                    },
+                )
+                return []
+
+        # Text sent within 10 min after a captionless photo attaches to that photo.
+        if text and chat.get("type") == "private" and not message.get("reply_to_message"):
+            attached = self._pop_recent_photo(chat_id)
+            if attached is not None:
+                menu_msg_id = attached.get("menu_msg_id")
+                if isinstance(menu_msg_id, int):
+                    self.transport.call(
+                        "editMessageReplyMarkup",
+                        {
+                            "chat_id": chat_id,
+                            "message_id": menu_msg_id,
+                            "reply_markup": build_keyboard([]),
+                        },
+                        no_log=True,
+                    )
+                item = message_to_item(message)
+                item["photo_file_id"] = attached.get("file_id")
+                item["photo_attached"] = True
+                return [item]
+
+        # Reply with just a time expression -> quick reminder
+        reply_to = message.get("reply_to_message")
+        if isinstance(reply_to, Mapping) and text:
+            tz = str(self.store.get_settings().get("timezone") or self.config.timezone)
+            ts, rest = parse_when(text, tz=tz, allow_bare_hour=False)
+            if ts is not None and not rest:
+                rem_text = str(reply_to.get("text") or reply_to.get("caption") or "یادآوری")[:200]
+                self.reminders.add(ts, rem_text, reply_to.get("message_id"))
+                self.commands.send_local(
+                    chat_id,
+                    "⏰ یادآوری ثبت شد.",
+                    reply_to=message.get("message_id"),
+                )
+                return []
+
+        return [message_to_item(message)]
+
+    def _pop_active_mode(self, chat_id: int | str) -> dict[str, Any] | None:
+        now = time.time()
+        ttl = self.config.timing.mode_prompt_ttl_s
+        chat_str = str(chat_id)
+        popped: list[dict[str, Any] | None] = [None]
+
+        def _extract(cur: dict[str, Any]) -> dict[str, Any]:
+            rec = cur.get(chat_str)
+            if not isinstance(rec, Mapping):
+                return cur
+            if now - float(rec.get("ts", 0)) < ttl:
+                popped[0] = dict(rec)
+            return {k: v for k, v in cur.items() if k != chat_str}
+
+        self.store.update_dict(self.store.paths.modes, _extract)
+        return popped[0]
+
+    def _pop_recent_photo(self, chat_id: int | str) -> dict[str, Any] | None:
+        now = time.time()
+        ttl = self.config.timing.photo_menu_ttl_s
+        popped: list[dict[str, Any] | None] = [None]
+
+        def _extract(cur: dict[str, Any]) -> dict[str, Any]:
+            best_key: str | None = None
+            best_ts = 0.0
+            for k, v in cur.items():
+                if not isinstance(v, Mapping):
+                    continue
+                ts = float(v.get("ts", 0))
+                if (
+                    now - ts < ttl
+                    and str(v.get("chat_id", self.config.owner_id)) == str(chat_id)
+                    and ts >= best_ts
+                ):
+                    best_ts = ts
+                    best_key = k
+            if best_key is None:
+                return cur
+            popped[0] = dict(cur[best_key])
+            return {k: v for k, v in cur.items() if k != best_key}
+
+        self.store.update_dict(self.store.paths.photo_menu, _extract)
+        return popped[0]
+
+    def _handle_inline_query(self, query_obj: Mapping[str, Any]) -> None:
+        query = str(query_obj.get("query") or "")
+        options = (
+            ("ask", "🧠 بپرس"),
+            ("tr", "🌐 ترجمه"),
+            ("rw", "✍️ بازنویسی"),
+            ("srch", "🔎 جستجو"),
+        )
+        results = [
+            {
+                "type": "article",
+                "id": rid,
+                "title": title,
+                "description": query[:80],
+                "input_message_content": {"message_text": "🧠 در حال فکر کردن…"},
+                "reply_markup": build_keyboard([[{"text": "⏹ توقف", "data": "noop"}]]),
+            }
+            for rid, title in options
+        ]
+        self.transport.call(
+            "answerInlineQuery",
+            {
+                "inline_query_id": query_obj.get("id"),
+                "results": results,
+                "cache_time": 0,
+                "is_personal": True,
+            },
+        )
+
+    def _handle_reaction(self, reaction: Mapping[str, Any]) -> None:
+        chat = _as_map(reaction.get("chat"))
+        chat_id = chat.get("id")
+        new_list = reaction.get("new_reaction")
+        emojis = [
+            str(x.get("emoji"))
+            for x in (new_list if isinstance(new_list, list) else [])
+            if isinstance(x, Mapping) and x.get("type") == "emoji" and x.get("emoji")
+        ]
+        self.store.append_jsonl_locked(
+            self.store.paths.history,
+            [
+                {
+                    "ts": time.time(),
+                    "role": "reaction",
+                    "text": " ".join(emojis),
+                    "chat_id": chat_id,
+                    "message_id": reaction.get("message_id"),
+                }
+            ],
+        )
+        if "👎" in emojis and chat_id == self.config.owner_id:
+            mid = reaction.get("message_id")
+            self.commands.send_local(
+                chat_id,
+                "متأسفم که خوب نبود. چه کار کنم؟",
+                buttons=[
+                    [
+                        {"text": "🔄 دوباره تلاش کن", "data": f"act:regen:{mid}"},
+                        {"text": "📖 بیشتر توضیح بده", "data": f"act:long:{mid}"},
+                    ]
+                ],
+            )
+
+    def mark_concurrent(self, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Tag items when another task is still active in pending.json."""
+        pending = self.store.read_pending()
+        now = time.time()
+        fresh = {k: v for k, v in pending.items() if now - v < self.config.timing.pending_fresh_s}
+        if not fresh:
+            return items
+        active_key = list(fresh)[-1]
+        active_mid = active_key.split(":")[-1]
+        active_text = ""
+        hist = self.store.read_jsonl(self.store.paths.history, limit=40)
+        for row in reversed(hist):
+            if row.get("role") == "user" and str(row.get("message_id")) == active_mid:
+                active_text = str(row.get("text") or "")[:200]
+                break
+        for item in items:
+            item["concurrent"] = True
+            item["active_task_id"] = active_key
+            if active_text:
+                item["active_task_text"] = active_text
+        return items
+
+    def queue_items(self, items: list[dict[str, Any]]) -> None:
+        """Queue-first invariant: append to inbox.jsonl under inbox.lock BEFORE feedback calls."""
+        if not items:
+            return
+        tagged = self.mark_concurrent(items)
+        prefs = self.settings_subset()
+        for item in tagged:
+            item["prefs"] = prefs
+
+        # 1. QUEUE FIRST under inbox.lock so the hook wakes a worker in < 0.3 s.
+        self.store.append_jsonl_locked(
+            self.store.paths.inbox,
+            tagged,
+            lock_path=self.store.paths.inbox_lock,
+        )
+
+        # 2. Record per-task pending entries.
+        pending_keys = [
+            task_key(item["chat_id"], item["message_id"])
+            for item in tagged
+            if item.get("message_id") is not None and item.get("chat_id") is not None
+        ]
+        if pending_keys:
+            self.store.record_pending(pending_keys)
+
+        # 3. Auto-log incoming owner user messages (never raw secrets, already redacted above).
+        now = time.time()
+        hist_rows = [
+            {
+                "ts": now,
+                "role": "user",
+                "text": str(item.get("text") or ""),
+                "thread": item.get("message_thread_id"),
+                "chat_id": item.get("chat_id"),
+                "message_id": item.get("message_id"),
+            }
+            for item in tagged
+            if item.get("type") in (None, "group", "edit") and item.get("text")
+        ]
+        if hist_rows:
+            self.store.append_jsonl_locked(self.store.paths.history, hist_rows)
+
+        # 4. Feedback off the wake path (sync in tests when sync_bg=True).
+        def _feedback() -> None:
+            for item in tagged:
+                mid = item.get("message_id")
+                cid = item.get("chat_id")
+                if mid is not None and cid is not None:
+                    self.transport.call(
+                        "setMessageReaction",
+                        {
+                            "chat_id": cid,
+                            "message_id": mid,
+                            "reaction": [{"type": "emoji", "emoji": "👀"}],
+                        },
+                    )
+                    self.thinking.start(cid, mid, self.commands.send_local)
+                    self.transport.call("sendChatAction", {"chat_id": cid, "action": "typing"})
+
+        if self.config.sync_bg:
+            _feedback()
+        else:
+            threading.Thread(target=_feedback, daemon=True).start()

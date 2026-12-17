@@ -1,0 +1,574 @@
+"""Safe, complete callback_query router covering every Appendix B namespace."""
+
+from __future__ import annotations
+
+import html
+import time
+import uuid
+from collections.abc import Mapping
+from typing import Any
+
+from telegram_bridge.config import BridgeConfig
+from telegram_bridge.domain.approvals import ApprovalService
+from telegram_bridge.domain.commands import CommandHandler
+from telegram_bridge.domain.reminders import ReminderService
+from telegram_bridge.presentation.keyboards import build_keyboard, build_settings_buttons
+from telegram_bridge.state.store import StateStore
+from telegram_bridge.transport.protocol import TelegramTransport
+
+_PERSISTENT_PREFIXES: tuple[str, ...] = (
+    "act:",
+    "file:",
+    "stop:",
+    "sug:",
+    "set:",
+    "save:",
+    "appr:",
+    "rem:",
+    "undo:",
+    "img:",
+    "mode:",
+)
+
+
+def _as_map(value: Any) -> Mapping[str, Any]:
+    return value if isinstance(value, Mapping) else {}
+
+
+def _parse_non_negative_int(raw: str) -> int | None:
+    if not raw.isdigit():
+        return None
+    val = int(raw)
+    return val if val >= 0 else None
+
+
+def _preserve_button_with_mark(button: Mapping[str, Any], selected_data: str) -> dict[str, Any]:
+    """Copy a raw Telegram InlineKeyboardButton while adding ✓ only to the tapped button."""
+    out = dict(button)
+    if out.get("callback_data") == selected_data:
+        text = str(out.get("text") or "")
+        if not text.startswith("✓"):
+            out["text"] = f"✓ {text}"
+    return out
+
+
+class CallbackHandler:
+    """Routes owner callback_query updates safely; every button answers cleanly."""
+
+    def __init__(
+        self,
+        config: BridgeConfig,
+        store: StateStore,
+        transport: TelegramTransport,
+        commands: CommandHandler,
+        reminders: ReminderService,
+        approvals: ApprovalService,
+    ) -> None:
+        self.config = config
+        self.store = store
+        self.transport = transport
+        self.commands = commands
+        self.reminders = reminders
+        self.approvals = approvals
+
+    def handle(self, cb: Mapping[str, Any]) -> list[dict[str, Any]]:
+        """Answer callback_query immediately and execute or queue its action safely."""
+        data = str(cb.get("data") or "")
+        msg = _as_map(cb.get("message"))
+        chat = _as_map(msg.get("chat"))
+        chat_id = chat.get("id", self.config.owner_id)
+        msg_id = msg.get("message_id")
+        markup = _as_map(msg.get("reply_markup"))
+        raw_keyboard = markup.get("inline_keyboard")
+        kb_rows = raw_keyboard if isinstance(raw_keyboard, list) else []
+
+        label = ""
+        for row in kb_rows:
+            if not isinstance(row, list):
+                continue
+            for btn in row:
+                if isinstance(btn, Mapping) and btn.get("callback_data") == data:
+                    label = str(btn.get("text") or "")
+
+        self.transport.call(
+            "answerCallbackQuery",
+            {
+                "callback_query_id": cb.get("id"),
+                "text": f"✓ {label}"[:60] if label else "✓",
+            },
+        )
+
+        # Mark selection on one-shot menus while preserving non-callback button fields intact.
+        if (
+            not data.startswith(_PERSISTENT_PREFIXES)
+            and data != "noop"
+            and isinstance(msg_id, int)
+            and label
+            and not label.startswith("✓")
+            and kb_rows
+        ):
+            updated_rows = [
+                [_preserve_button_with_mark(b, data) for b in row if isinstance(b, Mapping)]
+                for row in kb_rows
+                if isinstance(row, list)
+            ]
+            self.transport.call(
+                "editMessageReplyMarkup",
+                {
+                    "chat_id": chat_id,
+                    "message_id": msg_id,
+                    "reply_markup": {"inline_keyboard": updated_rows},
+                },
+                no_log=True,
+            )
+
+        if data == "noop":
+            return []
+        if data.startswith("cmd:"):
+            name = data[4:]
+            fake_msg = {
+                "chat": {"id": chat_id, "type": chat.get("type", "private")},
+                "message_id": msg_id,
+                "message_thread_id": msg.get("message_thread_id"),
+                "text": "/" + name,
+            }
+            return self.commands.handle(fake_msg, "/" + name)
+        if data == "mode:cancel":
+            self.store.update_dict(
+                self.store.paths.modes,
+                lambda cur: {k: v for k, v in cur.items() if k != str(chat_id)},
+            )
+            if isinstance(msg_id, int):
+                self.transport.call(
+                    "editMessageText",
+                    {
+                        "chat_id": chat_id,
+                        "message_id": msg_id,
+                        "text": "❌ لغو شد.",
+                        "parse_mode": "HTML",
+                        "reply_markup": build_keyboard([]),
+                    },
+                    no_log=True,
+                )
+            return []
+        if data.startswith("set:"):
+            return self._handle_settings(chat_id, msg_id, data[4:])
+        if data.startswith("stop:"):
+            self.commands.stop_flow(chat_id, data[5:] or None)
+            return []
+        if data.startswith("act:"):
+            return self._handle_action(chat_id, msg, data)
+        if data.startswith("sug:"):
+            return self._handle_suggestion(chat_id, msg_id, data[4:])
+        if data == "save:0":
+            return self._handle_save_bookmark(chat_id, msg)
+        if data.startswith(("svd:", "sv:")):
+            return self._handle_saved_action(chat_id, data)
+        if data.startswith(("prd:", "pr:")):
+            return self._handle_prompt_action(chat_id, msg_id, data)
+        if data.startswith("file:"):
+            return self._handle_file_resend(chat_id, data[5:])
+        if data.startswith("jump:"):
+            target = _parse_non_negative_int(data[5:])
+            if target is not None:
+                self.commands.send_local(chat_id, "↗️", reply_to=target)
+            else:
+                self.commands.send_local(chat_id, "این دکمه دیگر فعال نیست.")
+            return []
+        if data.startswith("undo:"):
+            return self._handle_undo(chat_id, msg_id, data[5:])
+        if data.startswith("img:"):
+            return self._handle_photo_menu(chat_id, msg_id, data)
+        if data.startswith("rem:"):
+            return self._handle_reminder(chat_id, msg_id, data)
+        if data.startswith("appr:"):
+            return self._handle_approval(chat_id, msg_id, data)
+        if data.startswith("cred_done:"):
+            return [
+                {
+                    "type": "button",
+                    "button_data": data,
+                    "button_label": label,
+                    "chat_id": chat_id,
+                    "message_id": msg_id,
+                    "text": "",
+                }
+            ]
+        if data.startswith(("cron_cancel:", "pick:")):
+            return [
+                {
+                    "type": "button",
+                    "button_data": data,
+                    "button_label": label,
+                    "chat_id": chat_id,
+                    "message_id": msg_id,
+                    "buttons_message_text": str(msg.get("text") or ""),
+                    "text": "",
+                }
+            ]
+
+        self.commands.send_local(chat_id, "این دکمه دیگر فعال نیست.")
+        return []
+
+    def _handle_settings(self, chat_id: int | str, msg_id: Any, key: str) -> list[dict[str, Any]]:
+        if key == "close":
+            if isinstance(msg_id, int):
+                self.transport.call("deleteMessage", {"chat_id": chat_id, "message_id": msg_id})
+            return []
+        current = self.store.get_settings()
+        if key == "length":
+            order = ("short", "normal", "detailed")
+            cur_val = str(current.get("length", "normal"))
+            idx = order.index(cur_val) if cur_val in order else 1
+            updated = self.store.update_settings({"length": order[(idx + 1) % len(order)]})
+        elif key in current and isinstance(current[key], bool):
+            updated = self.store.update_settings({key: not current[key]})
+        else:
+            updated = current
+        if isinstance(msg_id, int):
+            self.transport.call(
+                "editMessageText",
+                {
+                    "chat_id": chat_id,
+                    "message_id": msg_id,
+                    "text": "⚙️ <b>تنظیمات</b>",
+                    "parse_mode": "HTML",
+                    "reply_markup": build_keyboard(build_settings_buttons(updated)),
+                },
+                no_log=True,
+            )
+        return []
+
+    def _handle_action(
+        self, chat_id: int | str, msg: Mapping[str, Any], data: str
+    ) -> list[dict[str, Any]]:
+        parts = data.split(":", 2)
+        if len(parts) != 3:
+            self.commands.send_local(chat_id, "این دکمه دیگر فعال نیست.")
+            return []
+        _, action, src = parts
+        if action not in ("regen", "short", "long", "file", "tr", "cont"):
+            self.commands.send_local(chat_id, "این دکمه دیگر فعال نیست.")
+            return []
+        item: dict[str, Any] = {
+            "type": "action",
+            "action": action,
+            "chat_id": chat_id,
+            "message_id": int(src) if src.isdigit() else None,
+            "answer_text": str(msg.get("text") or ""),
+            "text": "",
+        }
+        if action == "cont":
+            progress_rows = self.store.read_jsonl(self.store.paths.progress)
+            item["progress"] = [r for r in progress_rows if str(r.get("task")) == src][-20:]
+        return [item]
+
+    def _handle_suggestion(self, chat_id: int | str, msg_id: Any, sid: str) -> list[dict[str, Any]]:
+        sug = self.store.read_dict(self.store.paths.suggestions)
+        rec = sug.get(sid)
+        if (
+            isinstance(rec, Mapping)
+            and rec.get("q")
+            and time.time() - float(rec.get("ts", 0)) < self.config.timing.suggestion_ttl_s
+        ):
+            return [
+                {
+                    "type": None,
+                    "chat_id": chat_id,
+                    "message_id": msg_id,
+                    "text": str(rec["q"]),
+                    "suggested": True,
+                    "thinking": "bubble",
+                }
+            ]
+        self.commands.send_local(chat_id, "این پیشنهاد منقضی شده.")
+        return []
+
+    def _handle_save_bookmark(
+        self, chat_id: int | str, msg: Mapping[str, Any]
+    ) -> list[dict[str, Any]]:
+        entry = {
+            "id": uuid.uuid4().hex[:8],
+            "text": str(msg.get("text") or msg.get("caption") or ""),
+            "message_id": msg.get("message_id"),
+            "chat_id": chat_id,
+            "ts": time.time(),
+        }
+        cap = self.config.limits.saved_max_items
+        self.store.update_list(
+            self.store.paths.saved,
+            lambda cur: [*cur, entry][-cap:],
+        )
+        self.commands.send_local(chat_id, "⭐ ذخیره شد.")
+        return []
+
+    def _handle_saved_action(self, chat_id: int | str, data: str) -> list[dict[str, Any]]:
+        prefix, token = data.split(":", 1)
+        is_delete = prefix == "svd"
+        found: list[dict[str, Any] | None] = [None]
+
+        def _mutate(cur: list[Any]) -> list[Any]:
+            target_idx: int | None = None
+            for i, item in enumerate(cur):
+                if isinstance(item, Mapping) and str(item.get("id") or "") == token:
+                    target_idx = i
+                    break
+            if target_idx is None:
+                parsed = _parse_non_negative_int(token)
+                if parsed is not None and parsed < len(cur):
+                    target_idx = parsed
+            if target_idx is None:
+                return cur
+            entry = cur[target_idx]
+            if isinstance(entry, Mapping):
+                found[0] = dict(entry)
+            if is_delete:
+                return [item for i, item in enumerate(cur) if i != target_idx]
+            return cur
+
+        if is_delete:
+            self.store.update_list(self.store.paths.saved, _mutate)
+            if found[0] is not None:
+                self.commands.send_local(chat_id, "🗑 حذف شد.")
+            else:
+                self.commands.send_local(chat_id, "این مورد دیگر موجود نیست.")
+            return []
+
+        saved = self.store.read_list(self.store.paths.saved)
+        _mutate(saved)
+        rec = found[0]
+        if rec is None:
+            self.commands.send_local(chat_id, "این مورد دیگر موجود نیست.")
+            return []
+        if rec.get("message_id"):
+            self.transport.call(
+                "copyMessage",
+                {
+                    "chat_id": chat_id,
+                    "from_chat_id": rec.get("chat_id", chat_id),
+                    "message_id": rec["message_id"],
+                },
+            )
+        else:
+            self.commands.send_local(chat_id, html.escape(str(rec.get("text") or "")))
+        return []
+
+    def _handle_prompt_action(
+        self, chat_id: int | str, msg_id: Any, data: str
+    ) -> list[dict[str, Any]]:
+        prefix, raw_idx = data.split(":", 1)
+        idx = _parse_non_negative_int(raw_idx)
+        if idx is None:
+            self.commands.send_local(chat_id, "این دکمه دیگر فعال نیست.")
+            return []
+        if prefix == "prd":
+            deleted = [False]
+
+            def _drop(cur: list[Any]) -> list[Any]:
+                if idx < len(cur):
+                    deleted[0] = True
+                    return [item for i, item in enumerate(cur) if i != idx]
+                return cur
+
+            self.store.update_list(self.store.paths.prompts, _drop)
+            self.commands.send_local(
+                chat_id, "🗑 حذف شد." if deleted[0] else "این قالب دیگر موجود نیست."
+            )
+            return []
+
+        prompts = self.store.read_list(self.store.paths.prompts)
+        if idx < len(prompts) and isinstance(prompts[idx], Mapping):
+            rec = prompts[idx]
+            return [
+                {
+                    "type": None,
+                    "chat_id": chat_id,
+                    "message_id": msg_id,
+                    "text": str(rec.get("text") or ""),
+                    "template": str(rec.get("name") or ""),
+                    "thinking": "bubble",
+                }
+            ]
+        self.commands.send_local(chat_id, "این قالب دیگر موجود نیست.")
+        return []
+
+    def _handle_file_resend(self, chat_id: int | str, raw_idx: str) -> list[dict[str, Any]]:
+        idx = _parse_non_negative_int(raw_idx)
+        files = self.store.read_jsonl(self.store.paths.sent_files, limit=10)
+        rev = list(reversed(files))
+        if idx is None or idx >= len(rev):
+            self.commands.send_local(chat_id, "این فایل دیگر در لیست اخیر نیست.")
+            return []
+        rec = rev[idx]
+        kind = str(rec.get("kind") or "document")
+        method = {"photo": "sendPhoto", "video": "sendVideo", "animation": "sendAnimation"}.get(
+            kind, "sendDocument"
+        )
+        key = {
+            "sendPhoto": "photo",
+            "sendVideo": "video",
+            "sendAnimation": "animation",
+        }.get(method, "document")
+        self.transport.call(method, {"chat_id": chat_id, key: rec["file_id"]})
+        return []
+
+    def _handle_undo(self, chat_id: int | str, msg_id: Any, raw_mid: str) -> list[dict[str, Any]]:
+        mid = _parse_non_negative_int(raw_mid)
+        if isinstance(msg_id, int):
+            self.transport.call(
+                "editMessageReplyMarkup",
+                {
+                    "chat_id": chat_id,
+                    "message_id": msg_id,
+                    "reply_markup": build_keyboard([]),
+                },
+                no_log=True,
+            )
+        if mid is None:
+            self.commands.send_local(chat_id, "این دکمه دیگر فعال نیست.")
+            return []
+        if mid > 0:
+            self.transport.call("deleteMessage", {"chat_id": chat_id, "message_id": mid})
+            self.store.append_jsonl_locked(
+                self.store.paths.history,
+                [
+                    {
+                        "ts": time.time(),
+                        "role": "marker",
+                        "text": f"[undo {mid}]",
+                        "chat_id": chat_id,
+                    }
+                ],
+            )
+            self.commands.send_local(chat_id, "↩️ حذف شد.")
+        else:
+            self.commands.send_local(chat_id, "❌ لغو شد.")
+        return []
+
+    def _handle_photo_menu(
+        self, chat_id: int | str, msg_id: Any, data: str
+    ) -> list[dict[str, Any]]:
+        parts = data.split(":", 2)
+        if len(parts) != 3:
+            self.commands.send_local(chat_id, "این دکمه دیگر فعال نیست.")
+            return []
+        _, action, raw_mid = parts
+        target_mid = _parse_non_negative_int(raw_mid)
+        if target_mid is None or action not in ("desc", "ocr", "edit", "like", "no"):
+            self.commands.send_local(chat_id, "این دکمه دیگر فعال نیست.")
+            return []
+
+        popped: list[dict[str, Any] | None] = [None]
+
+        def _pop(cur: dict[str, Any]) -> dict[str, Any]:
+            rec = cur.get(raw_mid)
+            if isinstance(rec, Mapping):
+                popped[0] = dict(rec)
+            return {k: v for k, v in cur.items() if k != raw_mid}
+
+        self.store.update_dict(self.store.paths.photo_menu, _pop)
+        if isinstance(msg_id, int):
+            self.transport.call(
+                "editMessageReplyMarkup",
+                {
+                    "chat_id": chat_id,
+                    "message_id": msg_id,
+                    "reply_markup": build_keyboard([]),
+                },
+                no_log=True,
+            )
+        if action == "no":
+            self.commands.send_local(chat_id, "باشه، کاری انجام نمی‌دهم.")
+            return []
+        rec = popped[0] or {}
+        return [
+            {
+                "type": None,
+                "chat_id": chat_id,
+                "message_id": target_mid,
+                "photo_file_id": rec.get("file_id"),
+                "image_action": action,
+                "text": "",
+                "thinking": "bubble",
+            }
+        ]
+
+    def _handle_reminder(self, chat_id: int | str, msg_id: Any, data: str) -> list[dict[str, Any]]:
+        parts = data.split(":", 2)
+        if len(parts) != 3:
+            self.commands.send_local(chat_id, "این دکمه دیگر فعال نیست.")
+            return []
+        _, act, rid = parts
+        if act not in ("done", "snz", "del", "close"):
+            self.commands.send_local(chat_id, "این دکمه دیگر فعال نیست.")
+            return []
+        affected = self.reminders.apply_action(act, rid)
+        if isinstance(msg_id, int):
+            status_map = {
+                "done": "✅ یادآوری انجام شد.",
+                "close": "✅ یادآوری بسته شد.",
+                "snz": "⏰ یادآوری ۱۰ دقیقه به تعویق افتاد.",
+                "del": "🗑 یادآوری حذف شد.",
+            }
+            if affected is not None:
+                rem_body = html.escape(str(affected.get("text") or ""))
+                self.transport.call(
+                    "editMessageText",
+                    {
+                        "chat_id": chat_id,
+                        "message_id": msg_id,
+                        "text": f"{status_map[act]}\n<i>{rem_body}</i>",
+                        "parse_mode": "HTML",
+                        "reply_markup": build_keyboard([]),
+                    },
+                    no_log=True,
+                )
+            else:
+                self.transport.call(
+                    "editMessageReplyMarkup",
+                    {
+                        "chat_id": chat_id,
+                        "message_id": msg_id,
+                        "reply_markup": build_keyboard([]),
+                    },
+                    no_log=True,
+                )
+        return []
+
+    def _handle_approval(self, chat_id: int | str, msg_id: Any, data: str) -> list[dict[str, Any]]:
+        parts = data.split(":", 2)
+        if len(parts) != 3:
+            self.commands.send_local(chat_id, "این درخواست تأیید منقضی شده.")
+            return []
+        _, decision, aid = parts
+        if decision not in ("once", "session", "deny"):
+            self.commands.send_local(chat_id, "این دکمه دیگر فعال نیست.")
+            return []
+
+        if isinstance(msg_id, int):
+            self.transport.call(
+                "editMessageReplyMarkup",
+                {
+                    "chat_id": chat_id,
+                    "message_id": msg_id,
+                    "reply_markup": build_keyboard([]),
+                },
+                no_log=True,
+            )
+
+        rec = self.approvals.consume(aid, decision)
+        if rec is None:
+            self.commands.send_local(chat_id, "این درخواست تأیید منقضی شده.")
+            return []
+        return [
+            {
+                "type": "approval",
+                "decision": decision,
+                "title": rec["title"],
+                "plan": rec["plan"],
+                "category": rec["category"],
+                "chat_id": chat_id,
+                "message_id": rec.get("reply_to"),
+                "text": "",
+            }
+        ]
