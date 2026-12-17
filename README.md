@@ -4,6 +4,58 @@ Private, owner-only Telegram bridge for Muse. Relays owner Telegram messages int
 
 ---
 
+## Quick Start with Muse
+
+This bridge connects your personal Telegram bot directly to **your own Muse** (full memory, files, tools, and connectors) so you can chat with Muse from Telegram. It is strictly owner-only — it responds exclusively to your numeric Telegram user ID and silently ignores everyone else with zero API calls. First-time setup takes just a few minutes.
+
+### Prerequisites
+
+- **Create a bot in Telegram:** Open `@BotFather`, run `/newbot`, choose a display name and username, and keep the token handy. **Never paste the bot token in chat** — only enter it when Muse opens the secure credential form.
+- **Find your numeric Telegram user ID:** Message `@userinfobot` (or `@RawDataBot`) in Telegram and copy the numeric `Id` value.
+- **Muse with access to this GitHub repository:** If this repository is private, ensure your GitHub account has been granted read access before running the prompt.
+
+### Copy-Paste Setup Prompt for Muse
+
+Replace `<YOUR_NUMERIC_ID>`, `<TIMEZONE>` (for example `Asia/Tehran` or `Europe/Berlin`), and `<REPO_URL>` (the GitHub URL of this repository), then paste the entire block into your Muse chat:
+
+```text
+Set up my private, owner-only Muse ↔ Telegram bridge from this repository: <REPO_URL>
+
+My settings:
+- Owner Telegram user ID: <YOUR_NUMERIC_ID>
+- Timezone: <TIMEZONE>
+- Voice input: locked by default (change this line to "unlock voice input" if you want voice messages enabled)
+
+Instructions:
+1. Clone or read this repository and read `MUSE_TELEGRAM_BRIDGE_PROMPT.md` fully. Follow it as the build specification, using this repository's codebase (`telegram_bridge/`, `bin/`, `hooks/`, `tests/`) as the implementation instead of rewriting from scratch.
+2. Read the current Muse platform docs referenced in `MUSE_TELEGRAM_BRIDGE_PROMPT.md` before using platform capabilities (`/opt/muse/skills/custom-connector-setup/SKILL.md`, `~/docs/scheduling-and-watching.md`, `~/docs/privacy-and-credentials.md`).
+3. Collect my bot token EXCLUSIVELY via Muse's secure credential flow (`credentials_request_api_access` with provider `telegram-bot`, auth scheme `api_key`, host `["api.telegram.org"]`, placement `url_path_segment:/bot{}`). Never ask for the token in chat, never echo it, and never store or log it on disk.
+4. Install the repository under `~/workspace/custom-connectors/custom.telegram-bot/` and keep runtime state under `~/hooks/state/telegram/` (`chmod 700`).
+5. Store my personal configuration ONLY in gitignored local config `~/hooks/state/telegram/config.local.json` (`chmod 600`, based on `config.local.example.json`: `owner_id`, `bot_username`, `bot_id`, `timezone`, `state_dir`). Never commit personal IDs or handles to git. The bridge must serve ONLY `<YOUR_NUMERIC_ID>` and give everyone else zero replies and zero API calls. If I requested voice unlocked, set `"voice_lock": false` in `~/hooks/state/telegram/settings.json`; otherwise keep it `true`.
+6. Verify bot identity (`getMe`), populate `bot_username` and `bot_id` in `config.local.json`, then run `python3 bin/tg.py get-me` and `python3 bin/tg.py set-profile` to register localized Telegram commands and descriptions (`fa`, `en`, and default) and verify with `python3 bin/tg.py get-commands --lang fa` and `--lang en`.
+7. Start the single supervised listener via `bash ~/workspace/custom-connectors/custom.telegram-bot/bin/ensure-listener.sh` (verify exactly one `listener.py` process is active with a fresh heartbeat), install `hooks/telegram-inbox.sh` to `~/hooks/scripts/telegram-inbox.sh`, register and enable the `telegram-inbox` hook (5 s poll, 45 s timeout, worker prompt from `MUSE_TELEGRAM_BRIDGE_PROMPT.md` §7), and back up + update `~/AGENTS.md` under `## Telegram Bridge Rules`.
+8. Run verification before finishing:
+   - `python3 scripts/check_no_pii.py` (0 violations)
+   - `python3 tests/test_listener.py` (0 failures) and `pytest -v` if installed
+   - `bash -n bin/ensure-listener.sh hooks/telegram-inbox.sh`
+   - Once I press Start in my bot chat, send a test message via `bin/tg.py send --chat <YOUR_NUMERIC_ID> --html --text -` and confirm the end-to-end round-trip.
+9. Finish with an honest verification report listing real command/test evidence, any remaining actions I need to take (pressing Start in Telegram, approving Muse app cards), and honest limitations.
+```
+
+### After You Paste the Prompt
+
+1. **Paste the prompt to Muse** with your numeric ID, timezone, and repository URL filled in.
+2. **Enter the bot token only in Muse's secure form** when prompted, and approve any Muse permission cards (network access to `api.telegram.org`, background service, hook creation) inside the Muse app.
+3. **Open your bot in Telegram**, tap **Start**, and send a test message (use `/language` or `/settings` anytime to switch between Auto, Persian, and English).
+
+> **Honest Limitations**
+> - **VM sleep:** When the Muse app stays closed for a while, the VM pauses and the bot stops replying until Muse wakes up. Telegram holds undelivered messages for ~24 hours and delivers them on wake.
+> - **Voice locked by default:** Voice notes, audio, and video notes are blocked locally unless you explicitly ask Muse to unlock voice input.
+> - **App-only approvals:** Muse's native permission, login, and payment cards can only be approved inside the Muse app (never from Telegram).
+> - **Token hygiene:** Never paste your bot token, API keys, or passwords in Telegram chat — always use Muse's secure credential form.
+
+---
+
 ## Architecture
 
 ```text
@@ -112,7 +164,7 @@ Precedence: **environment variables** > **`TG_CONFIG`** > **`./config.local.json
 ## Commands
 
 ### Telegram Zero-Token Commands (handled locally by `listener.py`)
-- `/start`, `/menu`, `/help` — interactive Persian mode menu and help
+- `/start`, `/menu`, `/help` — interactive localized mode menu and help (`fa` / `en`)
 - `/status`, `/panel`, `/diag`, `/test` — live status, diagnostics, and owner-only self-test
 - `/new` — new conversation marker + revokes 24h session approval grants
 - `/image`, `/video`, `/code`, `/search` — specialized modes (with 10-min auto-closing prompt if no args)
