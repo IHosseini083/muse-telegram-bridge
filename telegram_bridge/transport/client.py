@@ -566,7 +566,8 @@ class TelegramClient:
 def _is_style_rejection(res: ApiResponse) -> bool:
     desc = str(res.get("description") or "").lower()
     return any(
-        token in desc for token in ("style", "icon_custom_emoji_id", "button_style", "custom emoji")
+        token in desc
+        for token in ("style", "icon_custom_emoji_id", "button_style", "custom emoji", "disabled")
     )
 
 

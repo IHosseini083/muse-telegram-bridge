@@ -103,6 +103,11 @@ def build_keyboard(
                 btn["copy_text"] = {"text": copy_val}
             elif "inline" in button:
                 btn["switch_inline_query_current_chat"] = str(button["inline"])
+            elif button.get("disabled"):
+                if strip_optional_styles:
+                    btn["callback_data"] = "noop"
+                else:
+                    btn["disabled"] = {}
             if not strip_optional_styles:
                 style = button.get("style")
                 if isinstance(style, str) and style in _ALLOWED_STYLES:
@@ -128,9 +133,18 @@ def strip_keyboard_styles(reply_markup: Mapping[str, Any]) -> dict[str, Any]:
         for btn in row:
             if not isinstance(btn, Mapping):
                 continue
-            cleaned_row.append(
-                {k: v for k, v in btn.items() if k not in ("style", "icon_custom_emoji_id")}
-            )
+            had_disabled = "disabled" in btn
+            cleaned = {
+                k: v
+                for k, v in btn.items()
+                if k not in ("style", "icon_custom_emoji_id", "disabled")
+            }
+            if had_disabled and not any(
+                k in cleaned
+                for k in ("callback_data", "url", "copy_text", "switch_inline_query_current_chat")
+            ):
+                cleaned["callback_data"] = "noop"
+            cleaned_row.append(cleaned)
         cleaned_rows.append(cleaned_row)
     return {"inline_keyboard": cleaned_rows}
 

@@ -15,6 +15,13 @@ from telegram_bridge.domain.callbacks import CallbackHandler
 from telegram_bridge.domain.commands import CommandHandler
 from telegram_bridge.domain.ephemeral import EphemeralMessenger
 from telegram_bridge.domain.language import LanguageService, detect_language
+from telegram_bridge.domain.probe105 import (
+    WIDGET_MAX_DATA_BYTES,
+    WIDGET_MAX_RAW_BYTES,
+    WIDGET_MAX_ZLIB_BYTES,
+    run_probe_105,
+    validate_widget_payload,
+)
 from telegram_bridge.domain.reminders import ReminderService, parse_when
 from telegram_bridge.domain.router import AlbumCollector, UpdateRouter
 from telegram_bridge.domain.security import (
@@ -38,6 +45,9 @@ __all__ = [
     "MAX_DRAFT_ID",
     "SAFE_BOT_SETTINGS_KEYS",
     "SECRET_RE",
+    "WIDGET_MAX_DATA_BYTES",
+    "WIDGET_MAX_RAW_BYTES",
+    "WIDGET_MAX_ZLIB_BYTES",
     "AlbumCollector",
     "ApprovalService",
     "BotFullInfo",
@@ -57,9 +67,11 @@ __all__ = [
     "detect_language",
     "diff_bot_settings",
     "parse_when",
+    "run_probe_105",
     "sanitize_code_lang",
     "sanitize_temp_filename",
     "sync_bot_settings",
     "validate_desired_bot_settings",
     "validate_https_url",
+    "validate_widget_payload",
 ]

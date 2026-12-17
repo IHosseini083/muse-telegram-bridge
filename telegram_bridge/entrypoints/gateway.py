@@ -27,6 +27,7 @@ from telegram_bridge.domain.approvals import ApprovalService
 from telegram_bridge.domain.bot_settings import BotFullInfo, sync_bot_settings
 from telegram_bridge.domain.ephemeral import EphemeralMessenger
 from telegram_bridge.domain.language import LanguageService, detect_language
+from telegram_bridge.domain.probe105 import run_probe_105
 from telegram_bridge.domain.reminders import ReminderService, parse_when
 from telegram_bridge.domain.security import (
     sanitize_code_lang,
@@ -1161,6 +1162,9 @@ def build_arg_parser(default_owner_id: int) -> argparse.ArgumentParser:
     bs.add_argument("--topic-sidebar", choices=["true", "false"])
     bs.add_argument("--user-topics", choices=["true", "false"])
     bs.add_argument("--apply", action="store_true")
+
+    pr = sub.add_parser("probe-105")
+    pr.add_argument("--keep", action="store_true")
     return parser
 
 
@@ -1496,6 +1500,9 @@ def dispatch_cli(gateway: TelegramGateway, args: argparse.Namespace) -> ApiRespo
         if args.user_topics is not None:
             desired["allows_users_to_create_topics"] = args.user_topics == "true"
         return sync_bot_settings(gateway.transport, desired, apply=bool(args.apply))
+
+    if cmd == "probe-105":
+        return run_probe_105(gateway.config, gateway.transport, keep_messages=bool(args.keep))
 
     return {"ok": False, "description": "unknown command"}
 
