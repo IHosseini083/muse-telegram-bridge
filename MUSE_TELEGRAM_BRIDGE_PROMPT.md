@@ -56,9 +56,12 @@ You are Muse. The user uploaded this specification and asked you to execute it e
    * `~/docs/chat-connections/whatsapp.md`
    * `~/docs/privacy-and-credentials.md`
    If platform details in this prompt conflict with current docs, follow the current docs.
-6. **Probe-first for `(may vary)` Telegram Bot API features:** features marked **(may vary)** depend on Bot API versions or bot privileges. Check `https://core.telegram.org/bots/api` (and its changelog) or probe safely before relying on them. If a method/parameter is missing or rejected by Telegram (e.g., `sendRichMessage`, `setMySettings`, widgets, colored buttons, `icon_custom_emoji_id`), fall back cleanly and document it in the final report. Do not waste turns trying to force unsupported APIs.
+6. **Probe-first for `(may vary)` Telegram Bot API features:** features marked **(may vary)** depend on Bot API versions or bot privileges. Check `https://core.telegram.org/bots/api` (and its changelog) or probe safely before relying on them. If a method/parameter is missing or rejected by Telegram (e.g., widgets, colored buttons, `icon_custom_emoji_id`; rich messages, rich drafts, ephemeral messages, and `setMySettings` are implemented and verified in the reference codebase — keep their clean fallbacks anyway), fall back cleanly and document it in the final report. Do not waste turns trying to force unsupported APIs.
 7. **Permissions:** if a Muse approval/permission card appears (network access, running a service, etc.), tell the user to approve it in the Muse app. If they decline, never retry or work around it.
-8. **Localization & reporting:** reply to the user in their language (`<USER_LANGUAGE>`). Translate **all user-facing bot strings, menus, commands, and reminders** into `<USER_LANGUAGE>`. Give concise progress updates at major milestones and finish with the complete verification report (§11).
+8. **Local config & identity hygiene:** real owner/bot identity values (`<OWNER_ID>`, bot username, timezone) live ONLY in gitignored `config.local.json` (connector root and/or state dir, `chmod 600`; see `config.local.example.json`). Committed code ships fail-closed placeholders (`owner_id=0`, `bot_username="<YOUR_BOT>"`) and refuses to start until configured. Resolution precedence: environment variables > `config.local.json` > placeholders. NEVER hardcode the owner's numeric ID, bot username, name, or local paths in code, tests (use fake fixtures), docs, or commits; the repo's PII guard (`scripts/check_no_pii.py`, wired into `.githooks/pre-commit` and CI) must stay green.
+9. **Localization & reporting:** reply to the user in their language (`<USER_LANGUAGE>`). Translate **all user-facing bot strings, menus, commands, and reminders** into `<USER_LANGUAGE>`. Give concise progress updates at major milestones and finish with the complete verification report (§11).
+
+> **Repo conventions:** when working inside the reference repository, follow its `AGENTS.md` and load the matching skill from `.agents/skills/` (`telegram-bridge-dev`, `telegram-bridge-usage`, `telegram-bridge-ops`). Keep `scripts/check_no_pii.py` green (pre-commit + CI). This prompt's version (v1.1) tracks the specification revision; the codebase version in `pyproject.toml` (1.1.0) tracks released software — they are aligned at this revision but versioned independently, so update each on its own merits and note alignment in the changelog when they move together.
 
 ---
 
@@ -114,7 +117,8 @@ def _url(method: str, file: bool = False) -> str:
    * Scrub any `/bot[^/\s]+/` segment and token-like patterns from all error descriptions, stderr logs, and `LAST_ERROR` before returning or storing them.
 5. Verify with `getMe` (must return `ok: true` and bot username `<YOUR_BOT>`). If `401`, request reconnect (`reconnect: true`) with the exact same provider/host/placement.
 6. Create `connector.yaml` (`require_auth: true`) and `CONNECTOR.md` (document architecture, commands, state files, and dated build notes).
-7. Ask the user to open `@<YOUR_BOT>` and press **Start** once (otherwise Telegram returns `"chat not found"`).
+7. Write the real identity values to gitignored `config.local.json` (`chmod 600`, from `config.local.example.json`): `owner_id`, `bot_username`, `timezone`. Precedence is env > `config.local.json` > fail-closed placeholders (`owner_id=0`, `bot_username="<YOUR_BOT>"`); never hardcode these values in committed code, tests, or docs.
+8. Ask the user to open `@<YOUR_BOT>` and press **Start** once (otherwise Telegram returns `"chat not found"`).
 
 ---
 
@@ -216,6 +220,14 @@ topic-create --name N [--emoji E] | topic-rename --thread N --name N [--emoji E]
 remind --when "10m|18:30|tomorrow 9" --text T [--reply-to MSG] | reminders
 settings | set-profile | thinking-status | typing --chat ID --action … | download --file-id ID --out PATH
 get-me | delete-webhook | get-updates (FORBIDDEN while listener is running)
+get-commands [--lang LANG]
+ephemeral-send --chat ID [--text TEXT] [--callback-query-id ID] [--replace-callback] [--buttons JSON]
+ephemeral-edit --chat ID --ephemeral-message-id ID [--text TEXT] [--buttons JSON]
+ephemeral-delete --chat ID --ephemeral-message-id ID
+bot-settings [--inline true|false] [--inline-placeholder TEXT] [--join-groups true|false]
+             [--group-privacy on|off] [--topics true|false] [--topic-sidebar true|false]
+             [--user-topics true|false] [--apply]   # dry-run diff by default; --apply mutates
+probe-105 [--keep]   # outbound-only Bot API 10.5 capability probe
 ```
 
 *(Optional probe-only: `widget` command ONLY if live Telegram Bot API permits widgets for this bot; otherwise omit cleanly.)*
@@ -241,7 +253,7 @@ get-me | delete-webhook | get-updates (FORBIDDEN while listener is running)
 * **Cancellation gate:** before sending/editing/uploading, check `state/cancel.json` for `f"{chat_id}:{task_id}"`; if cancelled, refuse send and print `{"ok": false, "cancelled": true}`.
 * **Private-chat topics (may vary):** resolve `message_thread_id` from `--thread`, `TG_THREAD`, or lookup in `threads.jsonl` (strictly for `OWNER_ID` private chat). Never inject private thread IDs into edits or group chats. If Telegram returns `"message thread not found"`, retry once in the main chat. `--thread 0` forces main chat.
 * **Quiet hours:** when `settings.quiet` is enabled and current time in `<TIMEZONE>` falls within `[quiet_from, quiet_to)` (supports overnight ranges like `23:00`–`07:30`; equal bounds `quiet_from == quiet_to` returns `False`), inject `disable_notification: true` on owner sends ONLY when `disable_notification` was not explicitly set. Reminders MUST pass `disable_notification: false` so they always ring normally.
-* **Settings defaults (`state/settings.json`):** `{"length":"normal","language":"auto","anim":true,"actions":true,"effects":true,"suggest":true,"timer":true,"stream":true,"quiet":false,"quiet_from":"23:00","quiet_to":"07:30","timezone":"<TIMEZONE>","auto_topic":false,"voice_lock":<VOICE_LOCK>}`. `tg.py` automatically strips animations, effects, actions, or suggestions when their corresponding setting is `false`. `language` supports `"auto" | "fa" | "en"` (auto-detected language persisted in `state/language.json`; manual selection overrides detection until switched back to `"auto"`).
+* **Settings defaults (`state/settings.json`):** `{"length":"normal","language":"auto","anim":true,"actions":true,"effects":true,"suggest":true,"timer":true,"stream":true,"rich":true,"ephemeral":true,"quiet":false,"quiet_from":"23:00","quiet_to":"07:30","timezone":"<TIMEZONE>","auto_topic":false,"voice_lock":<VOICE_LOCK>}`. `tg.py` automatically strips animations, effects, actions, or suggestions when their corresponding setting is `false`. `language` supports `"auto" | "fa" | "en"` (auto-detected language persisted in `state/language.json`; manual selection overrides detection until switched back to `"auto"`).
 
 ---
 
@@ -807,7 +819,7 @@ Deliver a clear report in `<USER_LANGUAGE>` covering: bot handle, verified worki
 * **App-only approvals:** Muse's native permission, login, and payment cards can only be approved inside the Muse app.
 * **Quota:** only messages that wake a Muse worker consume Muse quota; zero-token listener commands do not.
 * **Draft streaming:** live `sendMessageDraft` thinking & 3-frame typewriter streaming run only in the owner's private chat (subject to `<= 2`/s per-chat flood protection, `settings.stream`, and `TG_NO_STREAM=1`), with automatic silent fallback to the thinking bubble on rejection or `429`. Groups and inline mode use the thinking bubble.
-* **Bot API variance:** features marked `(may vary)` (private topics, colored buttons, `icon_custom_emoji_id`, rich messages, widgets — note widgets are typically rejected with `INPUT_MEDIA_WIDGET_NOT_ALLOWED` on standard bots) automatically degrade to clean fallbacks.
+* **Bot API variance:** features marked `(may vary)` (private topics, colored buttons, `icon_custom_emoji_id`, widgets — note widgets are typically rejected with `INPUT_MEDIA_WIDGET_NOT_ALLOWED` on standard bots) automatically degrade to clean fallbacks.
 * **Quick recovery if bot is silent:** (1) Open Muse app or ping Muse on WhatsApp; (2) send `/diag` in Telegram; (3) send `/test`; (4) ask Muse in-app: `"check the Telegram bridge"` (checks `ensure-listener.sh`, `journalctl -u telegram-listener`, and hook status).
 * **Common API errors:** `409 Conflict` = second `getUpdates` consumer or active webhook; `404` on all calls = URL-encoded credential surrogate; `401` = revoked token (use secure reconnect); `"chat not found"` = owner hasn't pressed Start yet.
 
