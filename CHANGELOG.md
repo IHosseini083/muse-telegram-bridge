@@ -1,0 +1,42 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [1.0.0] - 2026-12-17
+
+### Added
+- Clean layered Python 3.11+ package `telegram_bridge/` (stdlib-only at runtime) with strict separation into `config`, `errors`, `logging_utils`, `state`, `presentation`, `transport`, `domain`, and `entrypoints`.
+- Protocol-based `TelegramTransport` and `CredentialProvider` interfaces for dependency injection and isolated offline testing.
+- Centralized frozen configuration (`BridgeConfig`, `BridgePaths`, `TelegramLimits`, `BridgeTiming`) with environment variable overrides.
+- Cross-platform exclusive file locking (`fcntl.flock` + in-process `RLock` on POSIX; `msvcrt` + `RLock` on Windows) and `0700`/`0600` private state permissions.
+- Structured stderr JSON logger with automatic secret and credential-surrogate scrubbing (`scrub_secrets`).
+- Hardened platform hook script `hooks/telegram-inbox.sh` with orphan recovery, malformed JSONL poison-pill quarantine, and locked archive appends.
+- Comprehensive pytest test suites (`tests/test_firewall_security.py`, `tests/test_presentation.py`, `tests/test_reminders_approvals.py`, `tests/test_state_concurrency.py`, `tests/test_flows_and_cli.py`) alongside the standalone `tests/test_listener.py`.
+- `pyproject.toml` configuring `ruff` (lint + format), `mypy --strict`, and `pytest`, plus `.gitignore`, `.gitattributes`, `README.md`, `CHANGELOG.md`, and `LICENSE`.
+- Critically reviewed and hardened build specification `MUSE_TELEGRAM_BRIDGE_PROMPT.md` (v1.1) with inline changelog.
+
+### Changed
+- Refactored `bin/tg.py` and `bin/listener.py` into thin, backward-compatible facades over `telegram_bridge.entrypoints`.
+- Upgraded `bin/ensure-listener.sh` with numeric heartbeat validation, atomic heartbeat writes, `--user` systemd bus fallback, and env-override passthrough.
+- Updated `/saved` bookmarks to use stable random IDs (preserving backward compatibility with numeric callbacks) so lists > 10 items always target the right bookmark.
+
+### Security
+- Removed the `method != "getChat"` bypass in the outbound `chat_ok` guard so every method carrying `chat_id` or `from_chat_id` enforces the owner-only firewall.
+- Extended `SecretGuard` to scan `message.caption` and `edited_message` text/caption, fixed the trailing-`-` bot token regex bug, and added Persian ZWNJ (`رمز‌عبور`), `کلمه عبور`, `گذرواژه`, AWS `ASIA`, and Stripe `sk_live_`/`rk_live_` patterns.
+- Hardened group invocation detection with case-insensitive word-boundary regex and UTF-16 entity matching to prevent `@<bot>_fake` prefix spoofing.
+- Added strict `https://` URL validation for `secure-link`, path-traversal validation for `getFile` downloads and temp files, multipart filename sanitization, HTML `language-*` attribute sanitization, and 50 MB upload / 20 MB streaming download enforcement.
+- Blocked boolean/string sender ID type confusion in `OwnerFirewall`.
+
+### Fixed
+- Eliminated TOCTOU lost-update races across `settings`, `approvals` (single-use atomic consume), `reminders`, `saved`, `prompts`, `suggestions`, and `nudged`.
+- Fixed `rotate_state()` data-loss race by acquiring file locks *before* reading and using atomic replacement, plus added `.old.gz` archival for `inbox.archive.jsonl` and cleanup for `/tmp/tg_*` and expired state entries.
+- Fixed clean-finish violations by deleting leftover thinking bubbles on multi-chunk sends, `--long file`, media/album uploads, and `/cancel`; auto-closing expired mode prompts after 10 min; and deleting all temporary messages created by `/test` (including the broken-HTML fallback message).
+- Fixed per-bubble race between `_thinker` and `consume_thinking` via per-bubble locking, plus added `last_send` stop detection and 429 `retry_after` backoff in `_thinker`.
+- Fixed `html_split()` oversized single-word overflow without breaking HTML entities or UTF-16 surrogate pairs.
+- Fixed `parse_when()` crashing on invalid clock times (`25:99`), consuming trailing numbers (`1h 30 pushups`), lowercasing reminder text, and false-triggering on bare numeric replies.
+- Fixed quiet hours muting reminders (reminders now explicitly set `disable_notification: false`) and equal `quiet_from == quiet_to` muting for 24h.
+- Fixed one-shot callback menu checkmarks corrupting `copy_text` / `inline` buttons into `https://t.me`, and guarded all callback parsers against malformed/stale data.
+- Fixed `hooks/telegram-inbox.sh` `set -e` subshell failure on empty inbox and unlocked `inbox.archive.jsonl` appends.

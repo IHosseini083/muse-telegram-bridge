@@ -1,0 +1,10 @@
+PRIVATE REPOSITORY — ALL RIGHTS RESERVED
+
+This repository is intended for private use by its owner.
+No license is granted for public redistribution, copying, or modification.
+
+Owner action required before changing visibility:
+If you later decide to open-source or share this repository, replace this
+placeholder file with an explicit license (e.g., MIT or Apache-2.0) and review
+default configuration values in `telegram_bridge/config.py`, `connector.yaml`,
+`CONNECTOR.md`, and `BUILD_PROGRESS.md`.
