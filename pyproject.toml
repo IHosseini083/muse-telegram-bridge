@@ -73,5 +73,6 @@ module = ["dynamic_credentials"]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]
+pythonpath = ["."]
 testpaths = ["tests"]
 addopts = "-ra -q"
