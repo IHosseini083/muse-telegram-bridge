@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dev tools
+        run: python -m pip install --upgrade pip ruff mypy pytest
+
+      - name: PII & secret guardrail
+        run: python scripts/check_no_pii.py
+
+      - name: Ruff lint & format
+        run: |
+          ruff check telegram_bridge bin tests scripts
+          ruff format --check telegram_bridge bin tests scripts
+
+      - name: Mypy strict
+        run: mypy --strict telegram_bridge bin scripts
+
+      - name: Compileall & bash syntax
+        run: |
+          python -m compileall -q telegram_bridge bin tests scripts
+          bash -n bin/ensure-listener.sh hooks/telegram-inbox.sh .githooks/pre-commit
+
+      - name: Unit & integration tests
+        run: |
+          pytest -v
+          python tests/test_listener.py
