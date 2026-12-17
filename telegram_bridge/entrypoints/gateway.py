@@ -13,6 +13,7 @@ import tempfile
 import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +24,7 @@ from telegram_bridge.config import (
     task_key,
 )
 from telegram_bridge.domain.approvals import ApprovalService
+from telegram_bridge.domain.bot_settings import BotFullInfo, sync_bot_settings
 from telegram_bridge.domain.ephemeral import EphemeralMessenger
 from telegram_bridge.domain.language import LanguageService, detect_language
 from telegram_bridge.domain.reminders import ReminderService, parse_when
@@ -1149,6 +1151,16 @@ def build_arg_parser(default_owner_id: int) -> argparse.ArgumentParser:
     ed = sub.add_parser("ephemeral-delete")
     ed.add_argument("--chat", required=True)
     ed.add_argument("--ephemeral-message-id", type=int, required=True)
+
+    bs = sub.add_parser("bot-settings")
+    bs.add_argument("--inline", choices=["true", "false"])
+    bs.add_argument("--inline-placeholder")
+    bs.add_argument("--join-groups", choices=["true", "false"])
+    bs.add_argument("--group-privacy", choices=["on", "off"])
+    bs.add_argument("--topics", choices=["true", "false"])
+    bs.add_argument("--topic-sidebar", choices=["true", "false"])
+    bs.add_argument("--user-topics", choices=["true", "false"])
+    bs.add_argument("--apply", action="store_true")
     return parser
 
 
@@ -1426,7 +1438,11 @@ def dispatch_cli(gateway: TelegramGateway, args: argparse.Namespace) -> ApiRespo
         return gateway.transport.download_file(args.file_id, Path(args.out))
 
     if cmd == "get-me":
-        return gateway.transport.call("getMe", {})
+        res = gateway.transport.call("getMe", {})
+        if res.get("ok"):
+            with suppress(ValidationError):
+                res = {**res, "bot_full_info": BotFullInfo.from_get_me(res).to_dict()}
+        return res
 
     if cmd == "delete-webhook":
         return gateway.transport.call("deleteWebhook", {"drop_pending_updates": False})
@@ -1461,6 +1477,25 @@ def dispatch_cli(gateway: TelegramGateway, args: argparse.Namespace) -> ApiRespo
 
     if cmd == "ephemeral-delete":
         return gateway.ephemeral.delete_ephemeral(args.chat, args.ephemeral_message_id)
+
+    if cmd == "bot-settings":
+        desired: dict[str, Any] = {}
+        if args.inline is not None:
+            desired["supports_inline_queries"] = args.inline == "true"
+        if args.inline_placeholder is not None:
+            desired["inline_query_placeholder"] = args.inline_placeholder
+        if args.join_groups is not None:
+            desired["can_join_groups"] = args.join_groups == "true"
+        if args.group_privacy is not None:
+            # group privacy ON => bot CANNOT read all group messages (mentions/commands only)
+            desired["can_read_all_group_messages"] = args.group_privacy == "off"
+        if args.topics is not None:
+            desired["has_topics_enabled"] = args.topics == "true"
+        if args.topic_sidebar is not None:
+            desired["has_topic_sidebar"] = args.topic_sidebar == "true"
+        if args.user_topics is not None:
+            desired["allows_users_to_create_topics"] = args.user_topics == "true"
+        return sync_bot_settings(gateway.transport, desired, apply=bool(args.apply))
 
     return {"ok": False, "description": "unknown command"}
 
