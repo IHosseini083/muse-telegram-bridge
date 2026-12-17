@@ -4,6 +4,25 @@ Private, owner-only Telegram bridge for Muse. Relays owner Telegram messages int
 
 ---
 
+## ⚠️ Unofficial bridge — read before installing
+
+> **خلاصه فارسی:** این یک پل **غیررسمی و ساخته‌شده توسط جامعه کاربری** است و هیچ وابستگی یا پشتیبانی از طرف Meta/Muse یا تلگرام ندارد. وقتی ماشین مجازی Muse به خواب برود ربات تا زمان بیدار شدن پاسخ نمی‌دهد، پیام‌هایی که ایجنت را بیدار کنند از سهمیه Muse شما کم می‌کنند، کارت‌های تأیید/پرداخت/ورود فقط داخل اپ Muse قابل تأیید هستند، و اجرای این کد روی ماشین شخصی شما با مسئولیت خودتان است.
+
+- **Not official:** Meta/Muse does not currently offer an official Telegram connector or channel. This is an **unofficial, community-built bridge** that relays Telegram Bot API updates into Muse worker runs on your own Muse machine. It is not built, endorsed, or supported by Meta/Muse or Telegram, and platform or Bot API changes may break it at any time. WhatsApp is currently the natively supported messaging surface for Muse (check current Muse documentation in case official channels change).
+- **Availability (no 24/7 guarantee):** When your Muse VM sleeps (after the Muse app stays closed for a while), `bin/listener.py` and the `telegram-inbox` hook stop and the bot will not reply until Muse wakes. Telegram retains undelivered updates for roughly **24 hours**, which the listener processes on wake.
+- **Muse quota:** Every message that wakes a Muse worker consumes your Muse quota. Zero-token commands handled locally by `bin/listener.py` do **not** wake a worker or consume quota: `/start`, `/menu`, `/help`, `/status`, `/panel`, `/diag`, `/test`, `/new`, `/settings`, `/language`, `/files`, `/history`, `/find`, `/saved`, `/bookmark`, `/save`, `/prompts`, `/undo`, `/export`, `/later`, `/remind`, `/reminders`, `/topic`, `/cancel`, the photo quick-menu, and `👎` offers.
+- **App-only approvals:** Muse's native permission, payment, and login cards can **only** be approved inside the Muse app — never from Telegram.
+- **Security model & risk:** Owner-only and fail-closed by design — until configured locally, the bridge refuses to run; once configured, only your numeric Telegram user ID is served (strangers and channel posts receive zero API calls and zero replies, with IDs-only records in `dropped.log`). Your bot token lives exclusively in Muse's secure credential store (`custom.telegram-bot` via `dynamic_credentials`) and must **never** be pasted in chat; if a token ever leaks, revoke it immediately in `@BotFather` (`/revoke`). You run this code on your own machine at your own risk — review the code before installing.
+- **Feature limits:**
+  - **Voice locked by default:** Voice notes, audio, and video notes are blocked locally (`voice_lock: true`) due to STT/TTS reliability (especially in Persian) until you explicitly unlock them.
+  - **Telegram file limits:** Bot downloads are capped at **20 MB** and bot uploads at **50 MB** (enforced in code, alongside Telegram's 4096 UTF-16 text limit / 3900 safe cap, 1024 caption limit, and 10-item album cap).
+  - **No live typewriter/draft streaming:** Native `sendMessageDraft` streaming is not implemented yet; the bridge shows an edited thinking bubble with progress phases instead (and `--rich` uses the `rich_to_basic()` HTML fallback).
+  - **Group chats:** Accepted only when sent by the owner **and** explicitly mentioning `@<YOUR_BOT>` (word-boundary/entity match) or replying directly to one of the bot's own messages (`bot_id`).
+- **Privacy & local storage:** Conversation history (`history.jsonl`), inbox queue, reminders, settings, language state, bookmarks, exports, and logs are stored **locally on your Muse machine** under `~/hooks/state/telegram/` (`0700` directory, `0600` files; overrideable via `TG_STATE` or `config.local.json`), with short-lived temporary attachments in the system temp directory (`/tmp/tg_*`, auto-deleted after 24 h). Nothing is sent anywhere except `api.telegram.org` (Telegram Bot API) and Muse's normal operation.
+- **Support & updates:** Report bugs or issues in this repository — Meta/Muse and Telegram do not support this project. Updates are manual: pull the latest version, run the test suite, and redeploy (`systemctl stop telegram-listener && bash bin/ensure-listener.sh`).
+
+---
+
 ## Quick Start with Muse
 
 This bridge connects your personal Telegram bot directly to **your own Muse** (full memory, files, tools, and connectors) so you can chat with Muse from Telegram. It is strictly owner-only — it responds exclusively to your numeric Telegram user ID and silently ignores everyone else with zero API calls. First-time setup takes just a few minutes.
@@ -47,12 +66,6 @@ Instructions:
 1. **Paste the prompt to Muse** with your numeric ID, timezone, and repository URL filled in.
 2. **Enter the bot token only in Muse's secure form** when prompted, and approve any Muse permission cards (network access to `api.telegram.org`, background service, hook creation) inside the Muse app.
 3. **Open your bot in Telegram**, tap **Start**, and send a test message (use `/language` or `/settings` anytime to switch between Auto, Persian, and English).
-
-> **Honest Limitations**
-> - **VM sleep:** When the Muse app stays closed for a while, the VM pauses and the bot stops replying until Muse wakes up. Telegram holds undelivered messages for ~24 hours and delivers them on wake.
-> - **Voice locked by default:** Voice notes, audio, and video notes are blocked locally unless you explicitly ask Muse to unlock voice input.
-> - **App-only approvals:** Muse's native permission, login, and payment cards can only be approved inside the Muse app (never from Telegram).
-> - **Token hygiene:** Never paste your bot token, API keys, or passwords in Telegram chat — always use Muse's secure credential form.
 
 ---
 
@@ -196,8 +209,6 @@ python3 bin/tg.py secure-link --chat <OWNER_ID> --url https://example.com/auth -
 
 ---
 
----
-
 ## Language System (`fa` / `en` / `auto`)
 
 All user-facing UI strings (menus, keyboards, thinking phases, stop/continue, settings, reminders, approvals, diagnostics, warnings, wake/nudge notices) are centralized in [telegram_bridge/presentation/i18n.py](telegram_bridge/presentation/i18n.py) with complete `fa` and `en` catalogs. Missing keys fall back to `fa` and log a warning once.
@@ -285,8 +296,8 @@ ruff format --check telegram_bridge bin tests scripts
 mypy --strict telegram_bridge bin scripts
 
 # Bytecode & shell syntax checks
-python3 -m compileall -q telegram_bridge bin tests
-bash -n bin/ensure-listener.sh hooks/telegram-inbox.sh
+python3 -m compileall -q telegram_bridge bin tests scripts
+bash -n bin/ensure-listener.sh hooks/telegram-inbox.sh .githooks/pre-commit
 
 # Full unit & regression suite + standalone facade suite
 pytest -v
@@ -306,16 +317,8 @@ This repository ships ready-to-use agent customizations following the standard `
 
 ---
 
-## Limitations
-
-- **VM Sleep:** When the Muse VM sleeps, the listener daemon and platform hook pause. Telegram retains undelivered updates for ~24 hours; on wake, `wake_check()` processes queued/pending work or sends a wake notice.
-- **Native App Cards:** Muse's native permission, login, and payment cards can only be approved inside the Muse app.
-- **Bot API Variance `(may vary)`:** Newer Bot API features (`sendMessageDraft`, `sendRichMessage`, `setMySettings`, inline button `style`/`icon_custom_emoji_id`, private topics) degrade cleanly to documented fallbacks if unsupported.
-- **Voice Lock:** Voice/audio/video-note input is locked by default (`voice_lock: true`) until explicitly unlocked by the owner.
-
 ## Roadmap
 
 - Native `sendMessageDraft` typewriter streaming with runtime capability probing & caching
 - Structured `sendRichMessage` renderer when full schema stabilizes across Bot API clients
 - Optional animated emoji map (`animated_emoji.json`) builder and HTML injector
-- Automated CI workflow (GitHub Actions: `ruff`, `mypy --strict`, `pytest`, `bash -n`) once pushed to private GitHub
