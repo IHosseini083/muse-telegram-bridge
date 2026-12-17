@@ -29,11 +29,24 @@ def run_suite() -> list[str]:
     import tg
 
     orig_tg_state = tg.STATE
+    orig_tg_owner = tg.OWNER_ID
+    orig_tg_bot_user = tg.BOT_USERNAME
+    orig_tg_bot_id = tg.BOT_ID
     orig_listener_state = listener.STATE
+    orig_listener_owner = listener.OWNER
     orig_tg_call = tg.call
 
+    fake_owner = 111111111
+    fake_stranger = 222222222
+    fake_bot_id = 999999999
+    fake_bot_username = "test_demo_bot"
+
     tg.STATE = state
+    tg.OWNER_ID = fake_owner
+    tg.BOT_USERNAME = fake_bot_username
+    tg.BOT_ID = fake_bot_id
     listener.STATE = state
+    listener.OWNER = fake_owner
     listener.INBOX = os.path.join(state, "inbox.jsonl")
     listener.INBOX_LOCK = os.path.join(state, "inbox.lock")
     listener.LOOP_HB = os.path.join(state, "loop.heartbeat")
@@ -72,7 +85,7 @@ def run_suite() -> list[str]:
             fails.append(name)
 
     try:
-        owner, stranger = tg.OWNER_ID, 111222333
+        owner, stranger = fake_owner, fake_stranger
 
         def msg(
             uid: int,
@@ -316,7 +329,11 @@ def run_suite() -> list[str]:
         check("inline answered", any(c[0] == "answerInlineQuery" for c in calls))
     finally:
         tg.STATE = orig_tg_state
+        tg.OWNER_ID = orig_tg_owner
+        tg.BOT_USERNAME = orig_tg_bot_user
+        tg.BOT_ID = orig_tg_bot_id
         listener.STATE = orig_listener_state
+        listener.OWNER = orig_listener_owner
         tg.call = orig_tg_call
         listener.tg.call = orig_tg_call
 

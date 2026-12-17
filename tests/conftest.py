@@ -14,6 +14,12 @@ from telegram_bridge.entrypoints.gateway import TelegramGateway
 from telegram_bridge.state.store import StateStore
 from telegram_bridge.transport.protocol import ApiResponse
 
+# Obviously fake fixture identities (never real Telegram IDs or bot handles).
+FAKE_OWNER_ID: int = 111111111
+FAKE_STRANGER_ID: int = 222222222
+FAKE_BOT_ID: int = 999999999
+FAKE_BOT_USERNAME: str = "test_demo_bot"
+
 
 class FakeTransport:
     """In-memory TelegramTransport recording every API call without network I/O."""
@@ -113,7 +119,15 @@ class BridgeEnv:
 
 @pytest.fixture
 def bridge_env(tmp_path: Path) -> BridgeEnv:
-    cfg = BridgeConfig(state_dir=tmp_path / "state", sync_bg=True, cli_mode=False)
+    cfg = BridgeConfig(
+        owner_id=FAKE_OWNER_ID,
+        bot_username=FAKE_BOT_USERNAME,
+        bot_id=FAKE_BOT_ID,
+        timezone="Asia/Tehran",
+        state_dir=tmp_path / "state",
+        sync_bg=True,
+        cli_mode=False,
+    )
     store = StateStore(cfg)
     transport = FakeTransport()
     daemon = ListenerDaemon(cfg, store=store, transport=transport)

@@ -8,11 +8,14 @@ from typing import Any
 import pytest
 from telegram_bridge.config import BridgeConfig
 from telegram_bridge.domain.security import (
+    OwnerFirewall,
     SecretGuard,
     sanitize_code_lang,
     sanitize_temp_filename,
     validate_https_url,
 )
+from telegram_bridge.entrypoints.daemon import ListenerDaemon
+from telegram_bridge.entrypoints.gateway import cli_main
 from telegram_bridge.errors import SecurityError
 from telegram_bridge.logging_utils import scrub_secrets
 from telegram_bridge.state.store import StateStore
@@ -21,9 +24,15 @@ from telegram_bridge.transport.client import (
     sanitize_upload_filename,
     validate_telegram_file_path,
 )
-from tests.conftest import BridgeEnv
+from tests.conftest import (
+    FAKE_BOT_ID,
+    FAKE_BOT_USERNAME,
+    FAKE_OWNER_ID,
+    FAKE_STRANGER_ID,
+    BridgeEnv,
+)
 
-STRANGER = 111222333
+STRANGER = FAKE_STRANGER_ID
 
 
 def _msg_update(
@@ -53,7 +62,7 @@ def test_stranger_firewall_zero_calls_all_update_types(bridge_env: BridgeEnv) ->
         "cmd:menu",
         "cmd:diag",
         "set:quiet",
-        "stop:111111111:1",
+        f"stop:{FAKE_OWNER_ID}:1",
         "act:regen:1",
         "sug:abc",
         "save:0",
@@ -208,7 +217,7 @@ def test_group_invocation_mention_reply_and_spoof_protection(bridge_env: BridgeE
 
     # Plain unmentioned message -> ignored
     assert router.dispatch(_msg_update(owner, "hello everyone", chat=group, mid=1)) == []
-    # Prefix spoof (@<YOUR_BOT>_fake) -> ignored!
+    # Prefix spoof (@test_demo_bot_fake) -> ignored!
     assert router.dispatch(_msg_update(owner, f"@{bot_user}_fake hi", chat=group, mid=2)) == []
     assert not bridge_env.store.is_chat_allowed(-100777)
 
@@ -310,7 +319,12 @@ def test_transport_chat_guard_blocks_all_methods_including_get_chat(tmp_path: Pa
         def read_json_response(self, response: Any) -> dict[str, Any]:
             return {"ok": True}
 
-    cfg = BridgeConfig(state_dir=tmp_path / "state")
+    cfg = BridgeConfig(
+        owner_id=FAKE_OWNER_ID,
+        bot_username=FAKE_BOT_USERNAME,
+        bot_id=FAKE_BOT_ID,
+        state_dir=tmp_path / "state",
+    )
     store = StateStore(cfg)
     client = TelegramClient(cfg, store, credentials=_FakeCreds())
 
@@ -362,3 +376,78 @@ def test_secret_scrubbing_and_input_validators() -> None:
     assert sanitize_upload_filename('../../evil"\r\nname.pdf') == "evil___name.pdf"
     assert sanitize_temp_filename("../../etc/cron.d/pwn") == "pwn.md"
     assert sanitize_code_lang('python" onclick="x') == "pythononclickx"
+
+
+def test_fail_closed_when_owner_or_bot_placeholder_unconfigured(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Bridge MUST fail closed when owner_id / bot_username are still placeholders."""
+    default_cfg = BridgeConfig(state_dir=tmp_path / "state")
+    assert default_cfg.owner_id == 0
+    assert default_cfg.bot_username == "<YOUR_BOT>"
+    assert not default_cfg.is_owner_configured
+    assert not default_cfg.is_bot_username_configured
+
+    with pytest.raises(SecurityError):
+        default_cfg.validate_runtime()
+
+    # Firewall and chat_ok MUST refuse 0 when owner_id == 0
+    fw = OwnerFirewall(default_cfg)
+    assert fw.is_owner(0) is False
+    assert fw.is_owner(FAKE_OWNER_ID) is False
+    store = StateStore(default_cfg)
+    assert store.is_chat_allowed(0) is False
+
+    # Daemon refuses to start
+    daemon = ListenerDaemon(default_cfg, store=store)
+    with pytest.raises(SecurityError):
+        daemon.run_forever()
+
+    # CLI refuses to execute with placeholder owner_id
+    rc = cli_main(["get-me"], config=default_cfg)
+    assert rc == 1
+    out = capsys.readouterr().out
+    assert "not configured" in out
+
+    # Local config file (config.local.json) loads cleanly and env vars take precedence
+    local_cfg_path = tmp_path / "config.local.json"
+    local_cfg_path.write_text(
+        '{"owner_id": 111111111, "bot_username": "test_demo_bot", '
+        '"bot_id": 999999999, "timezone": "UTC"}',
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("TG_OWNER_ID", raising=False)
+    monkeypatch.delenv("TG_BOT_USERNAME", raising=False)
+    loaded = BridgeConfig.from_env(state_dir=tmp_path / "s2", config_file=local_cfg_path)
+    loaded.validate_runtime()
+    assert loaded.owner_id == FAKE_OWNER_ID
+    assert loaded.bot_username == FAKE_BOT_USERNAME
+    assert loaded.bot_id == FAKE_BOT_ID
+
+    monkeypatch.setenv("TG_OWNER_ID", "333333333")
+    overridden = BridgeConfig.from_env(state_dir=tmp_path / "s2", config_file=local_cfg_path)
+    assert overridden.owner_id == 333333333
+
+
+def test_pii_scanner_catches_real_ids_tokens_and_paths() -> None:
+    from scripts.check_no_pii import scan_text
+
+    # Fake fixtures and placeholders pass cleanly
+    assert scan_text("README.md", "owner_id: <OWNER_ID>, fake: 111111111, bot: <YOUR_BOT>") == []
+
+    # Real-looking numeric ID flagged
+    synthetic_id = "4829" + "10374"
+    id_hits = scan_text("README.md", f"chat_id = {synthetic_id}")
+    assert any(f.rule == "numeric_id" for f in id_hits)
+
+    # Bot token flagged outside allowlisted security tests
+    tok_hits = scan_text("README.md", f"{synthetic_id}:AAEabcdefghijklmnopqrstuvwxyz0123")
+    assert any(f.rule == "bot_token" for f in tok_hits)
+
+    # Personal t.me link flagged
+    tme_hits = scan_text("README.md", "https://t." + "me/my_real_bot")
+    assert any(f.rule == "tme_link" for f in tme_hits)
+
+    # Local user path flagged
+    path_hits = scan_text("README.md", "C:\\User" + "s\\alice\\repo")
+    assert any(f.rule == "local_path" for f in path_hits)

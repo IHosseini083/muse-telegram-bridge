@@ -1,6 +1,6 @@
 # Telegram Bot
 
-- Private owner-only bridge to `@<YOUR_BOT>` (bot id `<BOT_ID>`), built 2026-12-17 and refactored to layered production standard (`v1.0.0`). It serves only Telegram user `<OWNER_ID>`. Strangers get zero API calls and zero replies.
+- Private owner-only bridge to `@<YOUR_BOT>` (bot id `<BOT_ID>`), refactored to layered production standard. It serves only Telegram user `<OWNER_ID>` (configured locally in `config.local.json` or `TG_OWNER_ID`). Strangers get zero API calls and zero replies.
 - The credential lives in the registered connection `custom.telegram-bot` (`api_key`, host `api.telegram.org`, `url_path_segment` placement). Never put the token in files, logs, or chat.
 
 ## Architecture

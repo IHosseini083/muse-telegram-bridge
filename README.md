@@ -67,16 +67,41 @@ Dependencies point strictly inward with zero circular imports:
 - Linux VM with `systemd` (`systemctl` / `systemd-run`), `flock`, and `jq` for `ensure-listener.sh` and `hooks/telegram-inbox.sh`.
 - Registered Muse credential connection `custom.telegram-bot` (`api.telegram.org`, `url_path_segment:/bot{}`).
 
-### Environment Configuration (`telegram_bridge/config.py`)
+### Local Configuration (Required — Fail-Closed Defaults)
 
-All runtime parameters are centralized in `BridgeConfig` and overrideable via environment variables:
+This repository contains **zero personal IDs**. By default, `owner_id` is `0` and `bot_username` is `<YOUR_BOT>`, and both `bin/listener.py` and `bin/tg.py` **fail closed** (refuse to start or allow any chat) until you configure your own values locally.
+
+**Recommended setup (gitignored local config):**
+
+```bash
+cp config.local.example.json config.local.json
+# Or store it alongside runtime state so it survives repo re-clones:
+# cp config.local.example.json ~/hooks/state/telegram/config.local.json
+```
+
+Edit `config.local.json` (gitignored) with your own values:
+
+```json
+{
+  "owner_id": 123456789,
+  "bot_username": "my_private_bot",
+  "bot_id": 987654321,
+  "timezone": "UTC",
+  "state_dir": "~/hooks/state/telegram"
+}
+```
+
+Precedence: **environment variables** > **`TG_CONFIG`** > **`./config.local.json`** > **`~/hooks/state/telegram/config.local.json`** > placeholder defaults (fail closed).
+
+### Environment Configuration (`telegram_bridge/config.py`)
 
 | Env Var | Default | Description |
 | --- | --- | --- |
-| `TG_OWNER_ID` | `<OWNER_ID>` | Numeric Telegram user ID of the sole owner |
-| `TG_BOT_USERNAME` | `<YOUR_BOT>` | Bot username (without `@`) |
-| `TG_BOT_ID` | `<BOT_ID>` | Numeric Telegram bot user ID |
-| `TG_TIMEZONE` | `Asia/Tehran` | Default IANA timezone for quiet hours & reminders |
+| `TG_CONFIG` | auto-discovered | Optional explicit path to a local JSON config file |
+| `TG_OWNER_ID` | `0` (placeholder — **required**) | Numeric Telegram user ID of the sole owner |
+| `TG_BOT_USERNAME` | `<YOUR_BOT>` (**required**) | Bot username (without `@`) |
+| `TG_BOT_ID` | `0` | Numeric Telegram bot user ID (used for group reply detection) |
+| `TG_TIMEZONE` | `UTC` | Default IANA timezone for quiet hours & reminders (e.g. `Asia/Tehran`, `Europe/Berlin`) |
 | `TG_STATE` | `~/hooks/state/telegram` | Persistent runtime state directory (`0700`) |
 | `TG_HOST` | `api.telegram.org` | Telegram Bot API host |
 | `TG_CRED` | `custom.telegram-bot` | Muse `dynamic_credentials` provider ID |
@@ -194,12 +219,18 @@ systemctl stop telegram-listener
 Development tools (`ruff`, `mypy`, `pytest`; `tzdata` on Windows) are configured in `pyproject.toml`:
 
 ```bash
+# PII & secret guardrail check (also enforced in .githooks/pre-commit and GitHub Actions CI)
+python3 scripts/check_no_pii.py
+
+# Activate the local pre-commit hook (blocks commits with real IDs, tokens, or local user paths)
+git config core.hooksPath .githooks
+
 # Lint & formatting
-ruff check telegram_bridge bin tests
-ruff format --check telegram_bridge bin tests
+ruff check telegram_bridge bin tests scripts
+ruff format --check telegram_bridge bin tests scripts
 
 # Strict static type checking
-mypy --strict telegram_bridge bin
+mypy --strict telegram_bridge bin scripts
 
 # Bytecode & shell syntax checks
 python3 -m compileall -q telegram_bridge bin tests

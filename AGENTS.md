@@ -38,11 +38,12 @@ Keep `bin/tg.py` and `bin/listener.py` as thin backward-compatible facades. Put 
 Run all gates and confirm zero errors/failures before finishing any change:
 
 ```bash
-ruff check telegram_bridge bin tests
-ruff format --check telegram_bridge bin tests
-mypy --strict telegram_bridge bin
-python3 -m compileall -q telegram_bridge bin tests
-bash -n bin/ensure-listener.sh hooks/telegram-inbox.sh
+python3 scripts/check_no_pii.py
+ruff check telegram_bridge bin tests scripts
+ruff format --check telegram_bridge bin tests scripts
+mypy --strict telegram_bridge bin scripts
+python3 -m compileall -q telegram_bridge bin tests scripts
+bash -n bin/ensure-listener.sh hooks/telegram-inbox.sh .githooks/pre-commit
 pytest -v
 python3 tests/test_listener.py
 ```

@@ -16,6 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Resolved `prefs.language` and `prefs.language_mode` fields on queued `inbox.jsonl` items for Muse workers.
 - Comprehensive language & i18n test suite (`tests/test_i18n_language.py`) enforcing 100% key and placeholder parity between `fa` and `en` catalogs.
 - Repository agent rules (`AGENTS.md`) and workspace skills under `.agents/skills/` (`telegram-bridge-dev`, `telegram-bridge-usage`, `telegram-bridge-ops`) for development, CLI usage, and VM operations.
+- Fail-closed placeholder defaults (`owner_id=0`, `bot_username="<YOUR_BOT>"`) with gitignored `config.local.json` loader (`config.local.example.json` template) so zero personal identifiers live in the repository.
+- Pre-commit and GitHub Actions CI PII/secret guardrail (`scripts/check_no_pii.py`, `.githooks/pre-commit`, `.github/workflows/ci.yml`).
 
 ### Changed
 - Extracted all remaining user-facing strings from domain, gateway, daemon, and presentation modules into `i18n.py`.

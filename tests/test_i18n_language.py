@@ -22,9 +22,9 @@ from telegram_bridge.presentation.i18n import (
     t,
 )
 from telegram_bridge.presentation.keyboards import build_menu_buttons, build_settings_buttons
-from tests.conftest import BridgeEnv
+from tests.conftest import FAKE_STRANGER_ID, BridgeEnv
 
-STRANGER = 111222333
+STRANGER = FAKE_STRANGER_ID
 
 
 def _owner_msg(env: BridgeEnv, text: str, mid: int = 10) -> dict[str, Any]:
