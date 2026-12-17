@@ -1,0 +1,6 @@
+id: "custom.telegram-bot"
+title: "Telegram Bot"
+description: "Private owner-only Telegram bridge (@<YOUR_BOT>) relaying messages to Muse workers; send/edit/react/media via bin/tg.py."
+include_in_prompt: true
+require_auth: true
+aliases: ["telegram", "تلگرام"]

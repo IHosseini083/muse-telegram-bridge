@@ -1,0 +1,59 @@
+# Python artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+dist/
+*.egg-info/
+.eggs/
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+
+# Type-checker, linter, and test caches
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+.coverage
+htmlcov/
+coverage.xml
+
+# Environment and secrets
+.env
+.env.*
+*.pem
+*.key
+*.secret
+credentials*.json
+
+# Bridge runtime state, locks, logs, and exports (never commit live state)
+.write-lock
+*.lock
+*.tmp.*
+*.log
+*.jsonl
+*.jsonl.old.gz
+state/
+exports/
+backup/
+offset
+last_send
+*.heartbeat
+
+# Local personal overrides (keep personal IDs out of extra config files)
+local_config.json
+local_config.toml
+*.local.json
+*.local.yaml
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo

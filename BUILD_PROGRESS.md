@@ -1,0 +1,13 @@
+# Telegram Bridge Build Progress (2026-12-17)
+- Owner: <OWNER_ID> · Timezone: Asia/Tehran · Language: fa · Voice lock: enabled
+- Bot: @<YOUR_BOT> (id <BOT_ID>)
+- [x] Phase 1a getMe verified; owner chat exists (welcome delivered, Start already pressed)
+- [x] Phase 1b tg.py core (locked state, unescaped surrogate, no-redirect, chat_ok guard, html_split, send/edit/react/history + full CLI)
+- [x] Phase 1c listener.py (firewall, queueing, pending, history, health, wake_check, thinking bubble, zero-token commands, reminders, secret guard, voice lock, inline, groups, callbacks)
+- [x] Phase 1d ensure-listener.sh (systemd system bus, HOME fix) + telegram-inbox hook (5s, dry-run silent, ENABLED) + worker prompt + AGENTS.md rules (backup in backup/)
+- [~] Phase 1e live round-trip: outbound verified (welcome message delivered); inbound awaiting owner sending a message in Telegram
+- [x] Phase 2 thinking bubble/stop/approvals/secure-link/secret+voice/media/quiet/settings (draft typewriter not implemented; bubble fallback used)
+- [x] Phase 3 inline (enabled via setMySettings), topics (enabled), profile commands/descriptions fa, /menu /help /status /new /settings /files /history /find /saved /save /prompts /undo /export /later /reminders /panel /diag /test, photo menu, rotation
+- [x] Phase 4 tests 0 failures; kill -9 restart verified; CONNECTOR.md done
+- [ ] WhatsApp wake: not connected, not forced (user decision)
+- [ ] Stranger live test: needs a friend to message the bot (offline suite covers it)
