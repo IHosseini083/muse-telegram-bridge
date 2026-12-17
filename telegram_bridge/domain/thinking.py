@@ -9,17 +9,13 @@ from pathlib import Path
 from typing import Any
 
 from telegram_bridge.config import BridgeConfig, task_key
+from telegram_bridge.presentation.i18n import t, thinking_phases
 from telegram_bridge.presentation.keyboards import build_keyboard
 from telegram_bridge.state.locking import file_lock
 from telegram_bridge.state.store import StateStore
 from telegram_bridge.transport.protocol import ApiResponse, TelegramTransport
 
-ELAPSED_PHASES: tuple[tuple[int, str], ...] = (
-    (0, "🧠 در حال فکر کردن"),
-    (7, "🔎 در حال بررسی"),
-    (20, "✍️ در حال نوشتن"),
-    (60, "⚙️ هنوز در حال کار"),
-)
+ELAPSED_PHASES: tuple[tuple[int, str], ...] = thinking_phases("fa")
 
 
 class ThinkingManager:
@@ -44,17 +40,20 @@ class ThinkingManager:
         chat_id: int | str,
         message_id: int | str | None,
         send_fn: Callable[..., ApiResponse],
+        *,
+        lang: str | None = None,
     ) -> int | None:
         """Start a silent thinking bubble with a Stop button and persist tracking state."""
         if message_id is None:
             return None
+        ui_lang = lang or self.store.resolve_language()
         key = task_key(chat_id, message_id)
         res = send_fn(
             chat_id,
-            "🧠 در حال فکر کردن…",
+            t("thinking.initial", ui_lang),
             reply_to=message_id,
             silent=True,
-            buttons=[[{"text": "⏹ توقف", "data": f"stop:{key}"}]],
+            buttons=[[{"text": t("thinking.btn.stop", ui_lang), "data": f"stop:{key}"}]],
         )
         result = res.get("result")
         bubble_id = result.get("message_id") if isinstance(result, dict) else None
@@ -69,6 +68,7 @@ class ThinkingManager:
                     "start": now,
                     "done": False,
                     "last_edit": now,
+                    "lang": ui_lang,
                 },
             },
         )
@@ -210,13 +210,14 @@ class ThinkingManager:
                 if not isinstance(latest, dict) or latest.get("done"):
                     continue
 
+                ui_lang = str(latest.get("lang") or self.store.resolve_language())
                 if elapsed > self.config.timing.thinking_timeout_s:
                     self.transport.call(
                         "editMessageText",
                         {
                             "chat_id": chat_id,
                             "message_id": bubble_id,
-                            "text": "⚙️ هنوز در حال کارم — نتیجه را وقتی آماده شد می‌فرستم.",
+                            "text": t("thinking.timeout", ui_lang),
                             "parse_mode": "HTML",
                             "reply_markup": build_keyboard([]),
                         },
@@ -230,10 +231,11 @@ class ThinkingManager:
                     continue
 
                 phase = latest.get("phase")
+                phases = thinking_phases(ui_lang)
                 label = (
                     str(phase)
                     if isinstance(phase, str) and phase
-                    else [p for threshold, p in ELAPSED_PHASES if elapsed >= threshold][-1]
+                    else [p for threshold, p in phases if elapsed >= threshold][-1]
                 )
                 dots = "." * (1 + int(current_ts) % 3)
                 res = self.transport.call(
@@ -244,7 +246,7 @@ class ThinkingManager:
                         "text": f"{label}{dots}",
                         "parse_mode": "HTML",
                         "reply_markup": build_keyboard(
-                            [[{"text": "⏹ توقف", "data": f"stop:{key}"}]]
+                            [[{"text": t("thinking.btn.stop", ui_lang), "data": f"stop:{key}"}]]
                         ),
                     },
                     no_log=True,

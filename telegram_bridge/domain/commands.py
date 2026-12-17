@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from telegram_bridge.config import BridgeConfig
 from telegram_bridge.domain.approvals import ApprovalService
+from telegram_bridge.domain.language import LanguageService
 from telegram_bridge.domain.reminders import ReminderService, parse_when
 from telegram_bridge.domain.thinking import ThinkingManager
 from telegram_bridge.logging_utils import scrub_secrets
@@ -23,10 +24,16 @@ from telegram_bridge.presentation.html_render import (
     strip_html,
     visible_len,
 )
+from telegram_bridge.presentation.i18n import (
+    LANGUAGE_MODES,
+    bidi_ltr,
+    format_language_mode_label,
+    t,
+)
 from telegram_bridge.presentation.keyboards import (
-    HELP_FA,
-    MENU_BUTTONS,
     build_keyboard,
+    build_language_buttons,
+    build_menu_buttons,
     build_settings_buttons,
 )
 from telegram_bridge.state.locking import ensure_private_dir, set_private_mode
@@ -113,6 +120,7 @@ class CommandHandler:
         reminders: ReminderService,
         approvals: ApprovalService,
         thinking: ThinkingManager,
+        language: LanguageService | None = None,
         *,
         start_ts: float | None = None,
         last_error_getter: Callable[[], str] | None = None,
@@ -124,9 +132,13 @@ class CommandHandler:
         self.reminders = reminders
         self.approvals = approvals
         self.thinking = thinking
+        self.language = language or LanguageService(store)
         self.start_ts = start_ts if start_ts is not None else time.time()
         self._get_last_error = last_error_getter or (lambda: "")
         self._send_media_fn = send_media_fn
+
+    def _lang(self) -> str:
+        return self.language.resolve()
 
     def send_local(
         self,
@@ -166,10 +178,11 @@ class CommandHandler:
 
     def mode_prompt(self, chat_id: int | str, mode: str, label: str) -> list[dict[str, Any]]:
         """Display a cancellable mode prompt (never ForceReply) with 10-minute expiry."""
+        lang = self._lang()
         res = self.send_local(
             chat_id,
-            f"{label} — توضیحت را بفرست:",
-            buttons=[[{"text": "❌ لغو", "data": "mode:cancel"}]],
+            t("mode.prompt", lang, label=label),
+            buttons=[[{"text": t("mode.btn.cancel", lang), "data": "mode:cancel"}]],
         )
         result = res.get("result")
         prompt_id = result.get("message_id") if isinstance(result, dict) else None
@@ -198,6 +211,7 @@ class CommandHandler:
             return live
 
         self.store.update_dict(self.store.paths.modes, _extract)
+        lang = self._lang()
         for chat_str, rec in expired:
             prompt_id = rec.get("prompt_id")
             if isinstance(prompt_id, int):
@@ -209,7 +223,7 @@ class CommandHandler:
                     {
                         "chat_id": chat_target,
                         "message_id": prompt_id,
-                        "text": "⏰ زمان ارسال توضیح تمام شد.",
+                        "text": t("mode.expired", lang),
                         "parse_mode": "HTML",
                         "reply_markup": build_keyboard([]),
                     },
@@ -219,6 +233,7 @@ class CommandHandler:
 
     def stop_flow(self, chat_id: int | str, key: str | None) -> None:
         """Cooperative stop/cancel with clean thinking-bubble removal and honest status."""
+        lang = self._lang()
         pending = self.store.read_pending()
         target_key = key
         if target_key is None:
@@ -227,7 +242,7 @@ class CommandHandler:
             target_key = keys[-1] if keys else None
 
         if not target_key:
-            self.send_local(chat_id, "✅ کار فعالی برای توقف نیست.")
+            self.send_local(chat_id, t("stop.none", lang))
             return
 
         src = target_key.split(":")[-1]
@@ -240,16 +255,16 @@ class CommandHandler:
         if was_active:
             self.send_local(
                 chat_id,
-                "⏹ متوقف شد — کار ناتمام ماند.",
+                t("stop.active", lang),
                 buttons=[
                     [
-                        {"text": "▶️ ادامه بده", "data": f"act:cont:{src}"},
-                        {"text": "🔄 از اول", "data": f"act:regen:{src}"},
+                        {"text": t("stop.btn.continue", lang), "data": f"act:cont:{src}"},
+                        {"text": t("stop.btn.restart", lang), "data": f"act:regen:{src}"},
                     ]
                 ],
             )
         else:
-            self.send_local(chat_id, "✅ آن کار قبلاً تمام شده بود.")
+            self.send_local(chat_id, t("stop.already_done", lang))
 
     def handle(self, message: Mapping[str, Any], text: str) -> list[dict[str, Any]]:
         """Dispatch a slash command; return queued work items (empty for zero-token commands)."""
@@ -258,16 +273,17 @@ class CommandHandler:
         parts = text.split(None, 1)
         cmd = parts[0].split("@")[0].lower()
         args = parts[1] if len(parts) > 1 else ""
+        lang = self._lang()
 
         if cmd in ("/start", "/menu"):
             self.send_local(
                 chat_id,
-                "سلام! من <b>Buddy</b> هستم 🤝\nپیامت را بفرست یا از منو انتخاب کن:",
-                buttons=MENU_BUTTONS,
+                t("menu.greeting", lang),
+                buttons=build_menu_buttons(lang),
             )
             return []
         if cmd == "/help":
-            self.send_local(chat_id, HELP_FA)
+            self.send_local(chat_id, t("help.body", lang))
             return []
         if cmd in ("/status", "/panel"):
             self.send_local(
@@ -275,8 +291,8 @@ class CommandHandler:
                 self.status_text(),
                 buttons=[
                     [
-                        {"text": "🔄 تازه‌سازی", "data": "cmd:status"},
-                        {"text": "🩺 عیب‌یابی", "data": "cmd:diag"},
+                        {"text": t("status.btn.refresh", lang), "data": "cmd:status"},
+                        {"text": t("status.btn.diag", lang), "data": "cmd:diag"},
                     ]
                 ],
             )
@@ -285,7 +301,7 @@ class CommandHandler:
             self.send_local(
                 chat_id,
                 self.diag_text(),
-                buttons=[[{"text": "🔄 تازه‌سازی", "data": "cmd:diag"}]],
+                buttons=[[{"text": t("diag.btn.refresh", lang), "data": "cmd:diag"}]],
             )
             return []
         if cmd == "/test":
@@ -308,22 +324,16 @@ class CommandHandler:
                 ],
             )
             self.approvals.clear_grants()
-            self.send_local(chat_id, "🆕 گفت‌وگوی تازه شروع شد.")
+            self.send_local(chat_id, t("cmd.new.done", lang))
             return []
         if cmd in ("/image", "/video", "/code", "/search"):
             mode = cmd[1:]
-            labels = {
-                "image": "🎨 ساخت عکس",
-                "video": "🎬 ساخت ویدیو",
-                "code": "💻 کدنویسی",
-                "search": "🔎 جستجو",
-            }
             if args.strip():
                 item = message_to_item(message)
                 item["text"] = args.strip()
                 item["mode"] = mode
                 return [item]
-            return self.mode_prompt(chat_id, mode, labels[mode])
+            return self.mode_prompt(chat_id, mode, t(f"mode.{mode}", lang))
         if cmd in ("/summary", "/recap"):
             item = message_to_item(message)
             item["mode"] = cmd[1:]
@@ -345,18 +355,19 @@ class CommandHandler:
                         "text": str(last_user.get("text") or ""),
                     }
                 ]
-            self.send_local(chat_id, "چیزی برای تلاش دوباره نیست.")
+            self.send_local(chat_id, t("cmd.retry.empty", lang))
             return []
         if cmd == "/files":
             files = self.store.read_jsonl(self.store.paths.sent_files, limit=10)
             if not files:
-                self.send_local(chat_id, "📁 هنوز فایلی ارسال نشده.")
+                self.send_local(chat_id, t("files.empty", lang))
                 return []
+            default_name = t("files.default_name", lang)
             rows = [
-                [{"text": f"📄 {(str(f.get('name') or 'فایل'))[:30]}", "data": f"file:{i}"}]
+                [{"text": f"📄 {str(f.get('name') or default_name)[:30]}", "data": f"file:{i}"}]
                 for i, f in enumerate(reversed(files))
             ]
-            self.send_local(chat_id, "📁 فایل‌های اخیر:", buttons=rows)
+            self.send_local(chat_id, t("files.title", lang), buttons=rows)
             return []
         if cmd == "/history":
             thread_id = message.get("message_thread_id")
@@ -373,35 +384,56 @@ class CommandHandler:
                     f"{html.escape(str(r.get('text') or '')[:120])}"
                 )
                 for r in hist
-            ] or ["تاریخچه‌ای نیست."]
-            self.send_local(chat_id, "<b>🕘 تاریخچه اخیر</b>\n" + "\n".join(lines))
+            ] or [t("history.empty", lang)]
+            self.send_local(chat_id, t("history.title", lang, lines="\n".join(lines)))
             return []
         if cmd == "/settings":
+            cur_settings = self.store.get_settings()
             self.send_local(
                 chat_id,
-                "⚙️ <b>تنظیمات</b>",
-                buttons=build_settings_buttons(self.store.get_settings()),
+                t("settings.title", lang),
+                buttons=build_settings_buttons(
+                    cur_settings,
+                    lang,
+                    detected_lang=self.language.detected(),
+                ),
+            )
+            return []
+        if cmd == "/language":
+            arg_val = args.strip().lower()
+            if arg_val:
+                if arg_val in LANGUAGE_MODES:
+                    new_mode, new_lang = self.language.set_mode(arg_val)
+                    label = format_language_mode_label(new_mode, new_lang, self.language.detected())
+                    self.send_local(chat_id, t("language.updated", new_lang, value=label))
+                else:
+                    self.send_local(chat_id, t("language.usage", lang))
+                return []
+            cur_mode = self.language.mode()
+            cur_label = format_language_mode_label(cur_mode, lang, self.language.detected())
+            self.send_local(
+                chat_id,
+                t("language.title", lang, current=cur_label),
+                buttons=build_language_buttons(cur_mode, lang),
             )
             return []
         if cmd == "/topic":
-            name = args.strip() or "موضوع تازه"
+            name = args.strip() or t("topic.default_name", lang)
             res = self.transport.call("createForumTopic", {"chat_id": chat_id, "name": name})
             if res.get("ok"):
-                self.send_local(chat_id, f"🗂 موضوع «{html.escape(name)}» ساخته شد.")
+                self.send_local(chat_id, t("topic.created", lang, name=html.escape(name)))
             else:
-                self.send_local(
-                    chat_id,
-                    "🗂 موضوع‌ها برای این ربات فعال نیستند (از BotFather باید فعال شوند).",
-                )
+                self.send_local(chat_id, t("topic.disabled", lang))
             return []
         if cmd == "/export":
             export_path = self.export_history(message.get("message_thread_id"))
+            caption = t("export.caption", lang)
             if self._send_media_fn is not None:
                 self._send_media_fn(
                     chat_id,
                     "document",
                     str(export_path),
-                    caption="📤 <b>خروجی گفت‌وگو</b>",
+                    caption=caption,
                     no_log=True,
                 )
             else:
@@ -410,7 +442,7 @@ class CommandHandler:
                     chat_id,
                     "document",
                     export_path,
-                    {"caption": "📤 <b>خروجی گفت‌وگو</b>", "parse_mode": "HTML"},
+                    {"caption": caption, "parse_mode": "HTML"},
                     no_log=True,
                 )
             return []
@@ -420,7 +452,7 @@ class CommandHandler:
         if cmd in ("/saved", "/bookmark"):
             saved = self.store.read_list(self.store.paths.saved)
             if not saved:
-                self.send_local(chat_id, "⭐ چیزی ذخیره نشده.")
+                self.send_local(chat_id, t("saved.empty", lang))
                 return []
             recent = saved[-10:]
             base_idx = len(saved) - len(recent)
@@ -435,26 +467,26 @@ class CommandHandler:
                         {"text": "🗑", "data": f"svd:{token}"},
                     ]
                 )
-            self.send_local(chat_id, "⭐ ذخیره‌شده‌ها:", buttons=rows)
+            self.send_local(chat_id, t("saved.title", lang), buttons=rows)
             return []
         if cmd == "/save":
             if "|" in args:
                 name, body = (part.strip() for part in args.split("|", 1))
                 if not name or not body:
-                    self.send_local(chat_id, "قالب: <code>/save نام | متن</code>")
+                    self.send_local(chat_id, t("prompts.usage", lang))
                     return []
                 self.store.update_list(
                     self.store.paths.prompts,
                     lambda cur: [*cur, {"name": name, "text": body}],
                 )
-                self.send_local(chat_id, f"📝 قالب «{html.escape(name)}» ذخیره شد.")
+                self.send_local(chat_id, t("prompts.saved", lang, name=html.escape(name)))
             else:
-                self.send_local(chat_id, "قالب: <code>/save نام | متن</code>")
+                self.send_local(chat_id, t("prompts.usage", lang))
             return []
         if cmd == "/prompts":
             prompts = self.store.read_list(self.store.paths.prompts)
             if not prompts:
-                self.send_local(chat_id, "📝 قالبی ذخیره نشده. با /save بساز.")
+                self.send_local(chat_id, t("prompts.empty", lang))
                 return []
             rows = [
                 [
@@ -464,7 +496,7 @@ class CommandHandler:
                 for i, p in enumerate(prompts)
                 if isinstance(p, Mapping)
             ]
-            self.send_local(chat_id, "📝 قالب‌های آماده:", buttons=rows)
+            self.send_local(chat_id, t("prompts.title", lang), buttons=rows)
             return []
         if cmd == "/undo":
             hist = self.store.read_jsonl(self.store.paths.history)
@@ -475,63 +507,67 @@ class CommandHandler:
             if last is not None:
                 self.send_local(
                     chat_id,
-                    "↩️ آخرین پاسخ حذف شود؟",
+                    t("undo.confirm", lang),
                     buttons=[
                         [
-                            {"text": "✅ بله", "data": f"undo:{last['message_id']}"},
-                            {"text": "❌ نه", "data": "undo:0"},
+                            {"text": t("undo.btn.yes", lang), "data": f"undo:{last['message_id']}"},
+                            {"text": t("undo.btn.no", lang), "data": "undo:0"},
                         ]
                     ],
                 )
             else:
-                self.send_local(chat_id, "پاسخی برای حذف نیست.")
+                self.send_local(chat_id, t("undo.empty", lang))
             return []
         if cmd in ("/later", "/remind"):
             tz = str(self.store.get_settings().get("timezone") or self.config.timezone)
             ts, rest = parse_when(args, tz=tz)
             if ts is not None and rest:
                 self.reminders.add(ts, rest, message.get("message_id"))
-                when = _format_clock(ts, tz, "%H:%M")
-                self.send_local(chat_id, f"⏰ یادآوری برای ساعت {when} ثبت شد.")
+                when = bidi_ltr(_format_clock(ts, tz, "%H:%M"))
+                self.send_local(chat_id, t("reminder.registered_at", lang, when=when))
             else:
-                self.send_local(
-                    chat_id,
-                    "قالب: <code>/later 10m متن</code> یا <code>/later فردا ساعت ۹ متن</code>",
-                )
+                self.send_local(chat_id, t("reminder.usage", lang))
             return []
         if cmd == "/reminders":
             pending = self.reminders.list_pending()
             if not pending:
-                self.send_local(chat_id, "⏰ یادآوری فعالی نیست.")
+                self.send_local(chat_id, t("reminder.empty", lang))
                 return []
             tz = str(self.store.get_settings().get("timezone") or self.config.timezone)
             rows = []
             for rec in pending:
-                when = _format_clock(float(rec["ts"]), tz, "%m/%d %H:%M")
+                when = bidi_ltr(_format_clock(float(rec["ts"]), tz, "%m/%d %H:%M"))
                 rows.append(
                     [
                         {"text": f"⏰ {when} {str(rec.get('text') or '')[:30]}", "data": "noop"},
                         {"text": "❌", "data": f"rem:del:{rec['id']}"},
                     ]
                 )
-            self.send_local(chat_id, "⏰ یادآوری‌ها:", buttons=rows)
+            self.send_local(chat_id, t("reminder.title", lang), buttons=rows)
             return []
 
-        self.send_local(chat_id, "دستور ناشناخته است. /help را بزن.")
+        self.send_local(chat_id, t("cmd.unknown", lang))
         return []
 
     def status_text(self) -> str:
-        """Render concise bridge status summary."""
+        """Render localized concise bridge status summary."""
+        lang = self._lang()
         pending = self.store.read_pending()
-        return (
-            "📡 <b>وضعیت پل</b>\n"
-            f"ربات: @{html.escape(self.config.bot_username)}\n"
-            f"کارهای فعال: {len(pending)}\n"
-            "شنونده: فعال ✅"
+        lang_label = format_language_mode_label(
+            self.language.mode(), lang, self.language.detected()
+        )
+        bot_handle = bidi_ltr(f"@{html.escape(self.config.bot_username)}")
+        return t(
+            "status.body",
+            lang,
+            bot=bot_handle,
+            pending=len(pending),
+            lang_label=html.escape(lang_label),
         )
 
     def diag_text(self) -> str:
-        """Render detailed operational diagnostics (no content or secrets)."""
+        """Render localized operational diagnostics (no content or secrets)."""
+        lang = self._lang()
         now = time.time()
         loop_age = self.store.file_age(self.store.paths.loop_heartbeat, now)
         hb_age = self.store.file_age(self.store.paths.listener_heartbeat, now)
@@ -540,14 +576,17 @@ class CommandHandler:
         inbox_n = len(self.store.read_jsonl(self.store.paths.inbox))
         pending = self.store.read_pending()
         last_err = scrub_secrets(self._get_last_error() or "—")
-        return (
-            "🩺 <b>عیب‌یابی</b>\n"
-            f"آپتایم شنونده: {int(now - self.start_ts) // 60} دقیقه · PID {os.getpid()}\n"
-            f"ضربان حلقه: {int(loop_age) if loop_age is not None else -1} ثانیه پیش · "
-            f"ضربان شنونده: {int(hb_age) if hb_age is not None else -1} ثانیه پیش\n"
-            f"صف ورودی: {inbox_n} · کارهای فعال: {len(pending)}\n"
-            f"غریبه‌های ردشده (۲۴ ساعت): {recent_dropped}\n"
-            f"آخرین خطا: {html.escape(last_err)}"
+        return t(
+            "diag.body",
+            lang,
+            uptime=int(now - self.start_ts) // 60,
+            pid=bidi_ltr(f"PID {os.getpid()}"),
+            loop_age=int(loop_age) if loop_age is not None else -1,
+            hb_age=int(hb_age) if hb_age is not None else -1,
+            inbox_n=inbox_n,
+            pending_n=len(pending),
+            dropped_n=recent_dropped,
+            last_error=bidi_ltr(html.escape(last_err)),
         )
 
     def export_history(self, thread_id: int | str | None) -> Path:
@@ -558,7 +597,7 @@ class CommandHandler:
             if r.get("role") in ("user", "assistant")
             and (thread_id is None or str(r.get("thread")) == str(thread_id))
         ]
-        doc = render_export_html(rows)
+        doc = render_export_html(rows, lang=self._lang())
         ensure_private_dir(self.store.paths.exports_dir)
         out = self.store.paths.exports_dir / f"chat-{int(time.time())}.html"
         self.store.atomic_write_text(out, doc)
@@ -567,8 +606,9 @@ class CommandHandler:
 
     def find_history(self, chat_id: int | str, query: str) -> None:
         """Search conversation history with Persian/Arabic normalization."""
+        lang = self._lang()
         if not query.strip():
-            self.send_local(chat_id, "قالب: <code>/find متن</code>")
+            self.send_local(chat_id, t("find.usage", lang))
             return
         needle = normalize_persian(query)
         hits = [
@@ -577,7 +617,7 @@ class CommandHandler:
             if needle in normalize_persian(str(r.get("text") or ""))
         ][-8:]
         if not hits:
-            self.send_local(chat_id, "🔍 چیزی پیدا نشد.")
+            self.send_local(chat_id, t("find.empty", lang))
             return
         lines: list[str] = []
         rows: list[list[dict[str, Any]]] = []
@@ -586,11 +626,16 @@ class CommandHandler:
             lines.append(f"{icon} {html.escape(str(row.get('text') or '')[:100])}")
             mid = row.get("message_id")
             if isinstance(mid, int):
-                rows.append([{"text": "↗️ پرش به پیام", "data": f"jump:{mid}"}])
-        self.send_local(chat_id, "<b>🔍 نتایج</b>\n" + "\n".join(lines), buttons=rows or None)
+                rows.append([{"text": t("find.btn.jump", lang), "data": f"jump:{mid}"}])
+        self.send_local(
+            chat_id,
+            t("find.title", lang, lines="\n".join(lines)),
+            buttons=rows or None,
+        )
 
     def run_self_test(self, chat_id: int | str) -> list[tuple[str, bool]]:
         """Execute live self-test strictly on owner chat and delete all temporary messages."""
+        lang = self._lang()
         results: list[tuple[str, bool]] = []
         tmp_ids: list[int] = []
 
@@ -600,14 +645,14 @@ class CommandHandler:
             except Exception:
                 results.append((name, False))
 
-        status = self.send_local(chat_id, "🧪 در حال خودآزمایی…")
+        status = self.send_local(chat_id, t("selftest.running", lang))
         status_res = status.get("result")
         sid = status_res.get("message_id") if isinstance(status_res, dict) else None
 
         _check("getMe", lambda: self.transport.call("getMe", {}).get("ok"))
 
         def _test_send() -> bool:
-            res = self.send_local(chat_id, "🧪 تست ارسال")
+            res = self.send_local(chat_id, t("selftest.send", lang))
             inner = res.get("result")
             if isinstance(inner, dict) and isinstance(inner.get("message_id"), int):
                 tmp_ids.append(int(inner["message_id"]))
@@ -623,7 +668,7 @@ class CommandHandler:
                     {
                         "chat_id": chat_id,
                         "message_id": tmp_ids[0],
-                        "text": "🧪 تست ویرایش",
+                        "text": t("selftest.edit", lang),
                         "parse_mode": "HTML",
                     },
                     no_log=True,
@@ -652,7 +697,7 @@ class CommandHandler:
         )
 
         def _test_html_fallback() -> bool:
-            res = self.send_local(chat_id, "<b>خراب")
+            res = self.send_local(chat_id, t("selftest.broken_html", lang))
             inner = res.get("result")
             if isinstance(inner, dict) and isinstance(inner.get("message_id"), int):
                 tmp_ids.append(int(inner["message_id"]))
@@ -680,20 +725,18 @@ class CommandHandler:
             self.transport.call("deleteMessage", {"chat_id": chat_id, "message_id": mid})
 
         passed = sum(1 for _, ok in results if ok)
-        lines = "\n".join(f"{'✅' if ok else '❌'} {name}" for name, ok in results)
+        lines = "\n".join(f"{'✅' if ok else '❌'} {bidi_ltr(name)}" for name, ok in results)
+        ratio = bidi_ltr(f"{passed} / {len(results)}")
         if isinstance(sid, int):
             self.transport.call(
                 "editMessageText",
                 {
                     "chat_id": chat_id,
                     "message_id": sid,
-                    "text": (
-                        f"🧪 <b>{passed} / {len(results)} قبول</b>\n"
-                        f"<blockquote expandable>{lines}</blockquote>"
-                    ),
+                    "text": t("selftest.summary", lang, ratio=ratio, lines=lines),
                     "parse_mode": "HTML",
                     "reply_markup": build_keyboard(
-                        [[{"text": "🔄 اجرای دوباره", "data": "cmd:test"}]]
+                        [[{"text": t("selftest.btn.rerun", lang), "data": "cmd:test"}]]
                     ),
                 },
                 no_log=True,

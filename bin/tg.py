@@ -18,7 +18,6 @@ if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
 from telegram_bridge.config import (
-    COMMANDS_FA,
     MESSAGE_EFFECTS,
     SEND_METHODS,
     BridgeConfig,
@@ -32,6 +31,7 @@ from telegram_bridge.presentation.html_render import (
     strip_html,
     visible_len,
 )
+from telegram_bridge.presentation.i18n import COMMANDS_EN, COMMANDS_FA
 from telegram_bridge.presentation.keyboards import build_keyboard as keyboard
 from telegram_bridge.state.store import StateStore
 from telegram_bridge.transport.client import TelegramClient
@@ -252,6 +252,7 @@ __all__ = [
     "CALLBACK_LIMIT",
     "CAPTION_LIMIT",
     "CLI_MODE",
+    "COMMANDS_EN",
     "COMMANDS_FA",
     "CRED",
     "DEFAULT_SETTINGS",

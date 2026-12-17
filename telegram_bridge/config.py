@@ -61,35 +61,6 @@ ROTATION_CAPS: dict[str, int] = {
 
 GZIP_ARCHIVE_LOGS: frozenset[str] = frozenset({"history.jsonl", "inbox.archive.jsonl"})
 
-COMMANDS_FA: tuple[tuple[str, str], ...] = (
-    ("menu", "📋 منوی اصلی"),
-    ("help", "❓ راهنما"),
-    ("status", "📡 وضعیت پل"),
-    ("new", "🆕 گفت‌وگوی تازه"),
-    ("image", "🎨 ساخت عکس"),
-    ("video", "🎬 ساخت ویدیو"),
-    ("code", "💻 کدنویسی"),
-    ("search", "🔎 جستجو"),
-    ("cancel", "⏹ توقف کار جاری"),
-    ("retry", "🔄 تلاش دوباره"),
-    ("files", "📁 فایل‌های اخیر"),
-    ("history", "🕘 تاریخچه"),
-    ("settings", "⚙️ تنظیمات"),
-    ("language", "🌐 تغییر زبان"),
-    ("topic", "🗂 موضوع تازه"),
-    ("export", "📤 خروجی گفت‌وگو"),
-    ("find", "🔍 جستجو در تاریخچه"),
-    ("saved", "⭐ ذخیره‌شده‌ها"),
-    ("prompts", "📝 قالب‌های آماده"),
-    ("undo", "↩️ حذف آخرین پاسخ"),
-    ("later", "⏰ یادآوری"),
-    ("reminders", "⏰ یادآوری‌ها"),
-    ("summary", "📝 خلاصه"),
-    ("panel", "🎛 پنل وضعیت"),
-    ("diag", "🩺 عیب‌یابی"),
-    ("test", "🧪 خودآزمایی"),
-)
-
 
 @dataclass(frozen=True, slots=True)
 class TelegramLimits:

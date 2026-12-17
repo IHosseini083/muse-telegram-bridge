@@ -15,12 +15,14 @@ from telegram_bridge.config import ALLOWED_UPDATES, BridgeConfig
 from telegram_bridge.domain.approvals import ApprovalService
 from telegram_bridge.domain.callbacks import CallbackHandler
 from telegram_bridge.domain.commands import CommandHandler
+from telegram_bridge.domain.language import LanguageService
 from telegram_bridge.domain.reminders import ReminderService
 from telegram_bridge.domain.router import AlbumCollector, UpdateRouter
 from telegram_bridge.domain.security import OwnerFirewall, SecretGuard
 from telegram_bridge.domain.thinking import ThinkingManager
 from telegram_bridge.entrypoints.gateway import TelegramGateway
 from telegram_bridge.logging_utils import get_logger, log_event, scrub_secrets
+from telegram_bridge.presentation.i18n import t
 from telegram_bridge.state.store import StateStore
 from telegram_bridge.transport.client import TelegramClient
 from telegram_bridge.transport.protocol import TelegramTransport
@@ -68,6 +70,7 @@ class ListenerDaemon:
 
         self.firewall = OwnerFirewall(config)
         self.secret_guard = SecretGuard()
+        self.language = LanguageService(self.store)
         self.reminders = ReminderService(config, self.store)
         self.approvals = ApprovalService(config, self.store)
         self.thinking = ThinkingManager(config, self.store, self.transport)
@@ -78,6 +81,7 @@ class ListenerDaemon:
             thinking=self.thinking,
             approvals=self.approvals,
             reminders=self.reminders,
+            language=self.language,
         )
         self.commands = CommandHandler(
             config,
@@ -86,6 +90,7 @@ class ListenerDaemon:
             self.reminders,
             self.approvals,
             self.thinking,
+            self.language,
             start_ts=self.start_ts,
             last_error_getter=lambda: self._last_error,
             send_media_fn=self.gateway.send_media,
@@ -97,6 +102,7 @@ class ListenerDaemon:
             self.commands,
             self.reminders,
             self.approvals,
+            self.language,
         )
         self.albums = AlbumCollector(config.timing.album_buffer_s)
         self.router = UpdateRouter(
@@ -111,6 +117,7 @@ class ListenerDaemon:
             self.commands,
             self.callbacks,
             self.albums,
+            self.language,
         )
 
     @property
@@ -177,18 +184,18 @@ class ListenerDaemon:
         nudged_list = self.store.read_list(self.store.paths.nudged)
         nudged_set = {str(x) for x in nudged_list}
         newly_nudged: list[str] = []
-        for key, start_ts in pending.items():
-            age = current_ts - start_ts
-            if (
-                self.config.timing.nudge_min_age_s <= age <= self.config.timing.nudge_max_age_s
-                and last_send < start_ts
-                and key not in nudged_set
-            ):
-                self.commands.send_local(
-                    self.config.owner_id,
-                    "⚙️ هنوز در حال کارم — اگر Muse کارت «Allow» نشان داد، "
-                    "لطفاً در اپ Muse تأییدش کن.",
-                )
+        if newly_nudged_needed := [
+            key
+            for key, start_ts in pending.items()
+            if self.config.timing.nudge_min_age_s
+            <= (current_ts - start_ts)
+            <= self.config.timing.nudge_max_age_s
+            and last_send < start_ts
+            and key not in nudged_set
+        ]:
+            ui_lang = self.language.resolve()
+            for key in newly_nudged_needed:
+                self.commands.send_local(self.config.owner_id, t("nudge.allow", ui_lang))
                 newly_nudged.append(key)
         if newly_nudged:
             cap = self.config.limits.nudged_max_items
@@ -287,7 +294,9 @@ class ListenerDaemon:
                 and self.firewall.is_owner(self.firewall.extract_sender(u)[0])
             ]
             if not owner_updates:
-                self.commands.send_local(self.config.owner_id, "🟢 بیدارم و آماده‌ام.")
+                self.commands.send_local(
+                    self.config.owner_id, t("wake.notice", self.language.resolve())
+                )
 
         items: list[dict[str, Any]] = []
         max_uid: int | None = None

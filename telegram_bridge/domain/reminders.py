@@ -12,6 +12,7 @@ from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from telegram_bridge.config import DEFAULT_TIMEZONE, BridgeConfig
+from telegram_bridge.presentation.i18n import t
 from telegram_bridge.state.store import StateStore
 from telegram_bridge.transport.protocol import ApiResponse
 
@@ -193,14 +194,20 @@ class ReminderService:
                 due.append((str(rid), rec))
 
         delivered_count = 0
+        ui_lang = self.store.resolve_language()
         for rid, rec in due:
             scheduled = float(rec["ts"])
             late = (
-                " (کمی دیر شد؛ Muse خواب بود)"
+                t("reminder.late_note", ui_lang)
                 if now - scheduled > self.config.timing.reminder_late_s
                 else ""
             )
-            body = f"⏰ <b>یادآوری:</b> {html.escape(str(rec.get('text') or ''))}{late}"
+            body = t(
+                "reminder.deliver",
+                ui_lang,
+                text=html.escape(str(rec.get("text") or "")),
+                late=late,
+            )
             # Reminders always ring normally (disable_notification=False overrides quiet hours).
             res = send_fn(
                 self.config.owner_id,
@@ -209,8 +216,8 @@ class ReminderService:
                 disable_notification=False,
                 buttons=[
                     [
-                        {"text": "✅ انجام شد", "data": f"rem:done:{rid}"},
-                        {"text": "⏰ ۱۰ دقیقه دیگر", "data": f"rem:snz:{rid}"},
+                        {"text": t("reminder.btn.done", ui_lang), "data": f"rem:done:{rid}"},
+                        {"text": t("reminder.btn.snooze", ui_lang), "data": f"rem:snz:{rid}"},
                     ]
                 ],
             )

@@ -11,9 +11,11 @@ from telegram_bridge.config import BridgeConfig, task_key
 from telegram_bridge.domain.approvals import ApprovalService
 from telegram_bridge.domain.callbacks import CallbackHandler
 from telegram_bridge.domain.commands import CommandHandler, message_to_item
+from telegram_bridge.domain.language import LanguageService
 from telegram_bridge.domain.reminders import ReminderService, parse_when
 from telegram_bridge.domain.security import OwnerFirewall, SecretGuard
 from telegram_bridge.domain.thinking import ThinkingManager
+from telegram_bridge.presentation.i18n import t
 from telegram_bridge.presentation.keyboards import build_keyboard
 from telegram_bridge.state.store import StateStore
 from telegram_bridge.transport.protocol import TelegramTransport
@@ -72,7 +74,7 @@ class AlbumCollector:
 
 
 class UpdateRouter:
-    """Enforces owner firewall, secret guard, voice lock, and queue-first dispatch."""
+    """Enforces owner firewall, secret guard, language detection, and queue-first dispatch."""
 
     def __init__(
         self,
@@ -87,6 +89,7 @@ class UpdateRouter:
         commands: CommandHandler,
         callbacks: CallbackHandler,
         albums: AlbumCollector | None = None,
+        language: LanguageService | None = None,
     ) -> None:
         self.config = config
         self.store = store
@@ -99,14 +102,18 @@ class UpdateRouter:
         self.commands = commands
         self.callbacks = callbacks
         self.albums = albums or AlbumCollector(config.timing.album_buffer_s)
+        self.language = language or LanguageService(store)
 
     def settings_subset(self) -> dict[str, Any]:
-        """Return compact user preference flags attached to queued worker items."""
+        """Return compact user preference flags (including resolved language) for workers."""
         settings = self.store.get_settings()
-        return {
+        subset: dict[str, Any] = {
             key: settings.get(key)
             for key in ("length", "voice_lock", "actions", "suggest", "timer", "stream")
         }
+        subset["language"] = self.language.resolve()
+        subset["language_mode"] = self.language.mode()
+        return subset
 
     def dispatch(self, update: Mapping[str, Any]) -> list[dict[str, Any]]:
         """Process one Telegram Update behind the HARD owner-only firewall."""
@@ -139,6 +146,7 @@ class UpdateRouter:
             res = update.get("chosen_inline_result")
             if not isinstance(res, Mapping):
                 return []
+            self.language.observe_owner_text(str(res.get("query") or ""))
             return [
                 {
                     "type": "inline",
@@ -165,21 +173,15 @@ class UpdateRouter:
         return []
 
     def _redact_secret_message(self, message: Mapping[str, Any]) -> list[dict[str, Any]]:
+        lang = self.language.resolve()
         chat = _as_map(message.get("chat"))
         chat_id = chat.get("id", self.config.owner_id)
         mid = message.get("message_id")
         res = self.transport.call("deleteMessage", {"chat_id": chat_id, "message_id": mid})
         if res.get("ok"):
-            self.commands.send_local(
-                chat_id,
-                "🗑 حذف شد — اطلاعات محرمانه را فقط از فرم امن وارد کن، هرگز در چت نفرست.",
-            )
+            self.commands.send_local(chat_id, t("secret.deleted", lang))
         else:
-            self.commands.send_local(
-                chat_id,
-                "⚠️ این پیام حاوی اطلاعات محرمانه است؛ "
-                "خودت همین حالا حذفش کن و فقط از فرم امن واردش کن.",
-            )
+            self.commands.send_local(chat_id, t("secret.manual_delete", lang))
         return [
             {
                 "type": None,
@@ -198,6 +200,7 @@ class UpdateRouter:
         body = str(message.get("text") or message.get("caption") or "")
         if self.secret_guard.contains_secret(body):
             return self._redact_secret_message(message)
+        self.language.observe_owner_text(body)
         return [message_to_item(message, "edit")]
 
     def _handle_message(self, message: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -238,9 +241,12 @@ class UpdateRouter:
         ):
             self.store.record_thread(int(message["message_id"]), int(message["message_thread_id"]))
 
-        # Secret guard covers BOTH text AND caption before any queueing or history logging.
+        # Secret guard covers BOTH text AND caption before any queueing, detection, or logging.
         if self.secret_guard.contains_secret(combined_text):
             return self._redact_secret_message(message)
+
+        # Auto language detection (no-op in manual mode, or for commands/short/code text).
+        lang = self.language.observe_owner_text(combined_text)
 
         # Voice lock
         if self.store.get_settings().get("voice_lock") and (
@@ -248,7 +254,7 @@ class UpdateRouter:
         ):
             self.commands.send_local(
                 chat_id,
-                "🔒 ورودی صوتی خاموش است — لطفاً تایپ کن.",
+                t("voice.locked", lang),
                 reply_to=message.get("message_id"),
             )
             return []
@@ -267,7 +273,7 @@ class UpdateRouter:
                     {
                         "chat_id": chat_id,
                         "message_id": prompt_id,
-                        "text": "✅ دریافت شد، در حال انجام…",
+                        "text": t("mode.received", lang),
                         "parse_mode": "HTML",
                         "reply_markup": build_keyboard([]),
                     },
@@ -290,16 +296,16 @@ class UpdateRouter:
                 file_id = photos[-1].get("file_id")
                 menu_res = self.commands.send_local(
                     chat_id,
-                    "📷 با این عکس چه کار کنم؟",
+                    t("photo.menu.prompt", lang),
                     reply_to=mid,
                     buttons=[
                         [
-                            {"text": "📝 توضیح بده", "data": f"img:desc:{mid}"},
-                            {"text": "🔤 متن را بخوان", "data": f"img:ocr:{mid}"},
+                            {"text": t("photo.menu.desc", lang), "data": f"img:desc:{mid}"},
+                            {"text": t("photo.menu.ocr", lang), "data": f"img:ocr:{mid}"},
                         ],
                         [
-                            {"text": "🎨 ویرایش کن", "data": f"img:edit:{mid}"},
-                            {"text": "✨ مشابه بساز", "data": f"img:like:{mid}"},
+                            {"text": t("photo.menu.edit", lang), "data": f"img:edit:{mid}"},
+                            {"text": t("photo.menu.like", lang), "data": f"img:like:{mid}"},
                         ],
                     ],
                 )
@@ -347,11 +353,14 @@ class UpdateRouter:
             tz = str(self.store.get_settings().get("timezone") or self.config.timezone)
             ts, rest = parse_when(text, tz=tz, allow_bare_hour=False)
             if ts is not None and not rest:
-                rem_text = str(reply_to.get("text") or reply_to.get("caption") or "یادآوری")[:200]
+                fallback_rem = t("reminder.default_text", lang)
+                rem_text = str(reply_to.get("text") or reply_to.get("caption") or fallback_rem)[
+                    :200
+                ]
                 self.reminders.add(ts, rem_text, reply_to.get("message_id"))
                 self.commands.send_local(
                     chat_id,
-                    "⏰ یادآوری ثبت شد.",
+                    t("reminder.registered", lang),
                     reply_to=message.get("message_id"),
                 )
                 return []
@@ -404,11 +413,12 @@ class UpdateRouter:
 
     def _handle_inline_query(self, query_obj: Mapping[str, Any]) -> None:
         query = str(query_obj.get("query") or "")
+        lang = self.language.observe_owner_text(query)
         options = (
-            ("ask", "🧠 بپرس"),
-            ("tr", "🌐 ترجمه"),
-            ("rw", "✍️ بازنویسی"),
-            ("srch", "🔎 جستجو"),
+            ("ask", t("inline.ask", lang)),
+            ("tr", t("inline.tr", lang)),
+            ("rw", t("inline.rw", lang)),
+            ("srch", t("inline.srch", lang)),
         )
         results = [
             {
@@ -416,8 +426,10 @@ class UpdateRouter:
                 "id": rid,
                 "title": title,
                 "description": query[:80],
-                "input_message_content": {"message_text": "🧠 در حال فکر کردن…"},
-                "reply_markup": build_keyboard([[{"text": "⏹ توقف", "data": "noop"}]]),
+                "input_message_content": {"message_text": t("thinking.initial", lang)},
+                "reply_markup": build_keyboard(
+                    [[{"text": t("thinking.btn.stop", lang), "data": "noop"}]]
+                ),
             }
             for rid, title in options
         ]
@@ -453,14 +465,15 @@ class UpdateRouter:
             ],
         )
         if "👎" in emojis and chat_id == self.config.owner_id:
+            lang = self.language.resolve()
             mid = reaction.get("message_id")
             self.commands.send_local(
                 chat_id,
-                "متأسفم که خوب نبود. چه کار کنم؟",
+                t("reaction.thumbs_down", lang),
                 buttons=[
                     [
-                        {"text": "🔄 دوباره تلاش کن", "data": f"act:regen:{mid}"},
-                        {"text": "📖 بیشتر توضیح بده", "data": f"act:long:{mid}"},
+                        {"text": t("reaction.btn.regen", lang), "data": f"act:regen:{mid}"},
+                        {"text": t("reaction.btn.long", lang), "data": f"act:long:{mid}"},
                     ]
                 ],
             )
@@ -494,7 +507,7 @@ class UpdateRouter:
         tagged = self.mark_concurrent(items)
         prefs = self.settings_subset()
         for item in tagged:
-            item["prefs"] = prefs
+            item["prefs"] = dict(prefs)
 
         # 1. QUEUE FIRST under inbox.lock so the hook wakes a worker in < 0.3 s.
         self.store.append_jsonl_locked(
@@ -530,6 +543,8 @@ class UpdateRouter:
             self.store.append_jsonl_locked(self.store.paths.history, hist_rows)
 
         # 4. Feedback off the wake path (sync in tests when sync_bg=True).
+        ui_lang = str(prefs.get("language") or self.language.resolve())
+
         def _feedback() -> None:
             for item in tagged:
                 mid = item.get("message_id")
@@ -543,7 +558,7 @@ class UpdateRouter:
                             "reaction": [{"type": "emoji", "emoji": "👀"}],
                         },
                     )
-                    self.thinking.start(cid, mid, self.commands.send_local)
+                    self.thinking.start(cid, mid, self.commands.send_local, lang=ui_lang)
                     self.transport.call("sendChatAction", {"chat_id": cid, "action": "typing"})
 
         if self.config.sync_bg:

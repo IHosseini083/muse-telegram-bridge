@@ -1,4 +1,4 @@
-"""Safe, complete callback_query router covering every Appendix B namespace."""
+"""Safe, localized callback_query router covering every Appendix B namespace."""
 
 from __future__ import annotations
 
@@ -11,8 +11,18 @@ from typing import Any
 from telegram_bridge.config import BridgeConfig
 from telegram_bridge.domain.approvals import ApprovalService
 from telegram_bridge.domain.commands import CommandHandler
+from telegram_bridge.domain.language import LanguageService
 from telegram_bridge.domain.reminders import ReminderService
-from telegram_bridge.presentation.keyboards import build_keyboard, build_settings_buttons
+from telegram_bridge.presentation.i18n import (
+    LANGUAGE_MODES,
+    format_language_mode_label,
+    t,
+)
+from telegram_bridge.presentation.keyboards import (
+    build_keyboard,
+    build_language_buttons,
+    build_settings_buttons,
+)
 from telegram_bridge.state.store import StateStore
 from telegram_bridge.transport.protocol import TelegramTransport
 
@@ -22,6 +32,7 @@ _PERSISTENT_PREFIXES: tuple[str, ...] = (
     "stop:",
     "sug:",
     "set:",
+    "lang:",
     "save:",
     "appr:",
     "rem:",
@@ -53,7 +64,7 @@ def _preserve_button_with_mark(button: Mapping[str, Any], selected_data: str) ->
 
 
 class CallbackHandler:
-    """Routes owner callback_query updates safely; every button answers cleanly."""
+    """Routes owner callback_query updates safely in the resolved UI language."""
 
     def __init__(
         self,
@@ -63,6 +74,7 @@ class CallbackHandler:
         commands: CommandHandler,
         reminders: ReminderService,
         approvals: ApprovalService,
+        language: LanguageService | None = None,
     ) -> None:
         self.config = config
         self.store = store
@@ -70,6 +82,10 @@ class CallbackHandler:
         self.commands = commands
         self.reminders = reminders
         self.approvals = approvals
+        self.language = language or LanguageService(store)
+
+    def _lang(self) -> str:
+        return self.language.resolve()
 
     def handle(self, cb: Mapping[str, Any]) -> list[dict[str, Any]]:
         """Answer callback_query immediately and execute or queue its action safely."""
@@ -122,6 +138,8 @@ class CallbackHandler:
                 no_log=True,
             )
 
+        lang = self._lang()
+
         if data == "noop":
             return []
         if data.startswith("cmd:"):
@@ -144,7 +162,7 @@ class CallbackHandler:
                     {
                         "chat_id": chat_id,
                         "message_id": msg_id,
-                        "text": "❌ لغو شد.",
+                        "text": t("mode.cancelled", lang),
                         "parse_mode": "HTML",
                         "reply_markup": build_keyboard([]),
                     },
@@ -153,6 +171,8 @@ class CallbackHandler:
             return []
         if data.startswith("set:"):
             return self._handle_settings(chat_id, msg_id, data[4:])
+        if data.startswith("lang:"):
+            return self._handle_language_pick(chat_id, msg_id, data[5:])
         if data.startswith("stop:"):
             self.commands.stop_flow(chat_id, data[5:] or None)
             return []
@@ -173,7 +193,7 @@ class CallbackHandler:
             if target is not None:
                 self.commands.send_local(chat_id, "↗️", reply_to=target)
             else:
-                self.commands.send_local(chat_id, "این دکمه دیگر فعال نیست.")
+                self.commands.send_local(chat_id, t("callback.stale", lang))
             return []
         if data.startswith("undo:"):
             return self._handle_undo(chat_id, msg_id, data[5:])
@@ -207,7 +227,7 @@ class CallbackHandler:
                 }
             ]
 
-        self.commands.send_local(chat_id, "این دکمه دیگر فعال نیست.")
+        self.commands.send_local(chat_id, t("callback.stale", lang))
         return []
 
     def _handle_settings(self, chat_id: int | str, msg_id: Any, key: str) -> list[dict[str, Any]]:
@@ -216,7 +236,10 @@ class CallbackHandler:
                 self.transport.call("deleteMessage", {"chat_id": chat_id, "message_id": msg_id})
             return []
         current = self.store.get_settings()
-        if key == "length":
+        if key == "language":
+            self.language.cycle_mode()
+            updated = self.store.get_settings()
+        elif key == "length":
             order = ("short", "normal", "detailed")
             cur_val = str(current.get("length", "normal"))
             idx = order.index(cur_val) if cur_val in order else 1
@@ -225,18 +248,50 @@ class CallbackHandler:
             updated = self.store.update_settings({key: not current[key]})
         else:
             updated = current
+
+        new_lang = self._lang()
         if isinstance(msg_id, int):
             self.transport.call(
                 "editMessageText",
                 {
                     "chat_id": chat_id,
                     "message_id": msg_id,
-                    "text": "⚙️ <b>تنظیمات</b>",
+                    "text": t("settings.title", new_lang),
                     "parse_mode": "HTML",
-                    "reply_markup": build_keyboard(build_settings_buttons(updated)),
+                    "reply_markup": build_keyboard(
+                        build_settings_buttons(
+                            updated,
+                            new_lang,
+                            detected_lang=self.language.detected(),
+                        )
+                    ),
                 },
                 no_log=True,
             )
+        return []
+
+    def _handle_language_pick(
+        self, chat_id: int | str, msg_id: Any, choice: str
+    ) -> list[dict[str, Any]]:
+        if choice not in LANGUAGE_MODES:
+            self.commands.send_local(chat_id, t("callback.stale", self._lang()))
+            return []
+        new_mode, new_lang = self.language.set_mode(choice)
+        cur_label = format_language_mode_label(new_mode, new_lang, self.language.detected())
+        if isinstance(msg_id, int):
+            self.transport.call(
+                "editMessageText",
+                {
+                    "chat_id": chat_id,
+                    "message_id": msg_id,
+                    "text": t("language.title", new_lang, current=cur_label),
+                    "parse_mode": "HTML",
+                    "reply_markup": build_keyboard(build_language_buttons(new_mode, new_lang)),
+                },
+                no_log=True,
+            )
+        else:
+            self.commands.send_local(chat_id, t("language.updated", new_lang, value=cur_label))
         return []
 
     def _handle_action(
@@ -244,11 +299,11 @@ class CallbackHandler:
     ) -> list[dict[str, Any]]:
         parts = data.split(":", 2)
         if len(parts) != 3:
-            self.commands.send_local(chat_id, "این دکمه دیگر فعال نیست.")
+            self.commands.send_local(chat_id, t("callback.stale", self._lang()))
             return []
         _, action, src = parts
         if action not in ("regen", "short", "long", "file", "tr", "cont"):
-            self.commands.send_local(chat_id, "این دکمه دیگر فعال نیست.")
+            self.commands.send_local(chat_id, t("callback.stale", self._lang()))
             return []
         item: dict[str, Any] = {
             "type": "action",
@@ -281,7 +336,7 @@ class CallbackHandler:
                     "thinking": "bubble",
                 }
             ]
-        self.commands.send_local(chat_id, "این پیشنهاد منقضی شده.")
+        self.commands.send_local(chat_id, t("suggestion.expired", self._lang()))
         return []
 
     def _handle_save_bookmark(
@@ -299,10 +354,11 @@ class CallbackHandler:
             self.store.paths.saved,
             lambda cur: [*cur, entry][-cap:],
         )
-        self.commands.send_local(chat_id, "⭐ ذخیره شد.")
+        self.commands.send_local(chat_id, t("saved.added", self._lang()))
         return []
 
     def _handle_saved_action(self, chat_id: int | str, data: str) -> list[dict[str, Any]]:
+        lang = self._lang()
         prefix, token = data.split(":", 1)
         is_delete = prefix == "svd"
         found: list[dict[str, Any] | None] = [None]
@@ -328,17 +384,15 @@ class CallbackHandler:
 
         if is_delete:
             self.store.update_list(self.store.paths.saved, _mutate)
-            if found[0] is not None:
-                self.commands.send_local(chat_id, "🗑 حذف شد.")
-            else:
-                self.commands.send_local(chat_id, "این مورد دیگر موجود نیست.")
+            key = "saved.deleted" if found[0] is not None else "saved.missing"
+            self.commands.send_local(chat_id, t(key, lang))
             return []
 
         saved = self.store.read_list(self.store.paths.saved)
         _mutate(saved)
         rec = found[0]
         if rec is None:
-            self.commands.send_local(chat_id, "این مورد دیگر موجود نیست.")
+            self.commands.send_local(chat_id, t("saved.missing", lang))
             return []
         if rec.get("message_id"):
             self.transport.call(
@@ -356,10 +410,11 @@ class CallbackHandler:
     def _handle_prompt_action(
         self, chat_id: int | str, msg_id: Any, data: str
     ) -> list[dict[str, Any]]:
+        lang = self._lang()
         prefix, raw_idx = data.split(":", 1)
         idx = _parse_non_negative_int(raw_idx)
         if idx is None:
-            self.commands.send_local(chat_id, "این دکمه دیگر فعال نیست.")
+            self.commands.send_local(chat_id, t("callback.stale", lang))
             return []
         if prefix == "prd":
             deleted = [False]
@@ -371,9 +426,8 @@ class CallbackHandler:
                 return cur
 
             self.store.update_list(self.store.paths.prompts, _drop)
-            self.commands.send_local(
-                chat_id, "🗑 حذف شد." if deleted[0] else "این قالب دیگر موجود نیست."
-            )
+            key = "prompts.deleted" if deleted[0] else "prompts.missing"
+            self.commands.send_local(chat_id, t(key, lang))
             return []
 
         prompts = self.store.read_list(self.store.paths.prompts)
@@ -389,7 +443,7 @@ class CallbackHandler:
                     "thinking": "bubble",
                 }
             ]
-        self.commands.send_local(chat_id, "این قالب دیگر موجود نیست.")
+        self.commands.send_local(chat_id, t("prompts.missing", lang))
         return []
 
     def _handle_file_resend(self, chat_id: int | str, raw_idx: str) -> list[dict[str, Any]]:
@@ -397,7 +451,7 @@ class CallbackHandler:
         files = self.store.read_jsonl(self.store.paths.sent_files, limit=10)
         rev = list(reversed(files))
         if idx is None or idx >= len(rev):
-            self.commands.send_local(chat_id, "این فایل دیگر در لیست اخیر نیست.")
+            self.commands.send_local(chat_id, t("files.missing", self._lang()))
             return []
         rec = rev[idx]
         kind = str(rec.get("kind") or "document")
@@ -413,6 +467,7 @@ class CallbackHandler:
         return []
 
     def _handle_undo(self, chat_id: int | str, msg_id: Any, raw_mid: str) -> list[dict[str, Any]]:
+        lang = self._lang()
         mid = _parse_non_negative_int(raw_mid)
         if isinstance(msg_id, int):
             self.transport.call(
@@ -425,7 +480,7 @@ class CallbackHandler:
                 no_log=True,
             )
         if mid is None:
-            self.commands.send_local(chat_id, "این دکمه دیگر فعال نیست.")
+            self.commands.send_local(chat_id, t("callback.stale", lang))
             return []
         if mid > 0:
             self.transport.call("deleteMessage", {"chat_id": chat_id, "message_id": mid})
@@ -440,22 +495,23 @@ class CallbackHandler:
                     }
                 ],
             )
-            self.commands.send_local(chat_id, "↩️ حذف شد.")
+            self.commands.send_local(chat_id, t("undo.deleted", lang))
         else:
-            self.commands.send_local(chat_id, "❌ لغو شد.")
+            self.commands.send_local(chat_id, t("undo.cancelled", lang))
         return []
 
     def _handle_photo_menu(
         self, chat_id: int | str, msg_id: Any, data: str
     ) -> list[dict[str, Any]]:
+        lang = self._lang()
         parts = data.split(":", 2)
         if len(parts) != 3:
-            self.commands.send_local(chat_id, "این دکمه دیگر فعال نیست.")
+            self.commands.send_local(chat_id, t("callback.stale", lang))
             return []
         _, action, raw_mid = parts
         target_mid = _parse_non_negative_int(raw_mid)
         if target_mid is None or action not in ("desc", "ocr", "edit", "like", "no"):
-            self.commands.send_local(chat_id, "این دکمه دیگر فعال نیست.")
+            self.commands.send_local(chat_id, t("callback.stale", lang))
             return []
 
         popped: list[dict[str, Any] | None] = [None]
@@ -478,7 +534,7 @@ class CallbackHandler:
                 no_log=True,
             )
         if action == "no":
-            self.commands.send_local(chat_id, "باشه، کاری انجام نمی‌دهم.")
+            self.commands.send_local(chat_id, t("photo.menu.no", lang))
             return []
         rec = popped[0] or {}
         return [
@@ -494,30 +550,26 @@ class CallbackHandler:
         ]
 
     def _handle_reminder(self, chat_id: int | str, msg_id: Any, data: str) -> list[dict[str, Any]]:
+        lang = self._lang()
         parts = data.split(":", 2)
         if len(parts) != 3:
-            self.commands.send_local(chat_id, "این دکمه دیگر فعال نیست.")
+            self.commands.send_local(chat_id, t("callback.stale", lang))
             return []
         _, act, rid = parts
         if act not in ("done", "snz", "del", "close"):
-            self.commands.send_local(chat_id, "این دکمه دیگر فعال نیست.")
+            self.commands.send_local(chat_id, t("callback.stale", lang))
             return []
         affected = self.reminders.apply_action(act, rid)
         if isinstance(msg_id, int):
-            status_map = {
-                "done": "✅ یادآوری انجام شد.",
-                "close": "✅ یادآوری بسته شد.",
-                "snz": "⏰ یادآوری ۱۰ دقیقه به تعویق افتاد.",
-                "del": "🗑 یادآوری حذف شد.",
-            }
             if affected is not None:
                 rem_body = html.escape(str(affected.get("text") or ""))
+                status_text = t(f"reminder.status.{act}", lang)
                 self.transport.call(
                     "editMessageText",
                     {
                         "chat_id": chat_id,
                         "message_id": msg_id,
-                        "text": f"{status_map[act]}\n<i>{rem_body}</i>",
+                        "text": f"{status_text}\n<i>{rem_body}</i>",
                         "parse_mode": "HTML",
                         "reply_markup": build_keyboard([]),
                     },
@@ -536,13 +588,14 @@ class CallbackHandler:
         return []
 
     def _handle_approval(self, chat_id: int | str, msg_id: Any, data: str) -> list[dict[str, Any]]:
+        lang = self._lang()
         parts = data.split(":", 2)
         if len(parts) != 3:
-            self.commands.send_local(chat_id, "این درخواست تأیید منقضی شده.")
+            self.commands.send_local(chat_id, t("approval.expired", lang))
             return []
         _, decision, aid = parts
         if decision not in ("once", "session", "deny"):
-            self.commands.send_local(chat_id, "این دکمه دیگر فعال نیست.")
+            self.commands.send_local(chat_id, t("callback.stale", lang))
             return []
 
         if isinstance(msg_id, int):
@@ -558,7 +611,7 @@ class CallbackHandler:
 
         rec = self.approvals.consume(aid, decision)
         if rec is None:
-            self.commands.send_local(chat_id, "این درخواست تأیید منقضی شده.")
+            self.commands.send_local(chat_id, t("approval.expired", lang))
             return []
         return [
             {

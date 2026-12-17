@@ -17,12 +17,12 @@ from pathlib import Path
 from typing import Any
 
 from telegram_bridge.config import (
-    COMMANDS_FA,
     MESSAGE_EFFECTS,
     BridgeConfig,
     task_key,
 )
 from telegram_bridge.domain.approvals import ApprovalService
+from telegram_bridge.domain.language import LanguageService, detect_language
 from telegram_bridge.domain.reminders import ReminderService, parse_when
 from telegram_bridge.domain.security import (
     sanitize_code_lang,
@@ -38,6 +38,14 @@ from telegram_bridge.presentation.html_render import (
     rich_to_basic,
     strip_html,
     visible_len,
+)
+from telegram_bridge.presentation.i18n import (
+    BOT_PROFILE_BY_LOCALE,
+    COMMANDS_BY_LOCALE,
+    DEFAULT_LOCALE,
+    SUPPORTED_LOCALES,
+    bidi_ltr,
+    t,
 )
 from telegram_bridge.presentation.keyboards import build_keyboard
 from telegram_bridge.state.locking import set_private_mode
@@ -57,6 +65,7 @@ class TelegramGateway:
         thinking: ThinkingManager | None = None,
         approvals: ApprovalService | None = None,
         reminders: ReminderService | None = None,
+        language: LanguageService | None = None,
     ) -> None:
         self.config = config
         self.store = store
@@ -64,6 +73,7 @@ class TelegramGateway:
         self.thinking = thinking or ThinkingManager(config, store, transport)
         self.approvals = approvals or ApprovalService(config, store)
         self.reminders = reminders or ReminderService(config, store)
+        self.language = language or LanguageService(store)
 
     def _resolve_thread(
         self,
@@ -130,11 +140,12 @@ class TelegramGateway:
             pending = self.store.read_pending()
             start_ts = pending.get(task_key(chat_id, task_id))
 
+        ui_lang = self.language.resolve()
         if user_settings.get("timer") and not no_timer and start_ts is not None:
             elapsed = time.time() - start_ts
             if elapsed >= self.config.timing.timer_threshold_s:
                 dur = int(elapsed)
-                body += f"\n\n✅ انجام شد · ⏱ {dur // 60}:{dur % 60:02d}"
+                body += t("timer.footer", ui_lang, duration=bidi_ltr(f"{dur // 60}:{dur % 60:02d}"))
 
         chunks = html_split(body, limit=self.config.limits.text_limit)
         auto_file = long_mode == "auto" and (
@@ -157,15 +168,19 @@ class TelegramGateway:
 
         extra_rows: list[list[dict[str, Any]]] = []
         if actions and reply_to is not None and user_settings.get("actions"):
-            extra_rows.append(
-                [
-                    {"text": "🔄 دوباره", "data": f"act:regen:{reply_to}"},
-                    {"text": "✂️ کوتاه‌تر", "data": f"act:short:{reply_to}"},
-                    {"text": "📖 بیشتر", "data": f"act:long:{reply_to}"},
-                    {"text": "📄 فایل", "data": f"act:file:{reply_to}"},
-                    {"text": "⭐ ذخیره", "data": "save:0"},
-                ]
-            )
+            action_row: list[dict[str, Any]] = [
+                {"text": t("action.regen", ui_lang), "data": f"act:regen:{reply_to}"},
+                {"text": t("action.short", ui_lang), "data": f"act:short:{reply_to}"},
+                {"text": t("action.long", ui_lang), "data": f"act:long:{reply_to}"},
+                {"text": t("action.file", ui_lang), "data": f"act:file:{reply_to}"},
+                {"text": t("action.save", ui_lang), "data": "save:0"},
+            ]
+            answer_lang = detect_language(strip_html(body), ignore_commands=False)
+            if answer_lang is not None and answer_lang != ui_lang:
+                action_row.append(
+                    {"text": t("action.translate", ui_lang), "data": f"act:tr:{reply_to}"}
+                )
+            extra_rows.append(action_row)
         if suggest and user_settings.get("suggest"):
             row: list[dict[str, Any]] = []
             new_entries: dict[str, dict[str, Any]] = {}
@@ -287,8 +302,11 @@ class TelegramGateway:
         )
         tmp_path.write_text(plain, encoding="utf-8")
         set_private_mode(tmp_path, 0o600)
-        caption = summary or (
-            f"<b>{html.escape(title or 'پاسخ کامل')}</b>\n<i>متن کامل در فایل پیوست است.</i>"
+        ui_lang = self.language.resolve()
+        caption = summary or t(
+            "file.summary_caption",
+            ui_lang,
+            title=html.escape(title or t("file.default_title", ui_lang)),
         )
         return self.send_media(
             chat_id,
@@ -482,32 +500,62 @@ class TelegramGateway:
             res["fallback_plain"] = True
         return res
 
+    def get_commands(self, language_code: str | None = None) -> ApiResponse:
+        """Query Telegram `getMyCommands` for a specific `language_code` (or default)."""
+        payload: dict[str, Any] = {}
+        if language_code:
+            payload["language_code"] = language_code
+        return self.transport.call("getMyCommands", payload, no_log=True)
+
     def set_profile(self) -> ApiResponse:
-        """Configure Persian bot commands, description, short description, and menu button."""
-        results: dict[str, ApiResponse] = {
-            "commands": self.transport.call(
+        """Set Telegram-native commands & descriptions for fa, en, and default, then verify."""
+        results: dict[str, ApiResponse] = {}
+
+        # Per-locale Telegram-native metadata (fa, en)
+        for locale in SUPPORTED_LOCALES:
+            cmds = [{"command": c, "description": d} for c, d in COMMANDS_BY_LOCALE[locale]]
+            profile = BOT_PROFILE_BY_LOCALE[locale]
+            results[f"commands_{locale}"] = self.transport.call(
                 "setMyCommands",
-                {"commands": [{"command": c, "description": d} for c, d in COMMANDS_FA]},
-            ),
-            "description": self.transport.call(
+                {"commands": cmds, "language_code": locale},
+            )
+            results[f"description_{locale}"] = self.transport.call(
                 "setMyDescription",
-                {
-                    "description": (
-                        "ربات خصوصی Muse. فقط به صاحبش پاسخ می‌دهد؛ "
-                        "پیام‌های دیگران نادیده گرفته می‌شوند."
-                    )
-                },
-            ),
-            "short": self.transport.call(
+                {"description": profile["description"], "language_code": locale},
+            )
+            results[f"short_{locale}"] = self.transport.call(
                 "setMyShortDescription",
-                {"short_description": "Muse خصوصی — فقط صاحب ربات"},
-            ),
-            "menu": self.transport.call(
-                "setChatMenuButton",
-                {"menu_button": {"type": "commands"}},
-            ),
+                {"short_description": profile["short_description"], "language_code": locale},
+            )
+
+        # Default fallback (empty/omitted language_code for other Telegram app languages)
+        default_cmds = [
+            {"command": c, "description": d} for c, d in COMMANDS_BY_LOCALE[DEFAULT_LOCALE]
+        ]
+        default_profile = BOT_PROFILE_BY_LOCALE[DEFAULT_LOCALE]
+        results["commands"] = self.transport.call("setMyCommands", {"commands": default_cmds})
+        results["description"] = self.transport.call(
+            "setMyDescription",
+            {"description": default_profile["description"]},
+        )
+        results["short"] = self.transport.call(
+            "setMyShortDescription",
+            {"short_description": default_profile["short_description"]},
+        )
+        results["menu"] = self.transport.call(
+            "setChatMenuButton",
+            {"menu_button": {"type": "commands"}},
+        )
+
+        # Verify Telegram-native command registration via getMyCommands per language_code.
+        verified: dict[str, ApiResponse] = {
+            "default": self.get_commands(),
+            **{locale: self.get_commands(language_code=locale) for locale in SUPPORTED_LOCALES},
         }
-        return {"ok": all(bool(v.get("ok")) for v in results.values()), "results": results}
+        all_ok = all(bool(v.get("ok")) for v in results.values()) and all(
+            bool(v.get("ok")) for v in verified.values()
+        )
+        return {"ok": all_ok, "results": results, "verified": verified}
 
 
 def _probe_video_metadata(path: Path) -> dict[str, int]:
@@ -690,6 +738,8 @@ def build_arg_parser(default_owner_id: int) -> argparse.ArgumentParser:
     sub.add_parser("reminders")
     sub.add_parser("settings")
     sub.add_parser("set-profile")
+    gc = sub.add_parser("get-commands")
+    gc.add_argument("--lang")
     sub.add_parser("thinking-status")
 
     ty = sub.add_parser("typing")
@@ -824,11 +874,12 @@ def dispatch_cli(gateway: TelegramGateway, args: argparse.Namespace) -> ApiRespo
                 reply_to=args.reply_to,
                 thread=args.thread,
             )
+        ui_lang = gateway.language.resolve()
         return gateway.send_media(
             args.chat,
             "document",
             fpath,
-            caption=f"<b>{html.escape(args.title or 'کد')}</b>",
+            caption=f"<b>{html.escape(args.title or t('code.default_title', ui_lang))}</b>",
             reply_to=args.reply_to,
             thread=args.thread,
         )
@@ -861,10 +912,18 @@ def dispatch_cli(gateway: TelegramGateway, args: argparse.Namespace) -> ApiRespo
             ttl=args.ttl,
         )
         aid = rec["id"]
-        risk_fa = {"low": "کم", "medium": "متوسط", "high": "بالا"}.get(args.risk, args.risk)
-        body = (
-            f"⚠️ <b>تأیید لازم است: {html.escape(args.title)}</b>\n"
-            f"{html.escape(args.details)}\n<i>سطح خطر: {html.escape(risk_fa)}</i>"
+        ui_lang = gateway.language.resolve()
+        risk_label = (
+            t(f"approval.risk.{args.risk}", ui_lang)
+            if args.risk in ("low", "medium", "high")
+            else str(args.risk)
+        )
+        body = t(
+            "approval.card",
+            ui_lang,
+            title=html.escape(args.title),
+            details=html.escape(args.details),
+            risk=html.escape(risk_label),
         )
         return gateway.send_text(
             args.chat,
@@ -873,9 +932,9 @@ def dispatch_cli(gateway: TelegramGateway, args: argparse.Namespace) -> ApiRespo
             no_thinking=True,
             buttons=[
                 [
-                    {"text": "✅ یک بار", "data": f"appr:once:{aid}"},
-                    {"text": "✅ این نشست", "data": f"appr:session:{aid}"},
-                    {"text": "❌ رد", "data": f"appr:deny:{aid}"},
+                    {"text": t("approval.btn.once", ui_lang), "data": f"appr:once:{aid}"},
+                    {"text": t("approval.btn.session", ui_lang), "data": f"appr:session:{aid}"},
+                    {"text": t("approval.btn.deny", ui_lang), "data": f"appr:deny:{aid}"},
                 ]
             ],
         )
@@ -888,16 +947,19 @@ def dispatch_cli(gateway: TelegramGateway, args: argparse.Namespace) -> ApiRespo
             safe_url = validate_https_url(args.url)
         except SecurityError as exc:
             return {"ok": False, "description": str(exc)}
+        ui_lang = gateway.language.resolve()
         return gateway.send_text(
             args.chat,
-            (
-                f"🔐 برای اتصال <b>{html.escape(args.service)}</b> روی دکمه زیر بزن و "
-                "اطلاعات را فقط در فرم امن وارد کن. هرگز در چت نفرست."
-            ),
+            t("secure_link.body", ui_lang, service=html.escape(args.service)),
             no_thinking=True,
             buttons=[
-                [{"text": "🔐 فرم امن", "url": safe_url}],
-                [{"text": "✅ وارد کردم", "data": f"cred_done:{args.provider}"}],
+                [{"text": t("secure_link.btn.open", ui_lang), "url": safe_url}],
+                [
+                    {
+                        "text": t("secure_link.btn.done", ui_lang),
+                        "data": f"cred_done:{args.provider}",
+                    }
+                ],
             ],
         )
 
@@ -942,10 +1004,18 @@ def dispatch_cli(gateway: TelegramGateway, args: argparse.Namespace) -> ApiRespo
         return {"ok": True, "reminders": gateway.store.read_dict(gateway.store.paths.reminders)}
 
     if cmd == "settings":
-        return {"ok": True, "settings": gateway.store.get_settings()}
+        return {
+            "ok": True,
+            "settings": gateway.store.get_settings(),
+            "detected_language": gateway.language.detected(),
+            "resolved_language": gateway.language.resolve(),
+        }
 
     if cmd == "set-profile":
         return gateway.set_profile()
+
+    if cmd == "get-commands":
+        return gateway.get_commands(language_code=args.lang)
 
     if cmd == "thinking-status":
         return {"ok": True, "thinking": gateway.store.read_dict(gateway.store.paths.thinking)}
