@@ -23,6 +23,7 @@ from telegram_bridge.config import (
     task_key,
 )
 from telegram_bridge.domain.approvals import ApprovalService
+from telegram_bridge.domain.ephemeral import EphemeralMessenger
 from telegram_bridge.domain.language import LanguageService, detect_language
 from telegram_bridge.domain.reminders import ReminderService, parse_when
 from telegram_bridge.domain.security import (
@@ -87,6 +88,9 @@ class TelegramGateway:
         self.approvals = approvals or ApprovalService(config, store)
         self.reminders = reminders or ReminderService(config, store)
         self.language = language or LanguageService(store)
+        self.ephemeral = EphemeralMessenger(
+            config, store, transport, secret_guard=self.thinking.streamer.secret_guard
+        )
         self._sleep = sleep_fn
         self._clock = clock_fn
 
@@ -1128,6 +1132,23 @@ def build_arg_parser(default_owner_id: int) -> argparse.ArgumentParser:
     sub.add_parser("get-me")
     sub.add_parser("delete-webhook")
     sub.add_parser("get-updates")
+
+    es = sub.add_parser("ephemeral-send")
+    es.add_argument("--chat", required=True)
+    es.add_argument("--text", default="-")
+    es.add_argument("--callback-query-id")
+    es.add_argument("--replace-callback", action="store_true")
+    es.add_argument("--buttons")
+
+    ee = sub.add_parser("ephemeral-edit")
+    ee.add_argument("--chat", required=True)
+    ee.add_argument("--ephemeral-message-id", type=int, required=True)
+    ee.add_argument("--text", default="-")
+    ee.add_argument("--buttons")
+
+    ed = sub.add_parser("ephemeral-delete")
+    ed.add_argument("--chat", required=True)
+    ed.add_argument("--ephemeral-message-id", type=int, required=True)
     return parser
 
 
@@ -1415,6 +1436,31 @@ def dispatch_cli(gateway: TelegramGateway, args: argparse.Namespace) -> ApiRespo
             "ok": False,
             "description": "FORBIDDEN while listener runs (single getUpdates consumer)",
         }
+
+    if cmd == "ephemeral-send":
+        buttons = json.loads(args.buttons) if args.buttons else None
+        text = _read_text_arg(args.text)
+        if args.callback_query_id:
+            return gateway.ephemeral.send_callback_ephemeral(
+                args.chat,
+                args.callback_query_id,
+                text,
+                replace_callback_query_message=args.replace_callback,
+                buttons=buttons,
+            )
+        return gateway.ephemeral.send_group_ephemeral(args.chat, text, buttons=buttons)
+
+    if cmd == "ephemeral-edit":
+        buttons = json.loads(args.buttons) if args.buttons is not None else None
+        return gateway.ephemeral.edit_ephemeral(
+            args.chat,
+            args.ephemeral_message_id,
+            _read_text_arg(args.text),
+            buttons=buttons,
+        )
+
+    if cmd == "ephemeral-delete":
+        return gateway.ephemeral.delete_ephemeral(args.chat, args.ephemeral_message_id)
 
     return {"ok": False, "description": "unknown command"}
 

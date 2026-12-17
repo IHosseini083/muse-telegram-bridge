@@ -5,6 +5,7 @@ from __future__ import annotations
 from telegram_bridge.domain.approvals import ApprovalService
 from telegram_bridge.domain.callbacks import CallbackHandler
 from telegram_bridge.domain.commands import CommandHandler
+from telegram_bridge.domain.ephemeral import EphemeralMessenger
 from telegram_bridge.domain.language import LanguageService, detect_language
 from telegram_bridge.domain.reminders import ReminderService, parse_when
 from telegram_bridge.domain.router import AlbumCollector, UpdateRouter
@@ -33,6 +34,7 @@ __all__ = [
     "CommandHandler",
     "DraftRateLimiter",
     "DraftStreamer",
+    "EphemeralMessenger",
     "LanguageService",
     "OwnerFirewall",
     "ReminderService",

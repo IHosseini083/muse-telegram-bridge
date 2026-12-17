@@ -339,6 +339,7 @@ class BridgeConfig:
             "timer": True,
             "stream": True,
             "rich": True,
+            "ephemeral": True,
             "quiet": False,
             "quiet_from": "23:00",
             "quiet_to": "07:30",
@@ -485,3 +486,15 @@ def is_rich_enabled(settings: dict[str, Any]) -> bool:
     if is_rich_env_disabled():
         return False
     return bool(settings.get("rich", True))
+
+
+def is_ephemeral_env_disabled() -> bool:
+    """Return True when TG_NO_EPHEMERAL=1 hard-overrides settings.ephemeral."""
+    return os.environ.get("TG_NO_EPHEMERAL", "").strip() == "1"
+
+
+def is_ephemeral_enabled(settings: dict[str, Any]) -> bool:
+    """Return True when Bot API 10.5 ephemeral messages are allowed by env and user settings."""
+    if is_ephemeral_env_disabled():
+        return False
+    return bool(settings.get("ephemeral", True))
