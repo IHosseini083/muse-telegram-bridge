@@ -84,6 +84,8 @@ class TelegramLimits:
     code_inline_limit: int = 3000
     saved_max_items: int = 100
     nudged_max_items: int = 100
+    typewriter_min_chars: int = 60
+    typewriter_max_chars: int = 3600
 
 
 @dataclass(frozen=True, slots=True)
@@ -105,6 +107,11 @@ class BridgeTiming:
     album_buffer_s: float = 1.2
     thinking_edit_interval_s: float = 3.5
     thinking_draft_interval_s: float = 1.6
+    draft_min_interval_s: float = 0.5  # Hard ceiling: max 2 draft calls/sec per chat
+    draft_keepalive_interval_s: float = 10.0  # Keepalive refresh well under ~30s draft expiry
+    typewriter_frame_interval_s: float = 0.55  # Cleanly above 0.5s per-chat ceiling
+    typewriter_max_total_s: float = 1.7  # Hard cap on total typewriter reveal latency
+    typewriter_fractions: tuple[float, ...] = (0.30, 0.65, 0.90)
     thinking_tick_s: float = 1.5
     thinking_timeout_s: float = 600.0
     thinking_done_retention_s: float = 3600.0
@@ -255,6 +262,10 @@ class BridgePaths:
     @property
     def language_state(self) -> Path:
         return self.state_dir / "language.json"
+
+    @property
+    def draft_rate(self) -> Path:
+        return self.state_dir / "draft_rate.json"
 
     @property
     def exports_dir(self) -> Path:
@@ -442,3 +453,15 @@ def _env_int(name: str, default: int) -> int:
 def task_key(chat_id: int | str, message_id: int | str) -> str:
     """Return canonical per-chat message key (message_id is only unique per chat)."""
     return f"{chat_id}:{message_id}"
+
+
+def is_stream_env_disabled() -> bool:
+    """Return True when TG_NO_STREAM=1 hard-overrides settings.stream."""
+    return os.environ.get("TG_NO_STREAM", "").strip() == "1"
+
+
+def is_streaming_enabled(settings: dict[str, Any]) -> bool:
+    """Return True when draft streaming is allowed by both env and user settings."""
+    if is_stream_env_disabled():
+        return False
+    return bool(settings.get("stream", True))

@@ -232,7 +232,7 @@ class ListenerDaemon:
     def _thinker_loop(self) -> None:
         while not self._stop_event.is_set():
             try:
-                self.thinking.tick()
+                self.thinking.tick(fallback_send_fn=self.commands.send_local)
             except Exception as exc:
                 self.set_last_error(f"thinker: {exc}")
                 log_event(_LOGGER, logging.ERROR, "thinker_tick_error", error=str(exc))

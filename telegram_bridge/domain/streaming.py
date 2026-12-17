@@ -1,0 +1,191 @@
+"""Telegram sendMessageDraft streaming, 32-bit draft IDs, and per-chat flood limiter.
+
+Display-layer only:
+- Private owner chat ONLY (groups and inline chats never emit draft calls).
+- Hard per-chat rate limit: max 2 draft calls/second (`min_interval >= 0.5s`), shared
+  across threads and processes via `draft_rate.json`; excess frames are coalesced/skipped.
+- Secret guard runs before any draft call so raw secrets are never streamed.
+- Any transport error, 429, or rejection is isolated and never crashes or blocks final delivery.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import time
+from collections.abc import Callable
+from typing import Any
+
+from telegram_bridge.config import BridgeConfig, is_streaming_enabled, task_key
+from telegram_bridge.domain.security import SecretGuard
+from telegram_bridge.presentation.html_render import strip_html
+from telegram_bridge.state.store import StateStore
+from telegram_bridge.transport.protocol import ApiResponse, TelegramTransport
+
+MAX_DRAFT_ID: int = 2_147_483_647  # 2^31 - 1 (signed 32-bit positive integer ceiling)
+
+
+def derive_draft_id(chat_id: int | str, message_id: int | str) -> int:
+    """Derive a deterministic, positive non-zero 32-bit draft_id from `chat_id:message_id`."""
+    raw_key = task_key(chat_id, message_id).encode("utf-8")
+    digest = hashlib.blake2b(raw_key, digest_size=4).digest()
+    val = int.from_bytes(digest, "big") & MAX_DRAFT_ID
+    return val if val > 0 else 1
+
+
+class DraftRateLimiter:
+    """Cross-process, per-chat draft rate limiter enforcing `min_interval >= 0.5s` (<= 2/s)."""
+
+    def __init__(
+        self,
+        store: StateStore,
+        *,
+        min_interval_s: float = 0.5,
+        clock_fn: Callable[[], float] = time.time,
+    ) -> None:
+        self.store = store
+        self.min_interval_s = max(0.5, float(min_interval_s))
+        self._clock = clock_fn
+
+    def try_acquire(self, chat_id: int | str, *, now: float | None = None) -> bool:
+        """Atomically claim a draft slot for `chat_id` or return False to coalesce/skip."""
+        current = float(now) if now is not None else self._clock()
+        chat_key = str(chat_id)
+        allowed = [False]
+
+        def _update(cur: dict[str, Any]) -> dict[str, Any]:
+            rec = cur.get(chat_key)
+            last_ts = 0.0
+            blocked_until = 0.0
+            if isinstance(rec, dict):
+                last_ts = float(rec.get("last_ts", 0.0))
+                blocked_until = float(rec.get("blocked_until", 0.0))
+            elif isinstance(rec, (int, float)):
+                last_ts = float(rec)
+
+            if current < blocked_until or (current - last_ts) < self.min_interval_s:
+                return cur
+
+            allowed[0] = True
+            return {
+                **cur,
+                chat_key: {"last_ts": current, "blocked_until": blocked_until},
+            }
+
+        self.store.update_dict(self.store.paths.draft_rate, _update)
+        return allowed[0]
+
+    def record_retry_after(
+        self,
+        chat_id: int | str,
+        retry_after_s: float,
+        *,
+        now: float | None = None,
+    ) -> float:
+        """Honor Telegram 429 `retry_after` by cooling down all drafts for `chat_id`."""
+        current = float(now) if now is not None else self._clock()
+        delay = max(1.0, min(float(retry_after_s), self.store.config.timing.retry_429_cap_s))
+        until = current + delay
+        chat_key = str(chat_id)
+
+        def _apply(cur: dict[str, Any]) -> dict[str, Any]:
+            rec = cur.get(chat_key)
+            last_ts = float(rec.get("last_ts", current)) if isinstance(rec, dict) else current
+            prev_until = float(rec.get("blocked_until", 0.0)) if isinstance(rec, dict) else 0.0
+            return {
+                **cur,
+                chat_key: {"last_ts": last_ts, "blocked_until": max(prev_until, until)},
+            }
+
+        self.store.update_dict(self.store.paths.draft_rate, _apply)
+        return until
+
+
+class DraftStreamer:
+    """Isolated Telegram `sendMessageDraft` wrapper with rate limiting and secret guard."""
+
+    def __init__(
+        self,
+        config: BridgeConfig,
+        store: StateStore,
+        transport: TelegramTransport,
+        *,
+        rate_limiter: DraftRateLimiter | None = None,
+        secret_guard: SecretGuard | None = None,
+        clock_fn: Callable[[], float] = time.time,
+    ) -> None:
+        self.config = config
+        self.store = store
+        self.transport = transport
+        self.rate_limiter = rate_limiter or DraftRateLimiter(
+            store,
+            min_interval_s=config.timing.draft_min_interval_s,
+            clock_fn=clock_fn,
+        )
+        self.secret_guard = secret_guard or SecretGuard()
+
+    def is_private_owner_chat(self, chat_id: int | str) -> bool:
+        """Drafts are strictly limited to the configured owner's private chat."""
+        if not self.config.is_owner_configured:
+            return False
+        try:
+            return not isinstance(chat_id, bool) and int(chat_id) == self.config.owner_id
+        except (TypeError, ValueError):
+            return False
+
+    def is_enabled(self) -> bool:
+        """Return True iff streaming is enabled in settings and not overridden by TG_NO_STREAM=1."""
+        return is_streaming_enabled(self.store.get_settings())
+
+    def send_draft(
+        self,
+        chat_id: int | str,
+        draft_id: int,
+        text: str,
+        *,
+        thread_id: int | None = None,
+        can_stop: bool = True,
+        now: float | None = None,
+    ) -> tuple[bool, ApiResponse]:
+        """Emit one rate-limited, secret-checked `sendMessageDraft` call in private chat.
+
+        Returns `(sent_ok, api_response)`. Never raises; callers treat `rate_limited=True`
+        as a benign coalesced skip and any other failure as a fallback trigger.
+        """
+        if not self.is_private_owner_chat(chat_id) or not self.is_enabled():
+            return False, {"ok": False, "skipped": True}
+        if not text or not text.strip():
+            return False, {"ok": False, "skipped": True}
+        if self.secret_guard.contains_secret(strip_html(text)):
+            return False, {"ok": False, "secret_blocked": True}
+        if not self.rate_limiter.try_acquire(chat_id, now=now):
+            return False, {"ok": False, "rate_limited": True}
+
+        payload: dict[str, Any] = {
+            "chat_id": chat_id,
+            "draft_id": int(draft_id),
+            "text": text,
+            "parse_mode": "HTML",
+            "can_stop": bool(can_stop),
+        }
+        if thread_id is not None and thread_id > 0:
+            payload["message_thread_id"] = int(thread_id)
+
+        try:
+            res = self.transport.call("sendMessageDraft", payload, no_log=True)
+            if not res.get("ok") and "can't parse entities" in str(res.get("description") or ""):
+                payload.pop("parse_mode", None)
+                payload["text"] = strip_html(text)
+                res = self.transport.call("sendMessageDraft", payload, no_log=True)
+        except Exception as exc:
+            return False, {"ok": False, "description": f"{type(exc).__name__}: {exc}"}
+
+        if not res.get("ok"):
+            params = res.get("parameters")
+            retry_after = params.get("retry_after") if isinstance(params, dict) else None
+            if retry_after is not None or res.get("error_code") == 429:
+                delay = float(retry_after) if retry_after is not None else 5.0
+                self.rate_limiter.record_retry_after(chat_id, delay, now=now)
+                res = {**res, "rate_limit_429": True}
+            return False, res
+
+        return True, res

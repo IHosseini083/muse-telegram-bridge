@@ -12,7 +12,7 @@ import sys
 import tempfile
 import time
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -29,9 +29,11 @@ from telegram_bridge.domain.security import (
     sanitize_temp_filename,
     validate_https_url,
 )
+from telegram_bridge.domain.streaming import derive_draft_id
 from telegram_bridge.domain.thinking import ThinkingManager
 from telegram_bridge.errors import SecurityError, ValidationError
 from telegram_bridge.presentation.html_render import (
+    build_typewriter_frames,
     detect_code_extension,
     html_split,
     is_primarily_code_block,
@@ -50,7 +52,7 @@ from telegram_bridge.presentation.i18n import (
 from telegram_bridge.presentation.keyboards import build_keyboard
 from telegram_bridge.state.locking import set_private_mode
 from telegram_bridge.state.store import StateStore
-from telegram_bridge.transport.client import TelegramClient
+from telegram_bridge.transport.client import TelegramClient, is_quiet_time
 from telegram_bridge.transport.protocol import ApiResponse, TelegramTransport
 
 
@@ -66,14 +68,19 @@ class TelegramGateway:
         approvals: ApprovalService | None = None,
         reminders: ReminderService | None = None,
         language: LanguageService | None = None,
+        *,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        clock_fn: Callable[[], float] = time.time,
     ) -> None:
         self.config = config
         self.store = store
         self.transport = transport
-        self.thinking = thinking or ThinkingManager(config, store, transport)
+        self.thinking = thinking or ThinkingManager(config, store, transport, clock_fn=clock_fn)
         self.approvals = approvals or ApprovalService(config, store)
         self.reminders = reminders or ReminderService(config, store)
         self.language = language or LanguageService(store)
+        self._sleep = sleep_fn
+        self._clock = clock_fn
 
     def _resolve_thread(
         self,
@@ -134,8 +141,12 @@ class TelegramGateway:
 
         bubble_id: int | None = None
         start_ts: float | None = None
+        active_draft_id: int | None = None
         if not no_thinking:
-            bubble_id, start_ts = self.thinking.consume(chat_id, task_id)
+            th_state = self.thinking.consume_state(chat_id, task_id)
+            bubble_id = th_state.bubble_id
+            start_ts = th_state.start_ts
+            active_draft_id = th_state.draft_id
         elif task_id is not None:
             pending = self.store.read_pending()
             start_ts = pending.get(task_key(chat_id, task_id))
@@ -200,6 +211,20 @@ class TelegramGateway:
         if bubble_id is not None and len(chunks) > 1:
             self.thinking.cleanup_bubble(chat_id, bubble_id)
             bubble_id = None
+
+        # Single-part private-chat typewriter reveal (display-only; final sendMessage unchanged).
+        if len(chunks) == 1 and bubble_id is None and not rich:
+            cancelled = self._maybe_typewriter_reveal(
+                chat_id=chat_id,
+                task_id=task_id,
+                chunk=chunks[0],
+                draft_id=active_draft_id,
+                thread_id=resolved_thread,
+                silent=silent,
+                user_settings=user_settings,
+            )
+            if cancelled:
+                return {"ok": False, "cancelled": True}
 
         last: ApiResponse | None = None
         for idx, chunk in enumerate(chunks):
@@ -276,6 +301,87 @@ class TelegramGateway:
             self.store.record_pending([task_key(chat_id, task_id)])
 
         return last or {"ok": False, "description": "no chunks"}
+
+    def _maybe_typewriter_reveal(
+        self,
+        *,
+        chat_id: int | str,
+        task_id: int | str | None,
+        chunk: str,
+        draft_id: int | None,
+        thread_id: int | None,
+        silent: bool,
+        user_settings: Mapping[str, Any],
+    ) -> bool:
+        """Stream 3 tag-balanced typewriter draft frames before the final sendMessage.
+
+        Returns True ONLY if the task was cancelled mid-reveal (aborting final send).
+        Any draft failure, rate limit, secret match, or quiet-hours gate aborts cleanly
+        and returns False so the final sendMessage proceeds immediately without delay.
+        """
+        streamer = self.thinking.streamer
+        if not streamer.is_private_owner_chat(chat_id) or not streamer.is_enabled():
+            return False
+
+        vis = visible_len(chunk)
+        if not (
+            self.config.limits.typewriter_min_chars
+            <= vis
+            <= self.config.limits.typewriter_max_chars
+        ):
+            return False
+
+        # Secret guard and quiet-hours checks MUST run BEFORE frame slicing or any draft call.
+        if streamer.secret_guard.contains_secret(strip_html(chunk)):
+            return False
+        if silent or is_quiet_time(user_settings, default_tz=self.config.timezone):
+            return False
+
+        frames = build_typewriter_frames(
+            chunk,
+            fractions=self.config.timing.typewriter_fractions,
+        )
+        if not frames:
+            return False
+
+        eff_draft_id = (
+            draft_id
+            if isinstance(draft_id, int) and draft_id > 0
+            else derive_draft_id(
+                chat_id,
+                task_id if task_id is not None else int(self._clock()),
+            )
+        )
+        reveal_start = self._clock()
+        spacing = self.config.timing.typewriter_frame_interval_s
+        max_total = self.config.timing.typewriter_max_total_s
+
+        for idx, frame in enumerate(frames):
+            if self.store.is_cancelled(chat_id, task_id):
+                return True
+            if idx > 0:
+                elapsed = self._clock() - reveal_start
+                if elapsed + spacing > max_total:
+                    break
+                self._sleep(spacing)
+                if self.store.is_cancelled(chat_id, task_id):
+                    return True
+            elif (self._clock() - reveal_start) >= max_total:
+                break
+
+            ok, res = streamer.send_draft(
+                chat_id,
+                eff_draft_id,
+                frame,
+                thread_id=thread_id,
+                can_stop=True,
+                now=self._clock(),
+            )
+            if not ok and not res.get("rate_limited"):
+                # Draft rejected / 429 / transport error: stop revealing and send final reply now.
+                break
+
+        return self.store.is_cancelled(chat_id, task_id)
 
     def _send_as_file(
         self,

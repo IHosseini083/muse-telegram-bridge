@@ -222,6 +222,66 @@ def html_split(text: str, limit: int = _DEFAULT_LIMITS.text_limit) -> list[str]:
     return chunks if chunks else [text[:limit]]
 
 
+def _slice_html_prefix(text: str, target_units: int, *, cursor: str = "▍") -> str:
+    """Return a tag-balanced HTML prefix of up to `target_units` UTF-16 code units + cursor.
+
+    Never splits inside an HTML tag, HTML entity (`&amp;`), or UTF-16 surrogate pair/emoji.
+    """
+    if target_units <= 0 or not text:
+        return cursor
+    out: list[str] = []
+    stack: list[tuple[str, str]] = []
+    acc = 0
+
+    for part in _TAG_RE.split(text):
+        if not part:
+            continue
+        if part.startswith("<"):
+            part_len = _token_visible_len(part)
+            if acc + part_len > target_units and acc > 0:
+                break
+            out.append(part)
+            _stack_apply(stack, part)
+            acc += part_len
+            continue
+
+        # Walk atomic entities/characters (never splitting &entity; or surrogate pairs).
+        for atom in _ENTITY_OR_CHAR_RE.findall(part):
+            atom_len = utf16_len(html.unescape(atom))
+            if acc + atom_len > target_units:
+                closing = "".join(f"</{name}>" for name, _ in reversed(stack))
+                return "".join(out) + closing + cursor
+            out.append(atom)
+            acc += atom_len
+        if acc >= target_units:
+            break
+
+    closing = "".join(f"</{name}>" for name, _ in reversed(stack))
+    return "".join(out) + closing + cursor
+
+
+def build_typewriter_frames(
+    html_text: str,
+    *,
+    fractions: Sequence[float] = (0.30, 0.65, 0.90),
+    cursor: str = "▍",
+) -> list[str]:
+    """Build tag-balanced progressive HTML reveal frames for typewriter draft streaming."""
+    total = visible_len(html_text)
+    if total <= 0:
+        return []
+    frames: list[str] = []
+    for frac in fractions:
+        clamped = max(0.05, min(0.95, float(frac)))
+        target = max(1, int(total * clamped))
+        if target >= total:
+            target = max(1, total - 1)
+        frame = _slice_html_prefix(html_text, target, cursor=cursor)
+        if not frames or frame != frames[-1]:
+            frames.append(frame)
+    return frames
+
+
 def is_primarily_code_block(text: str, min_chars: int = 1200) -> bool:
     """Return True if text is long and mostly composed of <pre> code blocks."""
     plain_total = visible_len(text)

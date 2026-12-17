@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from telegram_bridge.presentation.html_render import (
+    build_typewriter_frames,
     detect_code_extension,
     html_split,
     is_primarily_code_block,
@@ -64,6 +65,7 @@ __all__ = [
     "build_language_buttons",
     "build_menu_buttons",
     "build_settings_buttons",
+    "build_typewriter_frames",
     "detect_code_extension",
     "format_language_mode_label",
     "html_split",

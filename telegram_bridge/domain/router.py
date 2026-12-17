@@ -7,7 +7,7 @@ import time
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from telegram_bridge.config import BridgeConfig, task_key
+from telegram_bridge.config import BridgeConfig, is_streaming_enabled, task_key
 from telegram_bridge.domain.approvals import ApprovalService
 from telegram_bridge.domain.callbacks import CallbackHandler
 from telegram_bridge.domain.commands import CommandHandler, message_to_item
@@ -109,8 +109,9 @@ class UpdateRouter:
         settings = self.store.get_settings()
         subset: dict[str, Any] = {
             key: settings.get(key)
-            for key in ("length", "voice_lock", "actions", "suggest", "timer", "stream")
+            for key in ("length", "voice_lock", "actions", "suggest", "timer")
         }
+        subset["stream"] = is_streaming_enabled(settings)
         subset["language"] = self.language.resolve()
         subset["language_mode"] = self.language.mode()
         return subset
@@ -168,7 +169,14 @@ class UpdateRouter:
             if isinstance(stopped, Mapping):
                 chat = _as_map(stopped.get("chat"))
                 cid = chat.get("id", self.config.owner_id)
-                self.commands.stop_flow(cid, None)
+                raw_draft_id = stopped.get("draft_id")
+                raw_msg_id = stopped.get("message_id")
+                matched_key = self.thinking.resolve_active_key(
+                    cid,
+                    draft_id=raw_draft_id if isinstance(raw_draft_id, int) else None,
+                    message_id=raw_msg_id if isinstance(raw_msg_id, int) else None,
+                )
+                self.commands.stop_flow(cid, matched_key)
             return []
         return []
 
@@ -558,7 +566,15 @@ class UpdateRouter:
                             "reaction": [{"type": "emoji", "emoji": "👀"}],
                         },
                     )
-                    self.thinking.start(cid, mid, self.commands.send_local, lang=ui_lang)
+                    raw_thread = item.get("message_thread_id")
+                    thread_id = int(raw_thread) if isinstance(raw_thread, int) else None
+                    self.thinking.start(
+                        cid,
+                        mid,
+                        self.commands.send_local,
+                        lang=ui_lang,
+                        thread_id=thread_id,
+                    )
                     self.transport.call("sendChatAction", {"chat_id": cid, "action": "typing"})
 
         if self.config.sync_bg:

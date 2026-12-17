@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from telegram_bridge.config import TelegramLimits
+from telegram_bridge.config import TelegramLimits, is_stream_env_disabled
 from telegram_bridge.errors import ValidationError
 from telegram_bridge.presentation.i18n import (
     DEFAULT_LOCALE,
@@ -149,6 +149,12 @@ def build_settings_buttons(
     det = normalize_locale(detected_lang) if detected_lang is not None else None
     lang_label = format_language_mode_label(lang_mode, ui_lang, det)
 
+    stream_btn_text = (
+        t("settings.stream_locked", ui_lang)
+        if is_stream_env_disabled()
+        else t("settings.stream", ui_lang, on=_on(settings.get("stream", True)))
+    )
+
     return [
         [{"text": t("settings.language", ui_lang, value=lang_label), "data": "set:language"}],
         [{"text": t("settings.length", ui_lang, value=length_label), "data": "set:length"}],
@@ -173,10 +179,7 @@ def build_settings_buttons(
             },
         ],
         [
-            {
-                "text": t("settings.stream", ui_lang, on=_on(settings.get("stream"))),
-                "data": "set:stream",
-            },
+            {"text": stream_btn_text, "data": "set:stream"},
             {
                 "text": t("settings.quiet", ui_lang, on=_on(settings.get("quiet"))),
                 "data": "set:quiet",
