@@ -234,6 +234,34 @@ class StateStore:
 
         return self.update_dict(self.paths.settings, _apply)
 
+    def get_detected_language(self, default: str = "fa") -> str:
+        """Return the last auto-detected language persisted in language.json."""
+        data = self.read_dict(self.paths.language_state)
+        val = data.get("detected_language")
+        if isinstance(val, str) and val in ("fa", "en"):
+            return val
+        return default
+
+    def set_detected_language(self, lang: str) -> str:
+        """Persist the latest auto-detected language (`fa` | `en`) atomically."""
+        normalized = "en" if lang == "en" else "fa"
+        self.update_dict(
+            self.paths.language_state,
+            lambda cur: {
+                **cur,
+                "detected_language": normalized,
+                "updated_at": time.time(),
+            },
+        )
+        return normalized
+
+    def resolve_language(self, default: str = "fa") -> str:
+        """Resolve effective UI language from manual setting or detected language."""
+        mode = str(self.get_settings().get("language") or "auto").strip().lower()
+        if mode in ("fa", "en"):
+            return mode
+        return self.get_detected_language(default=default)
+
     def is_chat_allowed(self, chat_id: int | str) -> bool:
         """Return True ONLY for the owner's private chat or an owner-invoked group."""
         try:

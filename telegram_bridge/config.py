@@ -75,6 +75,7 @@ COMMANDS_FA: tuple[tuple[str, str], ...] = (
     ("files", "📁 فایل‌های اخیر"),
     ("history", "🕘 تاریخچه"),
     ("settings", "⚙️ تنظیمات"),
+    ("language", "🌐 تغییر زبان"),
     ("topic", "🗂 موضوع تازه"),
     ("export", "📤 خروجی گفت‌وگو"),
     ("find", "🔍 جستجو در تاریخچه"),
@@ -276,6 +277,10 @@ class BridgePaths:
         return self.state_dir / "allowed_chats.json"
 
     @property
+    def language_state(self) -> Path:
+        return self.state_dir / "language.json"
+
+    @property
     def exports_dir(self) -> Path:
         return self.state_dir / "exports"
 
@@ -304,6 +309,7 @@ class BridgeConfig:
         """Return a fresh copy of the default user settings dictionary."""
         return {
             "length": "normal",
+            "language": "auto",
             "anim": True,
             "actions": True,
             "effects": True,
