@@ -263,7 +263,9 @@ class StateStore:
         return self.get_detected_language(default=default)
 
     def is_chat_allowed(self, chat_id: int | str) -> bool:
-        """Return True ONLY for the owner's private chat or an owner-invoked group."""
+        """Return True ONLY for a configured OWNER_ID (>0) or an owner-invoked group."""
+        if not self.config.is_owner_configured:
+            return False
         try:
             if not isinstance(chat_id, bool) and int(chat_id) == self.config.owner_id:
                 return True

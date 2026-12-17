@@ -104,7 +104,9 @@ class OwnerFirewall:
         return None, None, fallback_chat_id
 
     def is_owner(self, sender_id: Any) -> bool:
-        """Return True strictly when sender_id is an integer equal to configured owner_id."""
+        """Return True strictly when owner_id is configured (>0) and matches sender_id."""
+        if not self.config.is_owner_configured:
+            return False
         return (
             isinstance(sender_id, int)
             and not isinstance(sender_id, bool)
@@ -113,11 +115,15 @@ class OwnerFirewall:
 
     def is_group_invoked(self, message: Mapping[str, Any]) -> bool:
         """Return True ONLY if owner explicitly mentioned the bot or replied to the bot."""
+        if not self.config.is_owner_configured:
+            return False
         reply_to = message.get("reply_to_message")
-        if isinstance(reply_to, Mapping):
+        if isinstance(reply_to, Mapping) and self.config.bot_id > 0:
             rt_from = reply_to.get("from")
             if isinstance(rt_from, Mapping) and rt_from.get("id") == self.config.bot_id:
                 return True
+        if not self.config.is_bot_username_configured:
+            return False
 
         target_at = f"@{self.config.bot_username}".lower()
         for text_key, ent_key in (("text", "entities"), ("caption", "caption_entities")):

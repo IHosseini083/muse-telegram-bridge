@@ -335,6 +335,7 @@ class ListenerDaemon:
 
     def run_forever(self) -> None:
         """Start background maintenance threads and run the sole getUpdates loop."""
+        self.config.validate_runtime()
         self.store.ensure_dir()
         notice_due = self.wake_check()
         self.store.touch_heartbeat(self.store.paths.loop_heartbeat)

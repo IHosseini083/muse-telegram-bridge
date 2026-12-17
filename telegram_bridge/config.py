@@ -2,20 +2,25 @@
 
 from __future__ import annotations
 
+import json
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-# Default owner/bot parameters matching the deployed Muse bridge.
-# Override via TG_OWNER_ID, TG_BOT_USERNAME, TG_BOT_ID, TG_TIMEZONE, TG_STATE, TG_HOST, TG_CRED.
+from telegram_bridge.errors import SecurityError
+
+# Placeholder defaults — the bridge FAILS CLOSED until real values are configured via
+# environment variables (TG_OWNER_ID, TG_BOT_USERNAME, TG_BOT_ID, TG_TIMEZONE) or a
+# gitignored local config file (`config.local.json` in repo root or state dir).
 DEFAULT_OWNER_ID: int = 0
 DEFAULT_BOT_USERNAME: str = "<YOUR_BOT>"
 DEFAULT_BOT_ID: int = 0
-DEFAULT_TIMEZONE: str = "Asia/Tehran"
+DEFAULT_TIMEZONE: str = "UTC"
 DEFAULT_API_HOST: str = "api.telegram.org"
 DEFAULT_CREDENTIAL_ID: str = "custom.telegram-bot"
 DEFAULT_STATE_DIR: str = "~/hooks/state/telegram"
+DEFAULT_LOCAL_CONFIG_FILENAME: str = "config.local.json"
 DEFAULT_CONNECTOR_BIN_DIR: str = "/opt/muse/skills/custom-connector-setup/bin"
 
 ALLOWED_UPDATES: tuple[str, ...] = (
@@ -276,6 +281,34 @@ class BridgeConfig:
     def paths(self) -> BridgePaths:
         return BridgePaths(self.state_dir)
 
+    @property
+    def is_owner_configured(self) -> bool:
+        """Return True only when owner_id is a valid positive Telegram user ID."""
+        return (
+            isinstance(self.owner_id, int)
+            and not isinstance(self.owner_id, bool)
+            and self.owner_id > 0
+        )
+
+    @property
+    def is_bot_username_configured(self) -> bool:
+        """Return True only when bot_username is non-empty and not a placeholder."""
+        name = self.bot_username.strip()
+        return bool(name) and not name.startswith("<") and not name.endswith(">")
+
+    def validate_runtime(self) -> None:
+        """Fail closed if required owner/bot identity is still unset or a placeholder."""
+        if not self.is_owner_configured:
+            raise SecurityError(
+                "TG_OWNER_ID / config.local.json owner_id is not configured "
+                "(must be a positive numeric Telegram user ID; refusing to start)."
+            )
+        if not self.is_bot_username_configured:
+            raise SecurityError(
+                "TG_BOT_USERNAME / config.local.json bot_username is not configured "
+                "(replace <YOUR_BOT> placeholder before starting)."
+            )
+
     def default_settings(self) -> dict[str, Any]:
         """Return a fresh copy of the default user settings dictionary."""
         return {
@@ -300,20 +333,41 @@ class BridgeConfig:
         cls,
         *,
         state_dir: str | Path | None = None,
+        config_file: str | Path | None = None,
         cli_mode: bool = False,
     ) -> BridgeConfig:
-        """Build a BridgeConfig from environment variables with safe defaults."""
-        raw_state = (
+        """Build a BridgeConfig from env vars > config.local.json > placeholder defaults."""
+        initial_state = (
+            Path(os.path.expanduser(str(state_dir)))
+            if state_dir is not None
+            else Path(os.path.expanduser(os.environ.get("TG_STATE", DEFAULT_STATE_DIR)))
+        )
+        local = load_local_config(config_file=config_file, state_dir=initial_state)
+
+        final_state_raw = (
             str(state_dir)
             if state_dir is not None
-            else os.environ.get("TG_STATE", DEFAULT_STATE_DIR)
+            else os.environ.get("TG_STATE") or str(local.get("state_dir") or DEFAULT_STATE_DIR)
         )
-        owner_id = _env_int("TG_OWNER_ID", DEFAULT_OWNER_ID)
-        bot_id = _env_int("TG_BOT_ID", DEFAULT_BOT_ID)
-        bot_username = os.environ.get("TG_BOT_USERNAME", DEFAULT_BOT_USERNAME).lstrip("@")
-        timezone = os.environ.get("TG_TIMEZONE", DEFAULT_TIMEZONE)
-        api_host = os.environ.get("TG_HOST", DEFAULT_API_HOST)
-        credential_id = os.environ.get("TG_CRED", DEFAULT_CREDENTIAL_ID)
+        owner_id = _env_int("TG_OWNER_ID", _as_int(local.get("owner_id"), DEFAULT_OWNER_ID))
+        bot_id = _env_int("TG_BOT_ID", _as_int(local.get("bot_id"), DEFAULT_BOT_ID))
+        bot_username = (
+            (
+                os.environ.get("TG_BOT_USERNAME")
+                or str(local.get("bot_username") or DEFAULT_BOT_USERNAME)
+            )
+            .strip()
+            .lstrip("@")
+        )
+        timezone = (
+            os.environ.get("TG_TIMEZONE") or str(local.get("timezone") or DEFAULT_TIMEZONE)
+        ).strip()
+        api_host = (
+            os.environ.get("TG_HOST") or str(local.get("api_host") or DEFAULT_API_HOST)
+        ).strip()
+        credential_id = (
+            os.environ.get("TG_CRED") or str(local.get("credential_id") or DEFAULT_CREDENTIAL_ID)
+        ).strip()
         sync_bg = os.environ.get("TG_SYNC_BG", "") == "1"
         return cls(
             owner_id=owner_id,
@@ -322,10 +376,57 @@ class BridgeConfig:
             timezone=timezone,
             api_host=api_host,
             credential_id=credential_id,
-            state_dir=Path(os.path.expanduser(raw_state)),
+            state_dir=Path(os.path.expanduser(final_state_raw)),
             sync_bg=sync_bg,
             cli_mode=cli_mode,
         )
+
+
+def load_local_config(
+    *,
+    config_file: str | Path | None = None,
+    state_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Load optional gitignored `config.local.json` overrides if present.
+
+    Search order: explicit `config_file` > `TG_CONFIG` env var >
+    `<repo_root>/config.local.json` > `<state_dir>/config.local.json`.
+    """
+    candidates: list[Path] = []
+    if config_file is not None:
+        candidates.append(Path(os.path.expanduser(str(config_file))))
+    else:
+        env_cfg = os.environ.get("TG_CONFIG")
+        if env_cfg:
+            candidates.append(Path(os.path.expanduser(env_cfg)))
+        repo_root = Path(__file__).resolve().parent.parent
+        candidates.append(repo_root / DEFAULT_LOCAL_CONFIG_FILENAME)
+        if state_dir is not None:
+            candidates.append(state_dir / DEFAULT_LOCAL_CONFIG_FILENAME)
+
+    for candidate in candidates:
+        if not candidate.is_file():
+            continue
+        try:
+            raw = json.loads(candidate.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, ValueError):
+            continue
+        if isinstance(raw, dict):
+            return raw
+    return {}
+
+
+def _as_int(value: Any, default: int) -> int:
+    if isinstance(value, bool):
+        return default
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and value.strip():
+        try:
+            return int(value.strip())
+        except ValueError:
+            return default
+    return default
 
 
 def _env_int(name: str, default: int) -> int:

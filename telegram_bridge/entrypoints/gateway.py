@@ -1051,12 +1051,13 @@ def cli_main(
 ) -> int:
     """Entrypoint for `bin/tg.py` CLI."""
     cfg = config or BridgeConfig.from_env(cli_mode=True)
-    store = StateStore(cfg)
-    client = transport or TelegramClient(cfg, store)
-    gateway = TelegramGateway(cfg, store, client)
     parser = build_arg_parser(cfg.owner_id)
     parsed = parser.parse_args(list(argv) if argv is not None else None)
     try:
+        cfg.validate_runtime()
+        store = StateStore(cfg)
+        client = transport or TelegramClient(cfg, store)
+        gateway = TelegramGateway(cfg, store, client)
         out = dispatch_cli(gateway, parsed)
     except (ValidationError, SecurityError, json.JSONDecodeError, ValueError) as exc:
         out = {"ok": False, "description": str(exc)}

@@ -44,11 +44,14 @@ offset
 last_send
 *.heartbeat
 
-# Local personal overrides (keep personal IDs out of extra config files)
+# Local personal overrides (keep real owner/bot IDs out of git)
+config.local.json
 local_config.json
 local_config.toml
 *.local.json
+*.local.toml
 *.local.yaml
+!config.local.example.json
 
 # OS / Editor
 .DS_Store

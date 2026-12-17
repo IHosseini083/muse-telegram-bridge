@@ -1,0 +1,7 @@
+{
+  "owner_id": 0,
+  "bot_username": "<YOUR_BOT>",
+  "bot_id": 0,
+  "timezone": "UTC",
+  "state_dir": "~/hooks/state/telegram"
+}
