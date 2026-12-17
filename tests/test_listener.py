@@ -1,166 +1,334 @@
 #!/usr/bin/env python3
-"""Offline tests: stranger firewall (0 API calls), owner flows, html_split, reminders."""
-import os, sys, tempfile, time, json
-STATE = tempfile.mkdtemp(prefix="tg-test-")
-os.environ["TG_STATE"] = STATE
-os.environ["TG_SYNC_BG"] = "1"
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "bin"))
-import tg, listener
-tg.STATE = STATE; listener.STATE = STATE
-listener.INBOX = os.path.join(STATE, "inbox.jsonl")
-listener.INBOX_LOCK = listener.INBOX + ".lock"
-listener.LOOP_HB = os.path.join(STATE, "loop.heartbeat")
-listener.HEARTBEAT = os.path.join(STATE, "listener.heartbeat")
+"""Offline standalone + pytest-compatible regression suite.
 
-CALLS = []
-def fake_call(method, payload=None, timeout=40, _no_log=False):
-    CALLS.append((method, payload or {}))
-    if method == "sendMessage":
-        return {"ok": True, "result": {"message_id": 9000 + len(CALLS),
-                "chat": {"id": (payload or {}).get("chat_id")}, "text": (payload or {}).get("text", "")}}
-    return {"ok": True, "result": True}
-tg.call = fake_call
-listener.tg.call = fake_call
+Verifies the backward-compatible `bin/tg.py` and `bin/listener.py` facades:
+stranger firewall (0 API calls), owner flows, secret guard, voice lock,
+html_split, reminders, stop/continue, concurrent pending, and callbacks.
+"""
 
-FAILS = []
-def check(name, cond):
-    print(("PASS " if cond else "FAIL ") + name)
-    if not cond:
-        FAILS.append(name)
+from __future__ import annotations
 
-OWNER, STRANGER = tg.OWNER_ID, 111222333
-def msg(uid, text="hi", chat=None, mid=10, **kw):
-    m = {"message_id": mid, "from": {"id": uid},
-         "chat": chat or {"id": uid, "type": "private"}, "text": text}
-    m.update(kw); return {"update_id": mid, "message": m}
+import os
+import sys
+import tempfile
+import time
+from typing import Any
 
-# --- stranger firewall: every update type -> 0 calls, 0 items ---
-stranger_updates = [
-    msg(STRANGER), msg(STRANGER, "/menu"), msg(STRANGER, "123456789:AAEabcdefghijklmnopqrstuvwxyz0123"),
-    msg(STRANGER, "", voice={"file_id": "v"}),
-    {"update_id": 1, "edited_message": {"message_id": 5, "from": {"id": STRANGER},
-     "chat": {"id": STRANGER, "type": "private"}, "text": "x"}},
-    {"update_id": 2, "callback_query": {"id": "c", "from": {"id": STRANGER}, "data": "cmd:menu",
-     "message": {"message_id": 5, "chat": {"id": STRANGER, "type": "private"}}}},
-    {"update_id": 3, "inline_query": {"id": "i", "from": {"id": STRANGER}, "query": "x"}},
-    {"update_id": 4, "chosen_inline_result": {"result_id": "ask", "from": {"id": STRANGER},
-     "query": "x", "inline_message_id": "im"}},
-    {"update_id": 5, "message_reaction": {"chat": {"id": STRANGER, "type": "private"},
-     "message_id": 5, "user": {"id": STRANGER}, "new_reaction": [{"type": "emoji", "emoji": "👎"}]}},
-    {"update_id": 6, "channel_post": {"message_id": 5, "chat": {"id": -100, "type": "channel"},
-     "text": "x"}},
-    msg(STRANGER, "@<YOUR_BOT> hi", chat={"id": -1001, "type": "supergroup", "title": "g"}),
-]
-for i, u in enumerate(stranger_updates):
-    CALLS.clear()
-    items = listener.dispatch(u)
-    check(f"stranger[{i}] zero calls/items", items == [] and CALLS == [])
-dropped = tg.read_jsonl(os.path.join(STATE, "dropped.log"))
-check("dropped.log ids only", dropped and all("text" not in d for d in dropped))
+_BIN_DIR = os.path.join(os.path.dirname(__file__), "..", "bin")
+if _BIN_DIR not in sys.path:
+    sys.path.insert(0, _BIN_DIR)
 
-# --- owner core ---
-CALLS.clear()
-items = listener.dispatch(msg(OWNER, "سلام", mid=20))
-check("owner text queued", len(items) == 1 and items[0]["text"] == "سلام")
-listener.queue_items(items)
-hist = tg.read_jsonl(os.path.join(STATE, "history.jsonl"))
-check("owner history logged", any(r.get("role") == "user" and r.get("text") == "سلام" for r in hist))
-check("reaction+thinking sent", any(c[0] == "setMessageReaction" for c in CALLS))
 
-# secret guard
-CALLS.clear()
-items = listener.dispatch(msg(OWNER, "token 123456789:AAEabcdefghijklmnopqrstuvwxyz0123", mid=21))
-check("secret redacted stub", items and items[0]["text"] == "[REDACTED-SECRET]")
-check("secret deleteMessage", any(c[0] == "deleteMessage" for c in CALLS))
-blob = open(os.path.join(STATE, "history.jsonl")).read() if os.path.exists(os.path.join(STATE, "history.jsonl")) else ""
-check("raw secret absent", "AAEabcdefghijklmnopqrstuvwxyz" not in blob)
+def run_suite() -> list[str]:
+    """Run the legacy offline test suite against an isolated temp state directory."""
+    state = tempfile.mkdtemp(prefix="tg-test-")
+    os.environ["TG_STATE"] = state
+    os.environ["TG_SYNC_BG"] = "1"
 
-# voice lock
-CALLS.clear()
-items = listener.dispatch(msg(OWNER, "", mid=22, voice={"file_id": "v"}))
-check("voice locked", items == [] and any(c[0] == "sendMessage" for c in CALLS))
+    import listener
+    import tg
 
-# zero-token command
-CALLS.clear()
-items = listener.dispatch(msg(OWNER, "/menu", mid=23))
-check("/menu zero-token", items == [] and CALLS)
+    orig_tg_state = tg.STATE
+    orig_listener_state = listener.STATE
+    orig_tg_call = tg.call
 
-# group mention vs unmentioned
-g = {"id": -1001, "type": "supergroup", "title": "g"}
-check("group unmentioned ignored", listener.dispatch(msg(OWNER, "hi", chat=g, mid=24)) == [])
-items = listener.dispatch(msg(OWNER, "@<YOUR_BOT> hi", chat=g, mid=25))
-check("group mention queued", len(items) == 1 and items[0]["type"] == "group")
-check("allowed_chats recorded", tg.chat_ok(-1001))
-check("stranger chat refused by tg guard", not tg.chat_ok(STRANGER))
+    tg.STATE = state
+    listener.STATE = state
+    listener.INBOX = os.path.join(state, "inbox.jsonl")
+    listener.INBOX_LOCK = os.path.join(state, "inbox.lock")
+    listener.LOOP_HB = os.path.join(state, "loop.heartbeat")
+    listener.HEARTBEAT = os.path.join(state, "listener.heartbeat")
+    listener.SYNC_BG = True
 
-# edited
-items = listener.dispatch({"update_id": 9, "edited_message": {
-    "message_id": 26, "from": {"id": OWNER}, "chat": {"id": OWNER, "type": "private"},
-    "text": "corrected"}})
-check("edit item", items and items[0]["type"] == "edit")
+    calls: list[tuple[str, dict[str, Any]]] = []
 
-# album combine
-a1 = listener.msg_item({"message_id": 30, "chat": {"id": OWNER, "type": "private"},
-                        "photo": [{"file_id": "p1"}], "media_group_id": "g1", "caption": "cap"})
-a2 = listener.msg_item({"message_id": 31, "chat": {"id": OWNER, "type": "private"},
-                        "photo": [{"file_id": "p2"}], "media_group_id": "g1"})
-listener.ALBUMS.clear()
-out = listener.album_collect([a1, a2], time.time())
-out2 = listener.album_collect([], time.time() + 2)
-check("album combined", len(out2) == 1 and out2[0]["photos"] == ["p1", "p2"])
+    def fake_call(
+        method: str,
+        payload: dict[str, Any] | None = None,
+        timeout: int = 40,
+        _no_log: bool = False,
+    ) -> dict[str, Any]:
+        body = dict(payload or {})
+        calls.append((method, body))
+        if method == "sendMessage":
+            return {
+                "ok": True,
+                "result": {
+                    "message_id": 9000 + len(calls),
+                    "chat": {"id": body.get("chat_id")},
+                    "text": body.get("text", ""),
+                },
+            }
+        return {"ok": True, "result": True}
 
-# html_split
-chunks = tg.html_split("<b>" + "واژه " * 3000 + "</b>")
-check("html_split limit", all(tg.visible_len(c) <= tg.TEXT_LIMIT for c in chunks))
-check("html_split balanced", all(c.count("<b>") == c.count("</b>") for c in chunks))
-check("html_split no mid-word", all("واژه" in c for c in chunks))
+    tg.call = fake_call
+    listener.tg.call = fake_call
 
-# callback limit
-try:
-    tg.keyboard([[{"text": "x", "data": "x" * 65}]]); check("callback >64 rejected", False)
-except ValueError:
-    check("callback >64 rejected", True)
+    fails: list[str] = []
 
-# reminders parse
-ts, rest = tg.parse_when("10m تست")
-check("parse 10m", ts and abs(ts - time.time() - 600) < 5 and rest == "تست")
-ts, rest = tg.parse_when("فردا ساعت ۹ جلسه")
-check("parse fa tomorrow", ts and rest == "جلسه")
-ts, rest = tg.parse_when("۱۸:۳۰ تماس")
-check("parse fa digits", ts is not None and rest == "تماس")
+    def check(name: str, cond: Any) -> None:
+        print(("PASS " if cond else "FAIL ") + name)
+        if not cond:
+            fails.append(name)
 
-# stop active vs completed
-listener.queue_items([{"type": None, "chat_id": OWNER, "message_id": 40, "text": "x"}])
-CALLS.clear(); listener.stop_flow(OWNER, f"{OWNER}:40")
-check("stop active offers continue", any("ادامه" in str(c[1]) for c in CALLS))
-check("cancel recorded", tg.is_cancelled(OWNER, 40))
-CALLS.clear(); listener.stop_flow(OWNER, f"{OWNER}:999")
-check("stop completed honest", any("تمام شده" in str(c[1]) for c in CALLS))
+    try:
+        owner, stranger = tg.OWNER_ID, 111222333
 
-# concurrent pending not clobbered
-listener.queue_items([{"type": None, "chat_id": OWNER, "message_id": 50, "text": "a"}])
-items = listener.mark_concurrent([{"type": None, "chat_id": OWNER, "message_id": 51, "text": "b"}])
-check("concurrent tagged", items[0].get("concurrent") is True)
-tg.clear_pending(OWNER, 50)
-pending = tg.locked_json_read(os.path.join(STATE, "pending.json"), {})
-check("pending per-task", f"{OWNER}:50" not in pending)
+        def msg(
+            uid: int,
+            text: str = "hi",
+            chat: dict[str, Any] | None = None,
+            mid: int = 10,
+            **kw: Any,
+        ) -> dict[str, Any]:
+            m: dict[str, Any] = {
+                "message_id": mid,
+                "from": {"id": uid},
+                "chat": chat or {"id": uid, "type": "private"},
+                "text": text,
+            }
+            m.update(kw)
+            return {"update_id": mid, "message": m}
 
-# wake_check recent
-listener.touch(listener.LOOP_HB)
-check("wake recent silent", listener.wake_check() is False)
+        # --- stranger firewall: every update type -> 0 calls, 0 items ---
+        stranger_updates: list[dict[str, Any]] = [
+            msg(stranger),
+            msg(stranger, "/menu"),
+            msg(stranger, "123456789:AAEabcdefghijklmnopqrstuvwxyz0123"),
+            msg(stranger, "", voice={"file_id": "v"}),
+            {
+                "update_id": 1,
+                "edited_message": {
+                    "message_id": 5,
+                    "from": {"id": stranger},
+                    "chat": {"id": stranger, "type": "private"},
+                    "text": "x",
+                },
+            },
+            {
+                "update_id": 2,
+                "callback_query": {
+                    "id": "c",
+                    "from": {"id": stranger},
+                    "data": "cmd:menu",
+                    "message": {"message_id": 5, "chat": {"id": stranger, "type": "private"}},
+                },
+            },
+            {"update_id": 3, "inline_query": {"id": "i", "from": {"id": stranger}, "query": "x"}},
+            {
+                "update_id": 4,
+                "chosen_inline_result": {
+                    "result_id": "ask",
+                    "from": {"id": stranger},
+                    "query": "x",
+                    "inline_message_id": "im",
+                },
+            },
+            {
+                "update_id": 5,
+                "message_reaction": {
+                    "chat": {"id": stranger, "type": "private"},
+                    "message_id": 5,
+                    "user": {"id": stranger},
+                    "new_reaction": [{"type": "emoji", "emoji": "👎"}],
+                },
+            },
+            {
+                "update_id": 6,
+                "channel_post": {
+                    "message_id": 5,
+                    "chat": {"id": -100, "type": "channel"},
+                    "text": "x",
+                },
+            },
+            {
+                "update_id": 7,
+                "stopped_message_generation": {"chat": {"id": stranger, "type": "private"}},
+            },
+            msg(
+                stranger,
+                f"@{tg.BOT_USERNAME} hi",
+                chat={"id": -1001, "type": "supergroup", "title": "g"},
+            ),
+        ]
+        for i, upd in enumerate(stranger_updates):
+            calls.clear()
+            items = listener.dispatch(upd)
+            check(f"stranger[{i}] zero calls/items", items == [] and calls == [])
 
-# settings toggle via callback
-CALLS.clear()
-listener.dispatch({"update_id": 11, "callback_query": {"id": "c2", "from": {"id": OWNER},
-    "data": "set:quiet", "message": {"message_id": 60, "chat": {"id": OWNER, "type": "private"},
-    "reply_markup": {"inline_keyboard": []}}}})
-check("settings toggle", tg.settings()["quiet"] is True)
-tg.save_settings({"quiet": False})
+        dropped = tg.read_jsonl(os.path.join(state, "dropped.log"))
+        check("dropped.log ids only", bool(dropped) and all("text" not in d for d in dropped))
 
-# inline query owner
-CALLS.clear()
-listener.dispatch({"update_id": 12, "inline_query": {"id": "i2", "from": {"id": OWNER}, "query": "hi"}})
-check("inline answered", any(c[0] == "answerInlineQuery" for c in CALLS))
+        # --- owner core ---
+        calls.clear()
+        items = listener.dispatch(msg(owner, "سلام", mid=20))
+        check("owner text queued", len(items) == 1 and items[0]["text"] == "سلام")
+        listener.queue_items(items)
+        hist = tg.read_jsonl(os.path.join(state, "history.jsonl"))
+        check(
+            "owner history logged",
+            any(r.get("role") == "user" and r.get("text") == "سلام" for r in hist),
+        )
+        check("reaction+thinking sent", any(c[0] == "setMessageReaction" for c in calls))
 
-print(f"\n{len(FAILS)} failures")
-sys.exit(1 if FAILS else 0)
+        # secret guard
+        calls.clear()
+        items = listener.dispatch(
+            msg(owner, "token 123456789:AAEabcdefghijklmnopqrstuvwxyz0123", mid=21)
+        )
+        check("secret redacted stub", bool(items) and items[0]["text"] == "[REDACTED-SECRET]")
+        check("secret deleteMessage", any(c[0] == "deleteMessage" for c in calls))
+        hist_path = os.path.join(state, "history.jsonl")
+        if os.path.exists(hist_path):
+            with open(hist_path, encoding="utf-8") as hf:
+                blob = hf.read()
+        else:
+            blob = ""
+        check("raw secret absent", "AAEabcdefghijklmnopqrstuvwxyz" not in blob)
+
+        # voice lock
+        calls.clear()
+        items = listener.dispatch(msg(owner, "", mid=22, voice={"file_id": "v"}))
+        check("voice locked", items == [] and any(c[0] == "sendMessage" for c in calls))
+
+        # zero-token command
+        calls.clear()
+        items = listener.dispatch(msg(owner, "/menu", mid=23))
+        check("/menu zero-token", items == [] and bool(calls))
+
+        # group mention vs unmentioned
+        grp = {"id": -1001, "type": "supergroup", "title": "g"}
+        check(
+            "group unmentioned ignored", listener.dispatch(msg(owner, "hi", chat=grp, mid=24)) == []
+        )
+        items = listener.dispatch(msg(owner, f"@{tg.BOT_USERNAME} hi", chat=grp, mid=25))
+        check("group mention queued", len(items) == 1 and items[0]["type"] == "group")
+        check("allowed_chats recorded", tg.chat_ok(-1001))
+        check("stranger chat refused by tg guard", not tg.chat_ok(stranger))
+
+        # edited
+        items = listener.dispatch(
+            {
+                "update_id": 9,
+                "edited_message": {
+                    "message_id": 26,
+                    "from": {"id": owner},
+                    "chat": {"id": owner, "type": "private"},
+                    "text": "corrected",
+                },
+            }
+        )
+        check("edit item", bool(items) and items[0]["type"] == "edit")
+
+        # album combine
+        a1 = listener.msg_item(
+            {
+                "message_id": 30,
+                "chat": {"id": owner, "type": "private"},
+                "photo": [{"file_id": "p1"}],
+                "media_group_id": "g1",
+                "caption": "cap",
+            }
+        )
+        a2 = listener.msg_item(
+            {
+                "message_id": 31,
+                "chat": {"id": owner, "type": "private"},
+                "photo": [{"file_id": "p2"}],
+                "media_group_id": "g1",
+            }
+        )
+        listener.ALBUMS.clear()
+        listener.album_collect([a1, a2], time.time())
+        out2 = listener.album_collect([], time.time() + 2)
+        check("album combined", len(out2) == 1 and out2[0]["photos"] == ["p1", "p2"])
+
+        # html_split
+        chunks = tg.html_split("<b>" + "واژه " * 3000 + "</b>")
+        check("html_split limit", all(tg.visible_len(c) <= tg.TEXT_LIMIT for c in chunks))
+        check("html_split balanced", all(c.count("<b>") == c.count("</b>") for c in chunks))
+        check("html_split no mid-word", all("واژه" in c for c in chunks))
+
+        # callback limit
+        try:
+            tg.keyboard([[{"text": "x", "data": "x" * 65}]])
+            check("callback >64 rejected", False)
+        except ValueError:
+            check("callback >64 rejected", True)
+
+        # reminders parse
+        ts, rest = tg.parse_when("10m تست")
+        check("parse 10m", ts is not None and abs(ts - time.time() - 600) < 5 and rest == "تست")
+        ts, rest = tg.parse_when("فردا ساعت ۹ جلسه")
+        check("parse fa tomorrow", ts is not None and rest == "جلسه")
+        ts, rest = tg.parse_when("۱۸:۳۰ تماس")
+        check("parse fa digits", ts is not None and rest == "تماس")
+
+        # stop active vs completed
+        listener.queue_items([{"type": None, "chat_id": owner, "message_id": 40, "text": "x"}])
+        calls.clear()
+        listener.stop_flow(owner, f"{owner}:40")
+        check("stop active offers continue", any("ادامه" in str(c[1]) for c in calls))
+        check("cancel recorded", tg.is_cancelled(owner, 40))
+        calls.clear()
+        listener.stop_flow(owner, f"{owner}:999")
+        check("stop completed honest", any("تمام شده" in str(c[1]) for c in calls))
+
+        # concurrent pending not clobbered
+        listener.queue_items([{"type": None, "chat_id": owner, "message_id": 50, "text": "a"}])
+        items = listener.mark_concurrent(
+            [{"type": None, "chat_id": owner, "message_id": 51, "text": "b"}]
+        )
+        check("concurrent tagged", items[0].get("concurrent") is True)
+        tg.clear_pending(owner, 50)
+        pending = tg.locked_json_read(os.path.join(state, "pending.json"), {})
+        check("pending per-task", f"{owner}:50" not in pending)
+
+        # wake_check recent
+        listener.touch(listener.LOOP_HB)
+        check("wake recent silent", listener.wake_check() is False)
+
+        # settings toggle via callback
+        calls.clear()
+        listener.dispatch(
+            {
+                "update_id": 11,
+                "callback_query": {
+                    "id": "c2",
+                    "from": {"id": owner},
+                    "data": "set:quiet",
+                    "message": {
+                        "message_id": 60,
+                        "chat": {"id": owner, "type": "private"},
+                        "reply_markup": {"inline_keyboard": []},
+                    },
+                },
+            }
+        )
+        check("settings toggle", tg.settings()["quiet"] is True)
+        tg.save_settings({"quiet": False})
+
+        # inline query owner
+        calls.clear()
+        listener.dispatch(
+            {"update_id": 12, "inline_query": {"id": "i2", "from": {"id": owner}, "query": "hi"}}
+        )
+        check("inline answered", any(c[0] == "answerInlineQuery" for c in calls))
+    finally:
+        tg.STATE = orig_tg_state
+        listener.STATE = orig_listener_state
+        tg.call = orig_tg_call
+        listener.tg.call = orig_tg_call
+
+    return fails
+
+
+def test_legacy_facade_suite() -> None:
+    """Pytest hook for the backward-compatible facade regression suite."""
+    assert run_suite() == []
+
+
+if __name__ == "__main__":
+    failures = run_suite()
+    print(f"\n{len(failures)} failures")
+    sys.exit(1 if failures else 0)
