@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-17
+
 ### Added
 - Selective Bot API 10.5 Rich Messages (`telegram_bridge/presentation/rich_render.py`, `sendRichMessage`, `editMessageText` with `rich_message`):
   - Local stdlib-only limit validation enforcing 32,768 UTF-8 chars (including formula source & `alt`), 500 blocks, 16 nesting levels, 50 media, 20 table columns, inline-only table cells, Bot API 10.5 `expandable_block_quotation` `blocks` (rejecting deprecated `text`), and raw unescaped LaTeX formulas.
