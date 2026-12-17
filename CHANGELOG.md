@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Automatic `🌐 Translate` (`act:tr:<id>`) answer-action button whenever outgoing answer language differs from the active UI language.
 - Resolved `prefs.language` and `prefs.language_mode` fields on queued `inbox.jsonl` items for Muse workers.
 - Comprehensive language & i18n test suite (`tests/test_i18n_language.py`) enforcing 100% key and placeholder parity between `fa` and `en` catalogs.
+- Repository agent rules (`AGENTS.md`) and workspace skills under `.agents/skills/` (`telegram-bridge-dev`, `telegram-bridge-usage`, `telegram-bridge-ops`) for development, CLI usage, and VM operations.
 
 ### Changed
 - Extracted all remaining user-facing strings from domain, gateway, daemon, and presentation modules into `i18n.py`.

@@ -212,6 +212,17 @@ python3 tests/test_listener.py
 
 ---
 
+## Agent Rules & Workspace Skills
+
+This repository ships ready-to-use agent customizations following the standard `AGENTS.md` + `.agents/skills/` progressive-disclosure layout:
+
+- [AGENTS.md](AGENTS.md) — Always-on repository rules: architecture boundaries, non-negotiable security & concurrency invariants, i18n parity rules, and mandatory verification gates.
+- [.agents/skills/telegram-bridge-dev/SKILL.md](.agents/skills/telegram-bridge-dev/SKILL.md) — Developer runbook for adding commands, callbacks, languages, and regression tests (with [references/architecture-and-locks.md](.agents/skills/telegram-bridge-dev/references/architecture-and-locks.md)).
+- [.agents/skills/telegram-bridge-usage/SKILL.md](.agents/skills/telegram-bridge-usage/SKILL.md) — Worker/operator runbook for invoking `bin/tg.py`, handling inbox items, approvals, secure links, and clean finish.
+- [.agents/skills/telegram-bridge-ops/SKILL.md](.agents/skills/telegram-bridge-ops/SKILL.md) — Operations runbook for deploying updates, restarting `telegram-listener`, syncing Telegram-native profile localization, and troubleshooting.
+
+---
+
 ## Limitations
 
 - **VM Sleep:** When the Muse VM sleeps, the listener daemon and platform hook pause. Telegram retains undelivered updates for ~24 hours; on wake, `wake_check()` processes queued/pending work or sends a wake notice.
