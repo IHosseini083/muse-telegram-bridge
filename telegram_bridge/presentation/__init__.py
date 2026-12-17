@@ -1,4 +1,4 @@
-"""HTML rendering, tag-safe splitting, and inline keyboard builders."""
+"""HTML rendering, tag-safe splitting, localization catalogs, and inline keyboard builders."""
 
 from __future__ import annotations
 
@@ -12,26 +12,70 @@ from telegram_bridge.presentation.html_render import (
     utf16_len,
     visible_len,
 )
+from telegram_bridge.presentation.i18n import (
+    BOT_PROFILE_BY_LOCALE,
+    CATALOGS,
+    COMMANDS_BY_LOCALE,
+    COMMANDS_EN,
+    COMMANDS_FA,
+    DEFAULT_LOCALE,
+    EN_CATALOG,
+    FA_CATALOG,
+    LANGUAGE_MODES,
+    SUPPORTED_LOCALES,
+    LanguageMode,
+    Locale,
+    bidi_ltr,
+    bidi_rtl,
+    format_language_mode_label,
+    normalize_language_mode,
+    normalize_locale,
+    t,
+    thinking_phases,
+)
 from telegram_bridge.presentation.keyboards import (
     HELP_FA,
     MENU_BUTTONS,
     build_keyboard,
+    build_language_buttons,
+    build_menu_buttons,
     build_settings_buttons,
     strip_keyboard_styles,
 )
 
 __all__ = [
+    "BOT_PROFILE_BY_LOCALE",
+    "CATALOGS",
+    "COMMANDS_BY_LOCALE",
+    "COMMANDS_EN",
+    "COMMANDS_FA",
+    "DEFAULT_LOCALE",
+    "EN_CATALOG",
+    "FA_CATALOG",
     "HELP_FA",
+    "LANGUAGE_MODES",
     "MENU_BUTTONS",
+    "SUPPORTED_LOCALES",
+    "LanguageMode",
+    "Locale",
+    "bidi_ltr",
+    "bidi_rtl",
     "build_keyboard",
+    "build_language_buttons",
+    "build_menu_buttons",
     "build_settings_buttons",
     "detect_code_extension",
+    "format_language_mode_label",
     "html_split",
     "is_primarily_code_block",
+    "normalize_language_mode",
+    "normalize_locale",
     "render_export_html",
     "rich_to_basic",
     "strip_html",
     "strip_keyboard_styles",
+    "t",
+    "thinking_phases",
     "utf16_len",
     "visible_len",
 ]

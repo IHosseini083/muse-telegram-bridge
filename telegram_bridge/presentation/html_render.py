@@ -8,6 +8,7 @@ from collections.abc import Sequence
 from typing import Any
 
 from telegram_bridge.config import TelegramLimits
+from telegram_bridge.presentation.i18n import DEFAULT_LOCALE, normalize_locale, t
 
 _TAG_RE = re.compile(r"(<[^>]+>)")
 _CLOSE_TAG_RE = re.compile(r"^</\s*([a-zA-Z0-9-]+)")
@@ -272,27 +273,32 @@ def rich_to_basic(text: str) -> str:
     return out
 
 
-def render_export_html(rows: Sequence[dict[str, Any]]) -> str:
-    """Render conversation history rows as a standalone RTL-aware light/dark HTML document."""
+def render_export_html(rows: Sequence[dict[str, Any]], lang: str = DEFAULT_LOCALE) -> str:
+    """Render conversation history rows as a standalone RTL/LTR-aware light/dark HTML document."""
+    locale = normalize_locale(lang)
+    direction = "rtl" if locale == "fa" else "ltr"
+    user_label = t("export.speaker.user", locale)
+    asst_label = t("export.speaker.assistant", locale)
+    doc_title = html.escape(t("export.title", locale))
     blocks: list[str] = []
     for row in rows:
         role = row.get("role")
         if role not in ("user", "assistant"):
             continue
         css_cls = "u" if role == "user" else "a"
-        speaker = "شما" if role == "user" else "Muse"
+        speaker = user_label if role == "user" else asst_label
         body = html.escape(str(row.get("text") or ""))
-        blocks.append(f"<div class='{css_cls}'><b>{speaker}</b><p>{body}</p></div>")
+        blocks.append(f"<div class='{css_cls}' dir='auto'><b>{speaker}</b><p>{body}</p></div>")
     joined = "\n".join(blocks)
     return (
-        "<!doctype html><html lang='fa' dir='rtl'><meta charset='utf-8'>"
-        "<title>گفت‌وگو</title><style>"
+        f"<!doctype html><html lang='{locale}' dir='{direction}'><meta charset='utf-8'>"
+        f"<title>{doc_title}</title><style>"
         "body{font-family:sans-serif;max-width:720px;margin:auto;padding:16px;"
         "background:#fff;color:#111}"
         "@media(prefers-color-scheme:dark){body{background:#111;color:#eee}}"
         ".u{background:#e8f0fe}.a{background:#f1f1f1}"
         "@media(prefers-color-scheme:dark){.u{background:#1c2b45}.a{background:#222}}"
         "div{border-radius:12px;padding:10px;margin:8px 0}"
-        "p{white-space:pre-wrap;overflow-wrap:anywhere}"
+        "p{white-space:pre-wrap;overflow-wrap:anywhere;unicode-bidi:plaintext}"
         "</style>" + joined + "</html>"
     )

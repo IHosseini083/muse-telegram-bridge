@@ -1,4 +1,4 @@
-"""Telegram inline keyboard builders, validation, and static Persian menu layouts."""
+"""Telegram inline keyboard builders, validation, and localized menu layouts."""
 
 from __future__ import annotations
 
@@ -7,37 +7,63 @@ from typing import Any
 
 from telegram_bridge.config import TelegramLimits
 from telegram_bridge.errors import ValidationError
+from telegram_bridge.presentation.i18n import (
+    DEFAULT_LOCALE,
+    format_language_mode_label,
+    normalize_language_mode,
+    normalize_locale,
+    t,
+)
 
 _LIMITS = TelegramLimits()
 _ALLOWED_STYLES: frozenset[str] = frozenset({"success", "danger", "primary"})
 
-MENU_BUTTONS: list[list[dict[str, Any]]] = [
-    [
-        {"text": "🎨 عکس", "data": "cmd:image"},
-        {"text": "🎬 ویدیو", "data": "cmd:video"},
-        {"text": "💻 کد", "data": "cmd:code"},
-        {"text": "🔎 جستجو", "data": "cmd:search"},
-    ],
-    [
-        {"text": "📁 فایل‌ها", "data": "cmd:files"},
-        {"text": "⭐ ذخیره‌شده‌ها", "data": "cmd:saved"},
-        {"text": "⚙️ تنظیمات", "data": "cmd:settings"},
-    ],
-    [
-        {"text": "📡 وضعیت", "data": "cmd:status"},
-        {"text": "🩺 عیب‌یابی", "data": "cmd:diag"},
-        {"text": "❓ راهنما", "data": "cmd:help"},
-    ],
-]
 
-HELP_FA: str = (
-    "<b>راهنما</b>\n"
-    "پیام بفرست تا Muse با همه ابزارهایش جوابت را بدهد.\n\n"
-    "/menu منو · /new گفت‌وگوی تازه · /image /video /code /search حالت‌های ویژه\n"
-    "/later 10m متن — یادآوری · /reminders یادآوری‌ها · /settings تنظیمات\n"
-    "/files فایل‌های اخیر · /saved ذخیره‌شده‌ها · /find متن — جستجو در تاریخچه\n"
-    "/export خروجی HTML · /diag عیب‌یابی · /test خودآزمایی · /cancel توقف"
-)
+def build_menu_buttons(lang: str = DEFAULT_LOCALE) -> list[list[dict[str, Any]]]:
+    """Build the main interactive command menu keyboard in the target language."""
+    return [
+        [
+            {"text": t("menu.btn.image", lang), "data": "cmd:image"},
+            {"text": t("menu.btn.video", lang), "data": "cmd:video"},
+            {"text": t("menu.btn.code", lang), "data": "cmd:code"},
+            {"text": t("menu.btn.search", lang), "data": "cmd:search"},
+        ],
+        [
+            {"text": t("menu.btn.files", lang), "data": "cmd:files"},
+            {"text": t("menu.btn.saved", lang), "data": "cmd:saved"},
+            {"text": t("menu.btn.settings", lang), "data": "cmd:settings"},
+        ],
+        [
+            {"text": t("menu.btn.status", lang), "data": "cmd:status"},
+            {"text": t("menu.btn.diag", lang), "data": "cmd:diag"},
+            {"text": t("menu.btn.help", lang), "data": "cmd:help"},
+        ],
+    ]
+
+
+def build_language_buttons(
+    current_mode: str,
+    lang: str = DEFAULT_LOCALE,
+) -> list[list[dict[str, Any]]]:
+    """Build the explicit `/language` picker keyboard with active selection marked."""
+    norm = normalize_language_mode(current_mode)
+
+    def _lbl(mode: str, key: str) -> str:
+        prefix = "✓ " if norm == mode else ""
+        return f"{prefix}{t(key, lang)}"
+
+    return [
+        [{"text": _lbl("auto", "language.btn.auto"), "data": "lang:auto"}],
+        [
+            {"text": _lbl("fa", "language.btn.fa"), "data": "lang:fa"},
+            {"text": _lbl("en", "language.btn.en"), "data": "lang:en"},
+        ],
+    ]
+
+
+# Backward-compatible Persian defaults for callers importing constants directly.
+MENU_BUTTONS: list[list[dict[str, Any]]] = build_menu_buttons(DEFAULT_LOCALE)
+HELP_FA: str = t("help.body", DEFAULT_LOCALE)
 
 
 def build_keyboard(
@@ -105,29 +131,63 @@ def strip_keyboard_styles(reply_markup: Mapping[str, Any]) -> dict[str, Any]:
     return {"inline_keyboard": cleaned_rows}
 
 
-def build_settings_buttons(settings: Mapping[str, Any]) -> list[list[dict[str, Any]]]:
-    """Render the interactive inline settings toggle panel."""
+def build_settings_buttons(
+    settings: Mapping[str, Any],
+    lang: str = DEFAULT_LOCALE,
+    *,
+    detected_lang: str | None = None,
+) -> list[list[dict[str, Any]]]:
+    """Render the localized interactive inline settings toggle panel."""
+    ui_lang = normalize_locale(lang)
 
     def _on(val: Any) -> str:
         return "✅" if val else "⬜️"
 
+    length_val = str(settings.get("length", "normal"))
+    length_label = t(f"settings.length.{length_val}", ui_lang)
+    lang_mode = normalize_language_mode(settings.get("language", "auto"))
+    det = normalize_locale(detected_lang) if detected_lang is not None else None
+    lang_label = format_language_mode_label(lang_mode, ui_lang, det)
+
     return [
-        [{"text": f"📏 طول پاسخ: {settings.get('length', 'normal')}", "data": "set:length"}],
+        [{"text": t("settings.language", ui_lang, value=lang_label), "data": "set:language"}],
+        [{"text": t("settings.length", ui_lang, value=length_label), "data": "set:length"}],
         [
-            {"text": f"{_on(settings.get('actions'))} دکمه‌های پاسخ", "data": "set:actions"},
-            {"text": f"{_on(settings.get('suggest'))} پیشنهادها", "data": "set:suggest"},
+            {
+                "text": t("settings.actions", ui_lang, on=_on(settings.get("actions"))),
+                "data": "set:actions",
+            },
+            {
+                "text": t("settings.suggest", ui_lang, on=_on(settings.get("suggest"))),
+                "data": "set:suggest",
+            },
         ],
         [
-            {"text": f"{_on(settings.get('effects'))} افکت پیام", "data": "set:effects"},
-            {"text": f"{_on(settings.get('timer'))} ⏱ تایمر", "data": "set:timer"},
+            {
+                "text": t("settings.effects", ui_lang, on=_on(settings.get("effects"))),
+                "data": "set:effects",
+            },
+            {
+                "text": t("settings.timer", ui_lang, on=_on(settings.get("timer"))),
+                "data": "set:timer",
+            },
         ],
         [
-            {"text": f"{_on(settings.get('stream'))} ⌨️ تایپ‌نما", "data": "set:stream"},
-            {"text": f"{_on(settings.get('quiet'))} 🌙 سکوت شبانه", "data": "set:quiet"},
+            {
+                "text": t("settings.stream", ui_lang, on=_on(settings.get("stream"))),
+                "data": "set:stream",
+            },
+            {
+                "text": t("settings.quiet", ui_lang, on=_on(settings.get("quiet"))),
+                "data": "set:quiet",
+            },
         ],
         [
-            {"text": f"{_on(settings.get('anim'))} ایموجی متحرک", "data": "set:anim"},
-            {"text": f"{_on(settings.get('auto_topic'))} 🗂 موضوع خودکار", "data": "set:auto_topic"},
+            {"text": t("settings.anim", ui_lang, on=_on(settings.get("anim"))), "data": "set:anim"},
+            {
+                "text": t("settings.auto_topic", ui_lang, on=_on(settings.get("auto_topic"))),
+                "data": "set:auto_topic",
+            },
         ],
-        [{"text": "✔️ بستن", "data": "set:close"}],
+        [{"text": t("settings.close", ui_lang), "data": "set:close"}],
     ]
