@@ -124,6 +124,30 @@ def test_approval_atomic_single_use_and_ttl(bridge_env: BridgeEnv) -> None:
     assert svc.consume(exp_rec["id"], "once", now=now + 60) is None
 
 
+def test_session_grant_short_ttl_list_and_revoke(bridge_env: BridgeEnv) -> None:
+    svc = bridge_env.daemon.approvals
+    assert bridge_env.config.timing.session_grant_ttl_s <= 7200  # max 2h, never 24h
+    now = 1_700_000_000.0
+    rec = svc.create(
+        chat_id=bridge_env.config.owner_id,
+        reply_to=12,
+        title="t",
+        details="d",
+        plan="p",
+        category="email_send",
+        risk="medium",
+        ttl=60,
+        now=now,
+    )
+    assert svc.consume(rec["id"], "session", now=now) is not None
+    grants = svc.list_grants(now=now + 1)
+    assert grants["email_send"] == now + bridge_env.config.timing.session_grant_ttl_s
+    assert svc.list_grants(now=now + 7201) == {}
+    assert svc.revoke_grant("email_send") == 1
+    assert svc.is_granted("email_send", now=now + 1) is False
+    assert svc.revoke_grant() == 0
+
+
 def test_quiet_hours_overnight_daytime_and_equal_bounds() -> None:
     tz = ZoneInfo("Asia/Tehran")
     # Overnight 23:00..07:30

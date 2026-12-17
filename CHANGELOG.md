@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- Session approval grants capped at 2 hours (was 24h), listed with remaining time in `/panel`, and revocable there; grants never replace Muse app approval/payment/login cards for sensitive actions.
+- Group/inline data fence in the worker prompt: public answers only, no personal memory/files/connector data without explicit in-the-moment confirmation.
+
+### Changed
+- Availability wording corrected to match Muse docs (computer stays on; temporary unavailability only during VM replacement/maintenance or outages).
+- Install-time `~/AGENTS.md`/memory changes now require explicit user opt-in.
+- Documented state-directory export/reset coverage limits, manual cleanup, and listener health-check guidance; refreshed stale `CONNECTOR.md` verification notes.
+
 ## [1.1.0] - 2026-12-17
 
 ### Added
