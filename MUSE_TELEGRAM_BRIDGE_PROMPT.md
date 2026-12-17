@@ -1,5 +1,19 @@
 # Muse ↔ Telegram Bridge — Complete Build Prompt
 
+> ## Prompt Changelog (v1.1 — Hardened & Verified Edition)
+>
+> Summary of critical flaws, ambiguities, and production discoveries fixed in this revision:
+>
+> - **Security — Removed `getChat` firewall exemption (§3.2):** `tg.py` now enforces `chat_ok()` on *every* Bot API method carrying `chat_id` or `from_chat_id` (no `method != "getChat"` bypass).
+> - **Security — Secret guard & regex fixes (§4.4):** Fixed trailing `\b` regex failure on bot tokens ending in `-`; extended scanning to `message.caption` and `edited_message` text/caption; added Persian ZWNJ (`رمز\u200cعبور`), `کلمه عبور`, `گذرواژه`, `توکن`, AWS `ASIA`, Stripe `sk_live_`/`rk_live_`, and generic `api_key`/`secret`/`token` assignments.
+> - **Security — Hardened firewall, transport, and I/O (§2, §3.2, §3.3, §4.2, §4.3):** Added strict `isinstance(sid, int) and not isinstance(sid, bool)` check; case-insensitive boundary/entity group mention matching (prevents `@bot_fake` spoofing); URL/surrogate scrubbing on all error strings and logs; POSIX `0700`/`0600` state permissions; path-traversal checks on `getFile` / uploads / temp files; 50 MB upload & 20 MB streaming download enforcement; strict `https://` URL validation on `secure-link`; HTML attribute sanitization on `code --lang`.
+> - **Concurrency — Eliminated TOCTOU & rotation races (§3.1, §4.5, §4.8, §4.11):** Mandated `<path>.tmp.<pid>.<tid>` + `fsync` + in-process `RLock` + OS `flock`; required all JSON mutations (`settings`, `approvals`, `reminders`, `saved`, `prompts`, `nudged`) inside `locked_json_update`; locked `rotate_state()` *before* reading; standardized lock names (`<file>.lock` except `inbox.lock` and `drain.lock`) and `nudged.json`.
+> - **Shell scripts — Fixed `set -e` and poison-pill bugs (§5, §6):** Added `--setenv="HOME=$HOME"`, numeric `$hb` validation, atomic heartbeat writes, and `--user` bus fallback in `ensure-listener.sh`; fixed `[ -s "$INBOX" ] && mv` `set -e` subshell exit, added malformed JSONL quarantine (`inbox.corrupt.*`), and locked `inbox.archive.jsonl.lock` in `telegram-inbox.sh`.
+> - **Clean finish & UX edge cases (§3.5, §3.7, §3.9, §4.3, §4.7, §4.10, §4.11):** Required deleting leftover thinking bubbles on multi-chunk/media/album sends and `/cancel`; auto-closing expired mode prompts after 10 min; explicit `disable_notification: false` on reminders so quiet hours never mute them; equal `quiet_from == quiet_to` returns `False`; safe oversized-token splitting in `html_split` (no split entities or UTF-16 pairs); stable IDs for `/saved` bookmarks (fixes > 10 index bug); preserving `copy_text`/`url`/`inline` buttons on one-shot menu edits; deleting all `/test` temp messages including broken-HTML fallback.
+> - **Bot API accuracy & architecture (§1, §3.7, §4.5, §8, Appendix C):** Clarified current Bot API probe/fallback behavior for `sendMessageDraft`/`stopped_message_generation`, `sendRichMessage`, `setMySettings`, `CopyTextButton` (1–256 chars), and `InlineKeyboardButton` `style`/`icon_custom_emoji_id`; recommended clean layered Python architecture behind thin `bin/tg.py` and `bin/listener.py` entrypoints.
+
+---
+
 > **راهنمای فارسی برای کاربر (این بخش را Muse هم می‌خواند، اما دستورهای اجرایی پایین‌تر به انگلیسی نوشته شده‌اند تا ایجنت با دقت حداکثری اجرا کند):**
 >
 > این فایل یک «پرامپت ساخت» کامل و فازبندی‌شده است. وقتی آن را به Muse بدهید، یک پل اختصاصی روی تلگرام می‌سازد تا **خودِ Muse** (با همان حافظه، ابزارها، فایل‌ها، جستجو، کدنویسی، ساخت عکس/ویدیو و…) داخل ربات تلگرام شخصی شما پاسخ دهد؛ نه یک ربات جدا و محدود.
@@ -13,7 +27,7 @@
 > 5. پس از ساخت اولیه ربات، یک بار در تلگرام وارد ربات خود شوید و دکمه **Start** را بزنید.
 > 6. *(پیشنهادی)* اتصال رسمی واتس‌اپ را از داخل اپ Muse وصل کنید تا هر وقت کامپیوتر Muse خوابید، با یک پیام ساده در واتس‌اپ بیدارش کنید.
 >
-> **نکات صادقانه:** وقتی اپ Muse مدتی بسته بماند، ماشین مجازی Muse به خواب می‌رود و ربات تا زمان بیدار شدن پاسخ نمی‌دهد (پیام‌ها تا \~۲۴ ساعت در تلگرام می‌مانند و پس از بیدار شدن پاسخ داده می‌شوند). هر پیامی که هوش مصنوعی را بیدار کند از سهمیه Muse شما مصرف می‌کند (دستورات سریعِ بدون توکن مصرفی ندارند).
+> **نکات صادقانه:** وقتی اپ Muse مدتی بسته بماند، ماشین مجازی Muse به خواب می‌رود و ربات تا زمان بیدار شدن پاسخ نمی‌دهد (پیام‌ها تا ~۲۴ ساعت در تلگرام می‌مانند و پس از بیدار شدن پاسخ داده می‌شوند). هر پیامی که هوش مصنوعی را بیدار کند از سهمیه Muse شما مصرف می‌کند (دستورات سریعِ بدون توکن مصرفی ندارند).
 
 ---
 
@@ -32,14 +46,15 @@ You are Muse. The user uploaded this specification and asked you to execute it e
 
 1. **Follow the phased execution plan in Appendix C** (MVP Core + live round-trip test FIRST, then layer UX, power features, tests, and WhatsApp wake). Use Sections 2–10 as the detailed technical specification for each component.
 2. **Track progress on disk:** maintain `~/workspace/custom-connectors/custom.telegram-bot/BUILD_PROGRESS.md` with checkmarks after each verified phase so work survives long runs or session pauses without losing state.
-3. **Verify with real evidence:** after every phase, run a real check (command output, API response, test run). Never claim a feature works without live or test evidence.
-4. **Paths & backups:** keep all code under `~/workspace/custom-connectors/custom.telegram-bot/` and runtime state under `~/hooks/state/telegram/`. Never hardcode usernames (always resolve `~` / `$HOME`). Back up any file before modifying it (`backup/<name>.<stage>`). Before editing `~/AGENTS.md`, back it up and append under a dedicated `## Telegram Bridge Rules` heading—never overwrite existing user rules.
+3. **Verify with real evidence:** after every phase, run a real check (`py_compile`, `bash -n`, `ruff`, `mypy --strict`, unit tests, live API checks). Never claim a feature works without live or test evidence.
+4. **Paths & backups:** keep all code under `~/workspace/custom-connectors/custom.telegram-bot/` and runtime state under `~/hooks/state/telegram/` (`0700` dir, `0600` files). Never hardcode usernames (always resolve `~` / `$HOME`). Back up any file before modifying it (`backup/<name>.<stage>`). Before editing `~/AGENTS.md`, back it up and append under a dedicated `## Telegram Bridge Rules` heading—never overwrite existing user rules.
 5. **Platform docs take precedence:** before using any platform capability, read its current doc/skill:
    * `/opt/muse/skills/custom-connector-setup/SKILL.md`
    * `~/docs/scheduling-and-watching.md`
    * `~/docs/chat-connections/whatsapp.md`
-   * `~/docs/privacy-and-credentials.md` If platform details in this prompt conflict with current docs, follow the current docs.
-6. **Probe-first for `(may vary)` Telegram Bot API features:** features marked **(may vary)** depend on recent Bot API versions or bot privileges. Check `https://core.telegram.org/bots/api` (and its changelog) or probe safely before relying on them. If a method/parameter is missing or rejected by Telegram (e.g., `sendMessageDraft`, `sendRichMessage`, `setMySettings`, widgets, colored buttons), implement the documented fallback cleanly and note it in the final report. Do not waste turns trying to force unsupported APIs.
+   * `~/docs/privacy-and-credentials.md`
+   If platform details in this prompt conflict with current docs, follow the current docs.
+6. **Probe-first for `(may vary)` Telegram Bot API features:** features marked **(may vary)** depend on Bot API versions or bot privileges. Check `https://core.telegram.org/bots/api` (and its changelog) or probe safely before relying on them. If a method/parameter is missing or rejected by Telegram (e.g., `sendMessageDraft`, `sendRichMessage`, `setMySettings`, widgets, colored buttons, `icon_custom_emoji_id`), fall back cleanly and document it in the final report. Do not waste turns trying to force unsupported APIs.
 7. **Permissions:** if a Muse approval/permission card appears (network access, running a service, etc.), tell the user to approve it in the Muse app. If they decline, never retry or work around it.
 8. **Localization & reporting:** reply to the user in their language (`<USER_LANGUAGE>`). Translate **all user-facing bot strings, menus, commands, and reminders** into `<USER_LANGUAGE>`. Give concise progress updates at major milestones and finish with the complete verification report (§11).
 
@@ -47,20 +62,22 @@ You are Muse. The user uploaded this specification and asked you to execute it e
 
 ## 1. Architecture Overview
 
-* Telegram is not a native Muse channel. Calling an external LLM API directly would create a separate agent without Muse's memory, files, and tools. Therefore, the bridge **relays Telegram updates into real Muse worker runs** via a platform hook, and the worker replies through `tg.py`.
-* Platform hooks poll every few seconds, which is too slow for responsive chat UX. An **always-on `listener.py` daemon** maintains Telegram's long-poll (`getUpdates`), enforces the owner-only firewall, gives instant feedback (👀 reaction, typing, thinking indicator), handles zero-token utility commands locally, and appends work items to `inbox.jsonl`. The hook script watches `inbox.jsonl` at 0.2 s intervals and wakes a Muse worker immediately.
-* **VM Sleep Behavior:** when the Muse app is closed for a while, the VM pauses and all local processes/hooks/crons stop. Telegram retains undelivered updates (\~24 h), which `listener.py` processes on wake. Muse's native **WhatsApp** channel *does* wake the VM on incoming user messages, making it a reliable manual wake button.
+* Telegram is not a native Muse channel. Calling an external LLM API directly would create a separate agent without Muse's memory, files, and tools. Therefore, the bridge **relays Telegram updates into real Muse worker runs** via a platform hook, and the worker replies through `bin/tg.py`.
+* Platform hooks poll every few seconds, which is too slow for responsive chat UX. An **always-on `bin/listener.py` daemon** maintains Telegram's long-poll (`getUpdates`), enforces the owner-only firewall, gives instant feedback (👀 reaction, typing, thinking indicator), handles zero-token utility commands locally, and appends work items to `inbox.jsonl`. The hook script (`telegram-inbox.sh`) watches `inbox.jsonl` at 0.2 s intervals and wakes a Muse worker immediately.
+* **Recommended code organization (Python 3.11+ stdlib only at runtime):** keep `bin/tg.py` and `bin/listener.py` as thin executable facades backed by a clean layered `telegram_bridge/` package (`config`, `errors`, `logging_utils`, `state`, `presentation`, `transport`, `domain`, `entrypoints`) with inward-only dependencies and Protocol-based transport injection so every component is testable in isolation.
+* **VM Sleep Behavior:** when the Muse app is closed for a while, the VM pauses and all local processes/hooks/crons stop. Telegram retains undelivered updates (~24 h), which `listener.py` processes on wake. Muse's native **WhatsApp** channel *does* wake the VM on incoming user messages, making it a reliable manual wake button.
 
 ```
-Telegram ──long-poll──▶ listener.py (supervised daemon, always on)
+Telegram ──long-poll──▶ bin/listener.py (supervised daemon, sole getUpdates consumer)
    ▲                      │ 1. HARD owner-only filter (strangers = 0 calls, 0 tokens)
-   │                      │ 2. Instant zero-token commands (/menu, /diag, /later, ...)
-   │                      │ 3. Locked append to inbox.jsonl + instant 👀 / thinking / typing
+   │                      │ 2. Secret guard (text, caption, edits) & voice lock
+   │                      │ 3. Instant zero-token commands (/menu, /diag, /later, ...)
+   │                      │ 4. Locked append to inbox.jsonl (inbox.lock) + async 👀 / thinking / typing
    │                      ▼
    │               inbox.jsonl  ◀── locked atomic move by hook script (telegram-inbox.sh, 0.2 s watch)
    │                                     │ wake(messages)
    │                                     ▼
-   └──── tg.py (CLI) ◀──────────── Muse worker run (full tools) using worker prompt (§7)
+   └──── bin/tg.py (CLI) ◀───────── Muse worker run (full tools) using worker prompt (§7)
 ```
 
 ---
@@ -89,80 +106,87 @@ def _url(method: str, file: bool = False) -> str:
     return f"https://{HOST}/{'file/' if file else ''}bot{str(entry['surrogate']).strip()}/{method}"
 ```
 
-4. **Security on HTTP opener:** explicitly disable HTTP redirects in your `urllib` opener (so a redirect can never leak the credential path).
+4. **Security on HTTP opener & logs:**
+   * Explicitly disable HTTP redirects in your `urllib` opener (a redirect could leak the authenticated credential URL).
+   * Verify every outbound URL starts with `https://`.
+   * Scrub any `/bot[^/\s]+/` segment and token-like patterns from all error descriptions, stderr logs, and `LAST_ERROR` before returning or storing them.
 5. Verify with `getMe` (must return `ok: true` and bot username `<YOUR_BOT>`). If `401`, request reconnect (`reconnect: true`) with the exact same provider/host/placement.
-6. Create `connector.yaml` and `CONNECTOR.md` (document architecture, commands, state files, and dated build notes).
+6. Create `connector.yaml` (`require_auth: true`) and `CONNECTOR.md` (document architecture, commands, state files, and dated build notes).
 7. Ask the user to open `@<YOUR_BOT>` and press **Start** once (otherwise Telegram returns `"chat not found"`).
 
 ---
 
 ## 3. Step 2 — `bin/tg.py` (Single Gateway to Telegram + Shared State Utilities)
 
-A single Python module + CLI imported by `listener.py` and called as a CLI by workers. All CLI stdout is valid JSON; exit code `0` on success, non-zero on failure.
+A single Python CLI + gateway backed by shared state/transport modules. All CLI stdout is valid JSON; exit code `0` on success, non-zero on failure.
 
 ### 3.1 Shared concurrency-safe state helpers (used by BOTH `tg.py` and `listener.py`)
 
-All shared state files under `STATE = os.path.expanduser("~/hooks/state/telegram")` MUST use atomic, locked I/O to prevent corruption under concurrent worker + listener access:
+All shared state files under `STATE = os.path.expanduser(os.environ.get("TG_STATE", "~/hooks/state/telegram"))` MUST use `0700` directory / `0600` file permissions and atomic, locked I/O:
 
-* `locked_json_read(path, default)` / `locked_json_update(path, fn, default)`: acquires an exclusive `fcntl.flock` on `<path>.lock`, reads JSON, applies `fn`, writes to `<path>.tmp.<pid>` + `os.replace()`.
-* `append_jsonl_locked(path, records, lock_path=None)`: acquires `flock` (default `<path>.lock`), appends UTF-8 JSON lines, flushes, unlocks.
+* **Locking discipline:** combine an in-process per-path `threading.RLock` (serializes `main`, `_health`, `_thinker`, and feedback threads inside `listener.py`) with OS-level `fcntl.flock(LOCK_EX)` on `<path>.lock` (serializes `listener.py`, `tg.py` CLI workers, and shell hooks).
+* **Atomic writes:** write to `<path>.tmp.<pid>.<tid>`, `flush()`, `os.fsync()`, `chmod 0600`, then `os.replace()`. Clean up temp files on write error (e.g., disk full).
+* **No TOCTOU read-modify-write:** NEVER read a JSON file outside the lock, mutate it, and pass `lambda _: mutated` to `locked_json_update`. Every mutation MUST compute its update strictly inside the `updater(current)` callback under the exclusive lock.
+* **Corruption recovery:** if a JSON file fails to parse or has the wrong root type, quarantine it to `<path>.corrupt.<ts>` and return the default value instead of crashing; in JSONL readers, skip truncated/malformed lines gracefully.
+* **`append_jsonl_locked(path, records, lock_path=None)`:** acquires `<lock_path>` (default `<path>.lock`; `inbox.jsonl` shares `inbox.lock` with `telegram-inbox.sh`), appends UTF-8 JSON lines, `flush()` + `os.fsync()`.
 * **Per-message keys:** Telegram `message_id` is only unique *per chat*, NOT globally. Key per-message records (cancels, thinking, active tasks) as `f"{chat_id}:{message_id}"`. Keep `threads.jsonl` strictly scoped to private owner chat (`OWNER_ID`).
 
 ### 3.2 Core `call()` + hard security guard
 
 ```python
-OWNER_ID = <OWNER_ID>
-
 def call(method: str, payload: dict | None = None, timeout: int = 40) -> dict:
-    # HARD GUARD: refuse any target or source chat other than OWNER_ID or an owner-invoked group
-    if payload and method != "getChat":
+    # HARD GUARD: refuse ANY method targeting/reading a chat other than OWNER_ID or an owner-invoked group
+    # (NO exemptions — including getChat, copyMessage, forwardMessage, uploads)
+    if payload:
         for key in ("chat_id", "from_chat_id"):
             if key in payload and not chat_ok(payload[key]):
                 return {"ok": False, "description": f"{key} not allowed (owner-only bridge)"}
-    # Apply quiet hours (disable_notification) on owner sends (§3.8)
-    # Apply topic routing (message_thread_id) on owner private-chat sends (§3.8)
-    res = _call(method, payload, timeout)  # JSON POST to _url(method), no redirects
-    _after(method, payload, res)           # update threads.jsonl, sent_msgs.jsonl, auto-log history.jsonl
+    # Apply quiet hours (disable_notification) on owner sends unless explicitly specified (§3.9)
+    res = _call(method, payload, timeout)  # JSON POST to _url(method), no redirects, error scrubbing
+    # Retry 429 retry_after (CLI mode), strip unsupported optional button styles on 400
+    _after(method, payload, res)           # update threads.jsonl, sent_msgs.jsonl, sent_files.jsonl, history.jsonl
     return res
 ```
 
-* `chat_ok(chat)`: returns `True` ONLY if `int(chat) == OWNER_ID` or `str(chat)` is listed in `state/allowed_chats.json` (written by `listener.py` only when the owner explicitly invokes the bot in that group).
-* **429 flood control:** in CLI mode, retry up to 2× honoring `parameters.retry_after` (capped at ≤ 30 s).
-* **Completion signaling:** every CLI send/edit/media (excluding `sendChatAction`) touches `state/last_send` (the listener importing `tg.py` must NOT touch `state/last_send`).
-* **Active task tracking (`pending.json`):** store active tasks as `{task_key: start_ts}` in `state/pending.json` (not a single file) so concurrent tasks don't clear each other's typing/nudge state. On successful final CLI send/edit (unless `--keep-typing`), remove that task's key from `pending.json` (or clear matching/stale entries).
-* **Automatic history logging:** `_after()` automatically logs outgoing assistant text/captions (HTML stripped to plain text, with `ts`, `role: "assistant"`, `text`, `thread`, `chat_id`) to `history.jsonl` for CLI replies (skip internal utility messages via a `--no-log` flag). Incoming owner messages are logged automatically by `listener.py`. This eliminates manual history tool calls in workers.
+* `chat_ok(chat)`: returns `True` ONLY if `not isinstance(chat, bool) and int(chat) == OWNER_ID` or `str(chat)` is listed in `state/allowed_chats.json` (written by `listener.py` only when the owner explicitly invokes the bot in that group).
+* **429 flood control:** in CLI mode, retry up to 2× honoring `parameters.retry_after` (clamped `1..30` s) across JSON calls, file uploads, and album uploads.
+* **Completion signaling:** every CLI send/edit/media (excluding `sendChatAction`) atomically updates `state/last_send` (the listener importing `tg.py` must NOT touch `state/last_send`).
+* **Active task tracking (`pending.json`):** store active tasks as `{task_key: start_ts}` in `state/pending.json` so concurrent tasks never clobber each other's typing/nudge state. On successful final CLI send/edit (unless `--keep-typing`), remove only that task's key from `pending.json`.
+* **Automatic history logging:** `_after()` automatically logs outgoing assistant text/captions (HTML stripped to plain text, with `ts`, `role: "assistant"`, `text`, `thread`, `chat_id`, `message_id`) to `history.jsonl` for CLI replies (skip internal utility messages via `--no-log`). Incoming owner messages are logged automatically by `listener.py`.
 
-### 3.3 Exact Telegram limits (constants)
+### 3.3 Exact Telegram limits (enforced in code)
 
-* Message text: **4096** UTF-16 code units *after entity parsing* (use safe cap **3900**). Measure visible length via `len(plain_unescaped.encode("utf-16-le")) // 2`.
+* Message text: **4096** UTF-16 code units *after entity parsing* (use safe cap **3900**). Measure visible length via `len(plain_unescaped.encode("utf-16-le")) // 2` (do not strip inner/boundary spaces when checking chunk fit).
 * Caption: **1024** UTF-16 units.
-* Callback data: **64 bytes** UTF-8.
+* Callback data: **64 bytes** UTF-8 (non-empty).
+* `copy_text`: **1–256** characters (non-empty).
 * Album (`sendMediaGroup`): **10** items max.
-* Bot upload: **50 MB**; download: **20 MB**.
+* Bot upload: **50 MB** (validate file size BEFORE reading into RAM; sanitize multipart filename against CRLF/quotes/traversal); download: **20 MB** (validate `getFile` `file_path` against `..`, leading `/`, and URL schemes; stream-read with hard 20 MB cap + atomic write).
 
 ### 3.4 HTML rendering & fallback
 
-* Always use `parse_mode: HTML` (never Markdown). Supported tags: `<b> <i> <u> <s> <tg-spoiler> <a href="..."> <code> <pre><code class="language-x"> <blockquote> <blockquote expandable>`.
+* Always use `parse_mode: HTML` (never Markdown; never emit `<br>` — Telegram HTML uses `\n`). Supported tags: `<b> <i> <u> <s> <tg-spoiler> <a href="..."> <code> <pre><code class="language-x"> <blockquote> <blockquote expandable>`.
 * If Telegram returns `can't parse entities`, automatically retry as plain text (tags stripped, HTML entities unescaped) and return `"fallback_plain": true` in JSON output.
 
 ### 3.5 Tag-safe long-text splitting (`html_split`)
 
 * Tokenize into HTML tags / paragraph breaks (`\n\n`) / line breaks (`\n`) / whitespace / words.
-* Track open tag stack and accumulated visible UTF-16 length. When the next token exceeds the limit, break at the best earlier point (prefer paragraph break ≥ 45% of limit, then line break ≥ 30%, then whitespace).
-* At each split, **close all open tags in reverse order** at the end of the current chunk and **reopen them with their original attributes** at the start of the next chunk (preserving `<pre><code class="...">` and `<blockquote>`). Never split mid-word unless a single word exceeds the limit.
-* `--long auto` (default): if output requires **> 3 chunks** OR is primarily a long code block, send a concise HTML summary + full content as a cleanly named document (`.md` for prose, `.py`/`.js`/etc. for code). `--long split` and `--long file` override. Caption overflow (> 1024) continues in a reply message.
+* If any single unbroken token exceeds `limit`, split it on character/entity boundaries so HTML entities (`&amp;`, `&#123;`) and UTF-16 surrogate pairs (4-byte emojis) are NEVER split in half.
+* Track open tag stack and accumulated visible UTF-16 length. When the next token exceeds the limit, break at the best earlier point (prefer paragraph break ≥ 45% of limit, then line break ≥ 30%, then whitespace), dropping boundary whitespace cleanly so the next chunk does not begin with stray newlines/spaces.
+* At each split, **close all open tags in reverse order** at the end of the current chunk and **reopen them with their original attributes** at the start of the next chunk (preserving `<pre><code class="...">` and `<blockquote>`).
+* `--long auto` (default): if output requires **> 3 chunks** OR is primarily a long `<pre>` code block, send a concise HTML summary + full content as a cleanly named, traversal-sanitized temp document (`.md` for prose, `.py`/`.js`/etc. inferred from `language-*` for code). `--long split` and `--long file` override. Caption overflow (> 1024) continues in a reply message.
 
 ### 3.6 Animated emoji (optional polish)
 
 * Build an `emoji → custom_emoji_id` map from Telegram's public animated emoji sticker sets via `getStickerSet` and save to `animated_emoji.json`.
-* Wrap matching emoji in HTML as `<tg-emoji emoji-id="ID">😀</tg-emoji>`, skipping `<pre>`, `<code>`, and existing `<tg-emoji>`. Cap at \~90 per message. Disabled when `settings.anim == false` or `TG_NO_ANIM=1`.
+* Wrap matching emoji in HTML as `<tg-emoji emoji-id="ID">😀</tg-emoji>`, skipping `<pre>`, `<code>`, and existing `<tg-emoji>`. Cap at ~90 per message. Disabled when `settings.anim == false` or `TG_NO_ANIM=1`.
 * Never use custom emoji as reactions (`REACTION_INVALID`).
-* **(may vary):** inline button `icon_custom_emoji_id` (move leading emoji from label to icon field if supported).
+* **(may vary):** inline button `icon_custom_emoji_id` (requires Telegram privilege/Fragment eligibility; strip & retry if rejected).
 
 ### 3.7 Inline keyboards (`keyboard(spec)`)
 
-* Accepts rows of button dicts: `{"text", "data"}` (callback), `{"text", "url"}`, `{"text", "copy": "≤256 chars"}` (`copy_text`), `{"text", "inline": "query"}` (`switch_inline_query_current_chat`), plus optional `{"style": "success|danger|primary"}` **(may vary; strip & retry if rejected)**.
-* Enforce `len(data.encode("utf-8")) <= 64` strictly; raise a clear validation error or auto-map via short hash if a helper builds long keys.
+* Accepts rows of button dicts: `{"text", "data"}` (callback), `{"text", "url"}`, `{"text", "copy": "1–256 chars"}` (`copy_text`), `{"text", "inline": "query"}` (`switch_inline_query_current_chat`), plus optional `{"style": "success|danger|primary"}` and `{"icon_custom_emoji_id": "..."}` **(may vary; strip & retry once on 400 rejection)**.
+* Enforce `1 <= len(data.encode("utf-8")) <= 64` strictly; raise `ValidationError` (subclass of `ValueError`).
 * `--buttons '[]'` clears an existing inline keyboard.
 
 ### 3.8 CLI commands to implement
@@ -173,17 +197,17 @@ send --chat ID --text -|TEXT [--html] [--reply-to MSG] [--quote SUBSTR] [--butto
      [--effect celebrate|fire|like|heart] [--long auto|split|file] [--title T] [--file-name N]
      [--summary HTML] [--actions] [--suggest Q1 Q2 Q3] [--rich] [--task SRC] [--thread N]
      [--no-thinking] [--no-timer] [--keep-typing] [--no-log]
-edit (--chat ID --message-id N | --inline-message-id ID) --text - [--html] [--buttons JSON|'[]'] [--no-log]
-phase --text "🔎 …" [--progress 0-100] [--task SRC]    # updates live thinking indicator; sends no message
+edit (--chat ID --message-id N | --inline-message-id ID) --text - [--html] [--buttons JSON|'[]'] [--no-log] [--task SRC]
+phase --text "🔎 …" [--progress 0-100] [--task SRC] [--chat ID]   # updates live thinking indicator; sends no message
 react --chat ID --message-id N --emoji 👌
-photo|video|animation|document --chat ID --path F [--caption HTML] [--spoiler] [--above] [--with-original] [--reply-to MSG] [--thread N]
+photo|video|animation|document --chat ID --path F [--caption HTML] [--spoiler] [--above] [--with-original] [--reply-to MSG] [--thread N] [--task SRC]
 album --chat ID --paths F1 F2 … [--caption HTML] [--reply-to MSG] [--thread N]
-code --chat ID --path F [--lang L] [--title T] [--reply-to MSG] [--thread N]   # short → code block, long → document
+code --chat ID --path F [--lang L] [--title T] [--reply-to MSG] [--thread N]   # short → code block (sanitized lang), long → document
 poll --chat ID --question Q --option A --option B [--quiz N --explanation E] [--multiple]
 approve --chat ID --reply-to MSG --title T --details D --plan P --category C --risk low|medium|high [--ttl 300]
         # NON-BLOCKING: sends approval card, stores pending record in approvals.json with expiry TTL, exits immediately
 check-grant --category C
-secure-link --chat ID --url <https_capture_link> --service NAME --provider SLUG
+secure-link --chat ID --url <https_capture_link> --service NAME --provider SLUG   # strict https + host + no embedded creds
 check-cancel --chat ID --message-id SRC
 history [--thread N] [--last 30]
 topic-create --name N [--emoji E] | topic-rename --thread N --name N [--emoji E]
@@ -196,20 +220,22 @@ get-me | delete-webhook | get-updates (FORBIDDEN while listener is running)
 
 ### 3.9 Delivery mechanics
 
-* **Thinking cleanup (`consume_thinking()`):** before final send/edit, acquire `thinking.lock`, mark the destination task's animation finished, and return any fallback bubble `message_id` to edit in place (always clearing stale keyboards like ⏹). This prevents the animation thread from ever overwriting the final answer.
-* **Typewriter streaming (may vary, requires `sendMessageDraft`):** for single-part private-chat final answers of 60–3600 visible chars (not file/rich/edited bubble), reveal 4 tag-balanced HTML draft frames (20/45/70/90% + `▍` cursor, \~0.25 s apart), then send the real `sendMessage`. Controlled by `settings.stream` and `TG_NO_STREAM=1`. Skip silently if `sendMessageDraft` is unavailable.
+* **Thinking cleanup (`consume_thinking()` + clean finish):** before final send/edit/upload, acquire the per-task bubble lock and `thinking.json.lock`, mark the task's animation `done: true`, clear its `pending.json` entry, and return `(bubble_id, start_ts)`.
+  * Single-chunk text reply: edit `bubble_id` in place (explicitly passing `reply_markup` — or empty `[]` — so the `⏹` button is ALWAYS cleared). If edit fails, delete the bubble and send a normal message.
+  * Multi-chunk text reply, `--long file`, media upload, album upload, or `/cancel`: **delete `bubble_id`** (or clear its `reply_markup` if delete fails) so NO dangling thinking bubble or `⏹` button ever remains!
+* **Typewriter streaming (may vary, requires `sendMessageDraft`):** for single-part private-chat final answers of 60–3600 visible chars (not file/rich/edited bubble), reveal 4 tag-balanced HTML draft frames (20/45/70/90% + `▍` cursor, ~0.25 s apart), then send the real `sendMessage`. Controlled by `settings.stream` and `TG_NO_STREAM=1`. Skip silently if `sendMessageDraft` is unavailable.
 * **Elapsed timer footer:** if ≥ 45 s elapsed since task start and `settings.timer` is true (unless `--no-timer`), append `✅ Done · ⏱ <duration>` (localized).
 * **Message effects:** map `celebrate`/`fire`/`like`/`heart` to Telegram `message_effect_id` (private chat only); retry without effect if rejected.
 * **Link previews:** `link_preview_options` (`is_disabled`, `url`, `prefer_small_media`/`prefer_large_media`, `show_above_text`).
 * **Quotes:** `reply_parameters: {message_id, quote, allow_sending_without_reply: true}`.
-* **Answer actions (`--actions`, requires `--reply-to SRC`):** row `🔄 Again | ✂️ Shorter | 📖 More detail | 📄 As file` (`act:regen|short|long|file:<src>`), plus `⭐ Save` (`save:0`), and `🌐 Translate` (`act:tr:<src>`) when answer language differs from `<USER_LANGUAGE>`.
-* **Follow-up suggestions (`--suggest`):** 2–3 short questions as buttons `sug:<id>`, stored in `state/suggestions.json` (7-day TTL).
-* **Rich messages (`--rich`, may vary):** probe whether Telegram supports `sendRichMessage`. If supported, use it (auto-RTL for RTL languages); otherwise use built-in `rich_to_basic()` fallback (tables → `<pre>`, checklists → ☑️/⬜️, `<details>` → `<blockquote expandable>`).
-* **Media uploads:** send appropriate `sendChatAction` (`upload_photo`/`upload_video`/`upload_document`). For video, probe `width`/`height`/`duration` via `ffprobe`, set `supports_streaming: true`, generate thumbnail via `ffmpeg` if available. `--with-original` sends compressed preview + uncompressed document. Log sent files to `sent_files.jsonl` (enables `/files` resend by `file_id`).
+* **Answer actions (`--actions`, requires `--reply-to SRC`):** row `🔄 Again | ✂️ Shorter | 📖 More detail | 📄 As file` (`act:regen|short|long|file:<src>`), plus `⭐ Save` (`save:0`), and optional `🌐 Translate` (`act:tr:<src>`) when answer language differs from `<USER_LANGUAGE>`.
+* **Follow-up suggestions (`--suggest`):** 2–3 short questions as buttons `sug:<id>` (collision-free random hex IDs), stored atomically in `state/suggestions.json` (7-day TTL).
+* **Rich messages (`--rich`, may vary):** probe whether Telegram supports `sendRichMessage`. If supported and structured renderer is available, use it (auto-RTL for RTL languages); otherwise use built-in `rich_to_basic()` fallback (tables → `<pre>`, checklists → ☑️/⬜️, `<details>` → `<blockquote expandable>`).
+* **Media uploads:** send appropriate `sendChatAction` (`upload_photo`/`upload_video`/`upload_document`). For video, probe `width`/`height`/`duration` via `shutil.which("ffprobe")` (list args, no shell, 15 s timeout), set `supports_streaming: true`, generate thumbnail via `ffmpeg` if available. `--with-original` sends compressed preview + uncompressed document. Log sent files to `sent_files.jsonl` (enables `/files` resend by `file_id`).
 * **Cancellation gate:** before sending/editing/uploading, check `state/cancel.json` for `f"{chat_id}:{task_id}"`; if cancelled, refuse send and print `{"ok": false, "cancelled": true}`.
 * **Private-chat topics (may vary):** resolve `message_thread_id` from `--thread`, `TG_THREAD`, or lookup in `threads.jsonl` (strictly for `OWNER_ID` private chat). Never inject private thread IDs into edits or group chats. If Telegram returns `"message thread not found"`, retry once in the main chat. `--thread 0` forces main chat.
-* **Quiet hours:** when `settings.quiet` is enabled and current time in `<TIMEZONE>` falls within `quiet_from`..`quiet_to` (supports overnight ranges like `23:00`–`07:30`), inject `disable_notification: true` on owner sends. Reminders always ring normally.
-* **Settings defaults (`state/settings.json`):** `{"length":"normal","anim":true,"actions":true,"effects":true,"suggest":true,"timer":true,"stream":true,"quiet":false,"quiet_from":"23:00","quiet_to":"07:30","timezone":"<TIMEZONE>","auto_topic":false,"voice_lock":<VOICE_LOCK>}` `tg.py` automatically strips animations, effects, actions, or suggestions when their corresponding setting is `false`.
+* **Quiet hours:** when `settings.quiet` is enabled and current time in `<TIMEZONE>` falls within `[quiet_from, quiet_to)` (supports overnight ranges like `23:00`–`07:30`; equal bounds `quiet_from == quiet_to` returns `False`), inject `disable_notification: true` on owner sends ONLY when `disable_notification` was not explicitly set. Reminders MUST pass `disable_notification: false` so they always ring normally.
+* **Settings defaults (`state/settings.json`):** `{"length":"normal","anim":true,"actions":true,"effects":true,"suggest":true,"timer":true,"stream":true,"quiet":false,"quiet_from":"23:00","quiet_to":"07:30","timezone":"<TIMEZONE>","auto_topic":false,"voice_lock":<VOICE_LOCK>}`. `tg.py` automatically strips animations, effects, actions, or suggestions when their corresponding setting is `false`.
 
 ---
 
@@ -218,9 +244,6 @@ get-me | delete-webhook | get-updates (FORBIDDEN while listener is running)
 ### 4.1 Main loop
 
 ```python
-import os
-OWNER = <OWNER_ID>
-STATE = os.path.expanduser("~/hooks/state/telegram")
 ALLOWED_UPDATES = [
     "message", "edited_message", "callback_query", "inline_query",
     "chosen_inline_result", "message_reaction", "stopped_message_generation",
@@ -229,37 +252,36 @@ ALLOWED_UPDATES = [
 def main():
     notice_due = wake_check()  # §4.9
     touch(LOOP_HB)
+    register_signal_handlers(SIGINT, SIGTERM)  # flush buffered albums on graceful exit
     Thread(target=_health, daemon=True).start()   # §4.8
     Thread(target=_thinker, daemon=True).start()  # §4.5
     sd_notify("READY=1")
     tg.call("deleteWebhook", {"drop_pending_updates": False})
-    while True:
+    while not stop_event.is_set():
         touch(LOOP_HB)
+        current_offset = read_offset()
         payload = {
-            "timeout": 0 if notice_due else (1 if ALBUMS else 50),
+            "timeout": 0 if notice_due else (1 if albums.has_pending else 50),
             "allowed_updates": ALLOWED_UPDATES,
-            "offset": read_offset(),
+            "offset": current_offset,
         }
-        resp = tg.call("getUpdates", payload, timeout=65)  # exponential backoff on error; 30 s on 401
+        resp = tg.call("getUpdates", payload, timeout=65)
+        # Error handling: 401 -> sleep 30 s; 409 Conflict -> log duplicate consumer & sleep 5 s;
+        # 429 -> honor retry_after (capped <= 30 s); 5xx/network -> exponential backoff up to 30 s.
         updates = resp.get("result") or []
         if notice_due:
             ...  # send "🟢 I'm awake" ONLY if no owner update arrived in this poll
         items = []
         for u in updates:
+            if current_offset > 0 and u["update_id"] < current_offset:
+                continue  # defensive dedup against replay
             items += dispatch(u)  # HARD owner-only filter first (§4.2)
-        items = album_collect(items, time.time())  # §4.6
-        mark_concurrent(items)
+        items = albums.collect(items, time.time())  # §4.6
         if items:
-            for it in items:
-                it["prefs"] = settings_subset()
             # QUEUE FIRST under inbox.lock so the hook wakes a worker in < 0.3 s
-            tg.append_jsonl_locked(INBOX, items, lock_path=INBOX_LOCK)
-            record_pending(items)
-            log_user_history(items)
-            # Off the wake path (background threads / inline in SYNC_BG tests):
-            # 👀 reaction, start thinking animation, typing indicator
+            queue_items(items)  # inbox append -> pending.json -> history.jsonl -> async feedback
         if updates:
-            write_offset(max(u["update_id"] for u in updates) + 1)  # atomic tmp + os.replace
+            write_offset(max(u["update_id"] for u in updates) + 1)  # locked atomic tmp + fsync + os.replace
 ```
 
 **Single-consumer rule:** NEVER run a second `getUpdates` consumer (Telegram returns `409 Conflict` and updates split unpredictably). Workers must never call `get-updates`.
@@ -267,34 +289,38 @@ def main():
 ### 4.2 HARD Owner-Only Firewall (runs BEFORE every other handler)
 
 ```python
-def sender_id(u: dict):
+def extract_sender(u: dict):
     for k in ("message", "callback_query", "inline_query", "chosen_inline_result", "edited_message"):
-        if u.get(k):
-            return (u[k].get("from") or {}).get("id"), k
-    if u.get("message_reaction"):  # reactions use `user`, not `from`
-        return (u["message_reaction"].get("user") or {}).get("id"), "message_reaction"
-    if u.get("stopped_message_generation"):  # draft stop only exposes chat
+        if isinstance(u.get(k), dict):
+            sid = (u[k].get("from") or {}).get("id")
+            return (sid if isinstance(sid, int) and not isinstance(sid, bool) else None), k
+    if isinstance(u.get("message_reaction"), dict):  # reactions use `user`, not `from`
+        sid = (u["message_reaction"].get("user") or {}).get("id")
+        return (sid if isinstance(sid, int) and not isinstance(sid, bool) else None), "message_reaction"
+    if isinstance(u.get("stopped_message_generation"), dict):  # draft stop only exposes chat
         c = u["stopped_message_generation"].get("chat") or {}
-        return (c.get("id") if c.get("type") in (None, "private") else None), "stopped_message_generation"
-    return None, None  # channel posts / unknown types → unsupported
+        cid = c.get("id")
+        ok = isinstance(cid, int) and not isinstance(cid, bool) and c.get("type") in (None, "private")
+        return (cid if ok else None), "stopped_message_generation"
+    return None, None  # channel_post, edited_channel_post, business_message, chat_member, unknown → unsupported
 
 def dispatch(u: dict):
-    sid, kind = sender_id(u)
-    if sid != OWNER:
-        drop(u, "not_owner" if sid else "unsupported")  # log IDs ONLY — NEVER content
+    sid, kind = extract_sender(u)
+    if not (isinstance(sid, int) and not isinstance(sid, bool) and sid == OWNER):
+        drop(u, "not_owner" if sid is not None else "unsupported", sid, chat_id)  # IDs ONLY — NEVER content
         return []
     ...
 ```
 
-For any non-owner: **ZERO** API calls (no reaction, no typing, no reply, no `answerCallbackQuery`, no `answerInlineQuery`), **ZERO** items queued, **ZERO** workers woken. `dropped.log` logs strictly `{ts, update_id, reason, from_id, chat_id}`—never message content. Channel posts are always dropped.
+For any non-owner: **ZERO** API calls (no reaction, no typing, no reply, no `answerCallbackQuery`, no `answerInlineQuery`), **ZERO** items queued, **ZERO** workers woken. `dropped.log` logs strictly `{ts, update_id, reason, from_id, chat_id}`—never message content. Channel posts and unknown update types are always dropped.
 
 ### 4.3 Owner update routing
 
-* **Private message (text/media):** item `{type: null, message_id, chat_id, text, photo_file_id?, document?, reply_to_text?, quoted_part?, forwarded_from?, location?, venue?, contact?, poll?, sticker_emoji?, video?, animation_file_id?, message_thread_id?, thinking: "draft"}`.
-* **Group / Supergroup:** accept ONLY if `sid == OWNER` **AND** the message explicitly `@mentions` `<YOUR_BOT>`, calls `/cmd@<YOUR_BOT>`, or replies directly to one of the bot's own messages (verify via entities / `reply_to_message.from.id == BOT_ID`, so even if the bot is made admin it won't react to unrelated group messages). Queue as `type: "group"` with `chat_id`, `group_title`, and record `chat_id` in `allowed_chats.json`; thinking uses a reply bubble.
+* **Private message (text/media):** item `{type: null, message_id, chat_id, text, photo_file_id?, document?, reply_to_text?, quoted_part?, forwarded_from?, location?, venue?, contact?, poll?, sticker_emoji?, video?, animation_file_id?, message_thread_id?, thinking: "draft"|"bubble"}`. Record `threads.jsonl` when `message_thread_id` is present in private chat.
+* **Group / Supergroup:** accept ONLY if `sid == OWNER` **AND** the message explicitly `@mentions` `<YOUR_BOT>` (case-insensitive word-boundary match OR `entities`/`caption_entities` `mention`/`bot_command`, so `@<YOUR_BOT>_fake` is NOT matched), or replies directly to one of the bot's own messages (`reply_to_message.from.id == BOT_ID`). Queue as `type: "group"` with `chat_id`, `group_title`, and record `chat_id` atomically in `allowed_chats.json`; thinking uses a reply bubble.
 * **Inline mode (`@<YOUR_BOT> query`):** answer owner's `inline_query` immediately (`cache_time: 0`, `is_personal: true`) with article options (`🧠 Ask`, `🌐 Translate`, `✍️ Rewrite`, `🔎 Search`) whose content is a thinking placeholder + minimal inline keyboard (required so Telegram includes `inline_message_id` in `chosen_inline_result`). On `chosen_inline_result`, queue `type: "inline"` (`inline_message_id`, `inline_kind`, `inline_task`).
-* **Callback button tap:** immediately call `answerCallbackQuery` ("✓ label"), mark the selected button on one-shot menus (never modify persistent rows: actions, files, stop, suggestions, settings), then handle locally (§4.7) or queue `type: "button"`.
-* **Edited message:** queue `type: "edit"` (owner corrected their message → re-answer).
+* **Callback button tap:** immediately call `answerCallbackQuery` ("✓ label"), mark the selected button on one-shot menus while preserving ALL button types (`callback_data`, `url`, `copy_text`, `switch_inline_query_current_chat`) intact (never rewrite non-callback buttons into dummy URLs, and never modify persistent rows: actions, files, stop, suggestions, settings, approvals, reminders, undo, photo menu, mode prompt), then handle locally (§4.7) or queue `type: "button"`. Validate all parsed indices/IDs so malformed or stale callback data NEVER throws an unhandled exception.
+* **Edited message:** run secret guard (§4.4) first; if in a group, require explicit group invocation; otherwise queue `type: "edit"`.
 * **Reaction on bot message:** log to `history.jsonl`; `👎` triggers an instant local offer (`🔄 Try again` / `📖 More detail`), waking no worker.
 * **Native draft stop (`stopped_message_generation`):** trigger stop/cancel flow (§4.10).
 * **Topic service messages** (created/edited/closed): record metadata in `topics.jsonl`, never queue.
@@ -303,34 +329,39 @@ For any non-owner: **ZERO** API calls (no reaction, no typing, no reply, no `ans
 
 ```python
 SECRET_RE = re.compile(
-    r"(\b\d{8,12}:[A-Za-z0-9_-]{30,}\b"
-    r"|\bsk-[A-Za-z0-9_-]{20,}"
+    r"("
+    r"(?<![A-Za-z0-9_-])\d{6,15}:[A-Za-z0-9_-]{30,}(?![A-Za-z0-9_-])"  # note: no trailing \b (tokens can end in '-')
+    r"|\b(?:sk|rk)-(?:proj-|ant-|live_|test_)?[A-Za-z0-9_-]{20,}"
+    r"|\b(?:sk|rk)_live_[A-Za-z0-9]{16,}"
     r"|\bgh[pousr]_[A-Za-z0-9]{30,}|\bgithub_pat_[A-Za-z0-9_]{30,}"
     r"|\bglpat-[A-Za-z0-9_-]{20,}|\bhf_[A-Za-z0-9]{20,}"
-    r"|\bAKIA[0-9A-Z]{16}\b|\bxox[abprs]-[A-Za-z0-9-]{10,}|\bAIza[A-Za-z0-9_-]{30,}"
-    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----"
-    r"|(?i:(?:password|passwd|pass|رمز\s*عبور|رمز|پسورد)\s*[:=]\s*\S{4,}))"
+    r"|\b(?:AKIA|ASIA)[0-9A-Z]{16}\b|\bxox[abprs]-[A-Za-z0-9-]{10,}|\bAIza[A-Za-z0-9_-]{30,}"
+    r"|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"
+    r"|(?i:(?:password|passwd|pass|api[_-]?key|secret|token|"
+    r"رمز[\s\u200c]*عبور|کلمه[\s\u200c]*عبور|گذرواژه|رمز|پسورد|توکن)\s*[:=：]\s*\S{4,})"
+    r")"
 )
 ```
 
 *(Add any additional localized "password" keywords matching `<USER_LANGUAGE>`.)*
 
-* If an owner message matches `SECRET_RE`: immediately call `deleteMessage` (if deletion fails, tell the user to delete it manually), warn the user ("Deleted — secrets must only be entered via the secure form"), and queue ONLY a redacted stub (`[REDACTED-SECRET]`) instructing the worker to launch the appropriate secure-entry flow. Never store or log the raw secret anywhere.
+* Scan **BOTH `text` AND `caption`** on **BOTH `message` AND `edited_message`** BEFORE queueing or history logging.
+* If matched: immediately call `deleteMessage` (if deletion fails, tell the user to delete it manually), warn the user ("Deleted — secrets must only be entered via the secure form"), and queue ONLY a redacted stub (`[REDACTED-SECRET]`) instructing the worker to launch the appropriate secure-entry flow. Never store or log the raw secret anywhere.
 * **Voice lock:** when `settings.voice_lock` is `true`, any `voice`, `audio`, or `video_note` from the owner gets an instant local reply ("🔒 Voice input is off — please type") and is NOT queued. Can only be changed when the owner explicitly asks.
 
 ### 4.5 Thinking animation (`_thinker` thread)
 
-* Synchronized via `state/thinking.json` + `thinking.lock` (shared with `tg.py consume_thinking()`).
-* **Private chat (may vary):** if `sendMessageDraft` is supported, stream draft (`draft_id = message_id`, `can_stop: true`) refreshed every \~1.6 s (drafts expire after \~30 s without refresh). **Fallback:** send a silent reply bubble with `⏹ Stop` and edit every \~3.5 s.
-* **Group:** silent reply bubble with `⏹ Stop` button (`style: danger` if supported), edited every \~3.5 s. **Inline:** edit the inline message every \~2.5 s.
+* Synchronized via `state/thinking.json` (`thinking.json.lock`) + per-bubble lock (`bubble_<chat>_<msg>.lock`) shared with `tg.py consume_thinking()` so `_thinker` can NEVER overwrite a final answer mid-edit.
+* **Private chat (may vary):** if `sendMessageDraft` is supported, stream draft (`draft_id = message_id`, `can_stop: true`) refreshed every ~1.6 s (drafts expire after ~30 s without refresh). **Fallback:** send a silent reply bubble with `⏹ Stop` and edit every ~3.5 s.
+* **Group:** silent reply bubble with `⏹ Stop` button (`style: danger` if supported), edited every ~3.5 s. **Inline:** edit the inline message every ~2.5 s.
 * Elapsed phases (localized): `🧠 Thinking` → (7 s) `🔎 Checking` → (20 s) `✍️ Writing` → (60 s) `⚙️ Still working` with cycling dots; `tg.py phase --text` overrides label and `--progress N` renders `▰▰▰▱▱ 60%`.
-* Stops automatically when `consume_thinking()` marks it done, when `last_send` is newer than task start, or after **10 min** timeout (update bubble to a neutral note: "Still working — I'll send the result when ready" and remove ⏹). Respect `429 retry_after`.
+* Stops automatically when `consume_thinking()` marks it done, when `last_send` is newer than task start, or after **10 min** timeout (update bubble to a neutral note: "Still working — I'll send the result when ready" and explicitly clear `reply_markup: []`). Respect `429 retry_after` per bubble.
 * Never show thinking animations for zero-token commands, button confirmations, approvals, or locked voice.
 
 ### 4.6 Albums & concurrency
 
-* Buffer messages sharing a `media_group_id` for **1.2 s** (dropping poll timeout to `1` s while buffering), then emit ONE combined item with `photos` / `documents` / `videos` arrays.
-* If `pending.json` already contains an active fresh task (< 600 s), tag newly queued items with `concurrent: true`, `active_task_id`, and `active_task_text` so the worker knows whether to treat it as a correction/follow-up or an independent task.
+* Buffer messages sharing a `media_group_id` for **1.2 s** (dropping poll timeout to `1` s while buffering), then emit ONE combined item with `photos` / `documents` / `videos` arrays. Flush pending albums on graceful shutdown (`SIGTERM`/`SIGINT`).
+* If `pending.json` already contains an active fresh task (< 600 s), tag newly queued items with `concurrent: true`, `active_task_id`, and `active_task_text` (looked up from recent `history.jsonl`) so the worker knows whether to treat it as a correction/follow-up or an independent task.
 
 ### 4.7 Instant zero-token commands & local features (no worker woken)
 
@@ -338,7 +369,7 @@ SECRET_RE = re.compile(
 | --- | --- |
 | `/menu`, `/help`, `/status` | Interactive mode menu; concise help; bridge status |
 | `/new` | Inserts a new-conversation marker in `history.jsonl` (for current topic) + clears session approval grants |
-| `/image`, `/video`, `/code`, `/search` | With args → queue immediately with `mode`. Without args → send prompt message with `❌ Cancel`; next message runs in that mode and edits prompt closed. **Never use ForceReply.** Auto-close unanswered prompts after 10 min |
+| `/image`, `/video`, `/code`, `/search` | With args → queue immediately with `mode`. Without args → send prompt message with `❌ Cancel`; next message runs in that mode and edits prompt closed (clearing keyboard). **Never use ForceReply.** Auto-close unanswered prompts after 10 min in `_health` |
 | `/cancel`, `⏹` | Cooperative stop flow (§4.10) |
 | `/retry` | Queues `action: "regen"` for the previous request |
 | `/files` | Lists recently sent files from `sent_files.jsonl` with instant resend buttons (`file:<i>`) |
@@ -347,39 +378,40 @@ SECRET_RE = re.compile(
 | `/topic [name]` | Create private-chat topic with meaningful title (never "New Chat"); falls back gracefully if topics disabled |
 | `/export` | Exports current topic's `history.jsonl` as a clean, standalone HTML file (light/dark mode, RTL-aware) |
 | `/find <query>` | Searches `history.jsonl` (normalizing letter variants like ی/ي and ک/ك for Persian/Arabic), returns ≤ 8 hits with jump buttons |
-| `⭐` (`save:0`), `/saved`, `/bookmark` | Bookmark answers (max 100), resend via `copyMessage`, delete |
+| `⭐` (`save:0`), `/saved`, `/bookmark` | Bookmark answers with **stable IDs** (max 100 — do not index `saved[-10:]` by slice position), resend via `copyMessage`, delete |
 | `/save name \| text`, `/prompts` | Saved prompt templates; tap queues normal request with `template` |
-| `/undo` | Confirmation card → deletes last assistant answer group and marks undo in `history.jsonl` |
-| Photo without caption | Quick menu: `📝 Describe` / `🔤 OCR` / `🎨 Edit` / `✨ Similar`; text sent within 10 min attaches to that photo |
+| `/undo` | Confirmation card → clears card keyboard, deletes last assistant answer, and marks undo in `history.jsonl` |
+| Photo without caption (single, non-album) | Quick menu: `📝 Describe` / `🔤 OCR` / `🎨 Edit` / `✨ Similar`; text sent within 10 min attaches to that photo and clears the menu keyboard |
 | `/later`, `/remind`, `/reminders` | Local reminder system (§4.11) |
 | `/summary`, `/recap` | Queued to worker with `mode: summary\|recap` |
 | `/panel` | Status card + quick action buttons |
-| `/diag` | Live health diagnostics: uptime, PID, heartbeats, last hook wake, inbox queue, active tasks, animations, latency, topics, strangers dropped (24 h), last error + `🔄 Refresh` |
+| `/diag` | Live health diagnostics: uptime, PID, heartbeats, inbox queue, active tasks, strangers dropped (24 h), scrubbed last error + `🔄 Refresh` |
 | `/test` | Runs live self-test (§9.2) |
 | `👎` reaction | Instant offer `🔄 Again` / `📖 More detail` |
-| Unknown / stale callback data | Polite localized notice — **every button ever shown must answer cleanly** |
+| Unknown / malformed / stale callback data | Polite localized notice — **every button ever shown must answer cleanly** |
 
 ### 4.8 Health & maintenance thread (`_health`, every 3 s)
 
 ```python
 def _health():
-    while True:
+    while not stop_event.is_set():
         now = time.time()
         if now - mtime(LOOP_HB) < 90:
             sd_notify("WATCHDOG=1")  # only while poll loop is genuinely alive
             write_atomic(HEARTBEAT, str(int(now)))
-        expire_approvals(now)
-        reminders_tick(now)
-        permission_nudge(now)
+        expire_approvals(now)        # atomic filter inside locked_json_update
+        expire_mode_prompts(now)     # auto-close unanswered prompts > 10 min
+        reminders_tick(now)          # atomic per-item update, disable_notification=False
+        permission_nudge(now)        # atomic nudged.json update
         if now - last_rotate > 600:
             rotate_state(now)
         if has_fresh_pending(now, max_age=600) and now - last_typing >= 4:
             send_typing_for_active()
-        time.sleep(3)
+        stop_event.wait(3)
 ```
 
-* **Permission nudge:** if an active task in `pending.json` is 60–900 s old and `last_send` is older than its start time, send ONE notice: "Still working — if Muse showed an 'Allow' card, please approve it in the Muse app." Track in `nudged` so it never repeats for the same task.
-* **Log & state rotation (every 10 min):** cap `history.jsonl` (\~4000 lines), `inbox.archive.jsonl` (\~3000), `sent_msgs.jsonl` (\~3000), `progress.jsonl` (\~400), `dropped.log` (\~2000), `threads.jsonl` (\~6000), `sent_files.jsonl` (\~500) using 1.2× hysteresis; gzip-append trimmed `history`/`archive` lines to `.old.gz`. Acquire appropriate locks before trimming. Delete `exports/` > 7 days and `/tmp/tg_*` > 24 h.
+* **Permission nudge:** if an active task in `pending.json` is 60–900 s old and `last_send` is older than its start time, send ONE notice: "Still working — if Muse showed an 'Allow' card, please approve it in the Muse app." Track atomically in `nudged.json` (max 100) so it never repeats for the same task.
+* **Log & state rotation (every 10 min):** acquire each file's `<path>.lock` **BEFORE reading**, cap `history.jsonl` (~4000 lines), `inbox.archive.jsonl` (~3000), `sent_msgs.jsonl` (~3000), `progress.jsonl` (~400), `dropped.log` (~2000), `threads.jsonl` (~6000), `sent_files.jsonl` (~500) using 1.2× hysteresis; gzip-append trimmed `history.jsonl` and `inbox.archive.jsonl` lines to `.old.gz`; write trimmed output atomically (`tmp` + `fsync` + `os.replace`). Prune expired entries in `cancel.json`, `suggestions.json`, `photo_menu.json`, `done` entries in `thinking.json`, and stale `pending.json` (> 1 h). Delete `exports/` > 7 days and `<tmp>/tg_*` > 24 h.
 
 ### 4.9 Sleep / wake detection (`wake_check()` on startup)
 
@@ -393,7 +425,7 @@ Inspect `loop.heartbeat` mtime (NOT `listener.heartbeat`, which `ensure-listener
 
 ### 4.10 Cooperative stop / continue / clean finish
 
-* On ⏹ (`stopped_message_generation`, button `stop:<key>`, or `/cancel`): record `<key>` in `cancel.json` (1 h TTL), stop its thinking animation, and:
+* On ⏹ (`stopped_message_generation`, button `stop:<key>`, or `/cancel`): record `<key>` in `cancel.json` (1 h TTL), consume thinking **and delete/clear its thinking bubble** (clean finish!), clear `pending.json`, and:
   * If task was **still active** → send `"⏹ Stopped — task was unfinished"` with `▶️ Continue` (`act:cont:<src>`) and `🔄 From scratch` (`act:regen:<src>`).
   * If task had **already finished** → send `"✅ That task had already completed"` (never falsely claim it was cut short).
 * `▶️ Continue` queues `action: "cont"` carrying `progress` entries logged to `progress.jsonl` → worker resumes from the last completed milestone without restarting.
@@ -401,52 +433,68 @@ Inspect `loop.heartbeat` mtime (NOT `listener.heartbeat`, which `ensure-listener
 
 ### 4.11 Reminders (zero tokens)
 
-* `parse_when()` parses relative & absolute times in `<TIMEZONE>` (`10m`, `1h30m`, `18:30`, `tomorrow 9`, `in 5 min`, plus `<USER_LANGUAGE>` equivalents such as Persian `۱۰ دقیقه`, `فردا ساعت ۹`, `ساعت ۱۸:۳۰`).
-* Supports `/later <when> <text>` or replying to any message with just a time.
-* Stored in `state/reminders.json` (locked). `reminders_tick()` delivers ⏰ with `✅ Done` and `⏰ +10 min`; if delivered > 5 min late, adds a short note that Muse was asleep. Retries transient send failures after 30 s. `/reminders` lists pending reminders with ❌ delete buttons.
+* `parse_when()` parses relative & absolute times in `<TIMEZONE>` (`10m`, `in 5 min`, `1h30m`, `18:30`, `tomorrow 9`, `9:30pm`, plus `<USER_LANGUAGE>` equivalents such as Persian `۱۰ دقیقه`, `۲ ساعت و ۱۵ دقیقه`, `فردا ساعت ۹`, `ساعت ۱۸:۳۰`):
+  * Preserve original casing of the reminder text.
+  * Validate `0 <= hour <= 23` and `0 <= minute <= 59` (never raise `ValueError` on invalid input like `25:99`).
+  * Require explicit `m`/`min` on compound `1h30m` so `"1h 30 pushups"` does not consume `"30"` as minutes.
+  * For bare reply-to-message shortcuts, disallow plain ambiguous single integers (e.g., replying `"5"` should not create a 05:00 reminder; require `:`, `m`/`h`, `am`/`pm`, `tomorrow`/`فردا`, or `ساعت`).
+* Stored in `state/reminders.json` with collision-free random IDs. `reminders_tick()` delivers ⏰ with **`disable_notification: false`** (overrides quiet hours!), `✅ Done` and `⏰ +10 min` buttons; if delivered > 5 min late, adds a short note that Muse was asleep. Updates each reminder atomically by ID so concurrent adds are never clobbered. Retries transient send failures after 30 s. Tapping `done`/`snz`/`del`/`close` edits the reminder message and clears its buttons cleanly.
 
 ---
 
 ## 5. Step 4 — `bin/ensure-listener.sh` (Watchdog / Starter)
 
-Before writing this script, verify whether `systemctl` (system bus) or `systemctl --user` (user bus) works in the VM. Prefer `systemd-run` with watchdog; if systemd is unavailable in the VM, use an equivalent pidfile/flock supervisor and document it in `CONNECTOR.md`.
+Before writing this script, verify whether `systemctl` (system bus) or `systemctl --user` (user bus) works in the VM (auto-detect in the script). Prefer `systemd-run` with watchdog; if systemd is unavailable, use an equivalent pidfile/flock supervisor and document it in `CONNECTOR.md`.
 
-Inspect the runtime environment variable names (**names ONLY via `env | cut -d= -f1` — NEVER print or log values!**) to include any credential-daemon/socket/CA variables needed by `dynamic_credentials.py` in place of `<RUNTIME_CREDENTIAL_VARS>`:
+Inspect the runtime environment variable names (**names ONLY via `env | cut -d= -f1` — NEVER print or log values!**) to include any credential-daemon/socket/CA variables needed by `dynamic_credentials.py` in place of `<RUNTIME_CREDENTIAL_VARS>`. Always pass `--setenv="HOME=$HOME"` (required on system bus so `~` resolves correctly).
 
 ```bash
 #!/usr/bin/env bash
 set -euo pipefail
 UNIT="telegram-listener"
-STATE="$HOME/hooks/state/telegram"
+STATE="${TG_STATE:-$HOME/hooks/state/telegram}"
 HB="$STATE/listener.heartbeat"
-BIN="$HOME/workspace/custom-connectors/custom.telegram-bot/bin/listener.py"
+BIN="${TG_LISTENER_BIN:-$HOME/workspace/custom-connectors/custom.telegram-bot/bin/listener.py}"
+PYTHON_BIN="${TG_PYTHON:-/usr/bin/python3}"
 mkdir -p "$STATE"
+chmod 700 "$STATE" 2>/dev/null || true
 
-# Use `systemctl --user` / `systemd-run --user` if system bus is not accessible
-if systemctl is-active --quiet "$UNIT"; then
+SYSTEMCTL=(systemctl)
+SYSTEMD_RUN=(systemd-run)
+if ! systemctl status >/dev/null 2>&1 && systemctl --user status >/dev/null 2>&1; then
+  SYSTEMCTL=(systemctl --user)
+  SYSTEMD_RUN=(systemd-run --user)
+fi
+
+if "${SYSTEMCTL[@]}" is-active --quiet "$UNIT"; then
   now=$(date +%s)
   hb=$(cat "$HB" 2>/dev/null || echo 0)
+  [[ "$hb" =~ ^[0-9]+$ ]] || hb=0
   if [ $((now - hb)) -lt 45 ]; then exit 0; fi   # healthy
-  systemctl stop "$UNIT" || true                 # hung → restart
+  "${SYSTEMCTL[@]}" stop "$UNIT" || true         # hung → restart
 fi
-systemctl reset-failed "$UNIT" >/dev/null 2>&1 || true
+"${SYSTEMCTL[@]}" reset-failed "$UNIT" >/dev/null 2>&1 || true
 
-envargs=()
-# Pass network/proxy/CA/credential-daemon env vars BY NAME ONLY (values stay in memory, never on disk)
+# Pass HOME and network/proxy/CA/credential-daemon env vars BY NAME ONLY (never on disk)
+envargs=(--setenv="HOME=$HOME")
 for v in no_proxy NO_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY all_proxy ALL_PROXY \
          SSL_CERT_FILE REQUESTS_CA_BUNDLE CURL_CA_BUNDLE <RUNTIME_CREDENTIAL_VARS>; do
   [ -n "${!v:-}" ] && envargs+=(--setenv="$v")
 done
 
-date +%s > "$HB"
-systemd-run --quiet --unit="$UNIT" --collect \
+tmp_hb="$HB.tmp.$$"
+date +%s > "$tmp_hb"
+chmod 600 "$tmp_hb" 2>/dev/null || true
+mv -f "$tmp_hb" "$HB"
+
+"${SYSTEMD_RUN[@]}" --quiet --unit="$UNIT" --collect \
   -p Restart=always -p RestartSec=1 -p WatchdogSec=30 -p NotifyAccess=main -p StartLimitIntervalSec=0 \
   -p KillMode=control-group -p TimeoutStopSec=10 -p MemoryMax=200M -p WorkingDirectory="$HOME" \
-  "${envargs[@]}" /usr/bin/python3 -u "$BIN"
+  "${envargs[@]}" "$PYTHON_BIN" -u "$BIN"
 echo started
 ```
 
-Verify `kill -9` auto-restarts in \~1 s and a hung loop restarts via watchdog in \~30 s.
+Verify `bash -n bin/ensure-listener.sh`, `kill -9` auto-restarts in ~1 s, and a hung loop restarts via watchdog in ~30 s.
 
 ---
 
@@ -456,7 +504,7 @@ Read `~/docs/scheduling-and-watching.md` first, then create the hook via `hooks_
 
 * **id:** `telegram-inbox`
 * **script:** `~/hooks/scripts/telegram-inbox.sh`
-* **poll interval:** `5` s (minimum)
+* **poll interval:** `5` s (minimum; `drain.lock` intentionally causes overlapping 5 s ticks to exit silently while the active runner watches `inbox.jsonl` for 38 s)
 * **script timeout:** `45` s
 * **delivery:** dedicated Muse side chat (e.g., `"Telegram bridge"`)
 * **prompt:** the worker prompt from §7 (with placeholders filled and UI strings localized)
@@ -466,15 +514,18 @@ Read `~/docs/scheduling-and-watching.md` first, then create the hook via `hooks_
 set -euo pipefail
 source "${HATCH_HOOK_RUNTIME:?HATCH_HOOK_RUNTIME not set}"  # verify exact var/helpers in scheduling-and-watching.md
 
-STATE="$HOME/hooks/state/telegram"
-BIN="$HOME/workspace/custom-connectors/custom.telegram-bot/bin"
+STATE="${TG_STATE:-$HOME/hooks/state/telegram}"
+BIN="${TG_BIN_DIR:-$HOME/workspace/custom-connectors/custom.telegram-bot/bin}"
 INBOX="$STATE/inbox.jsonl"
+ARCHIVE="$STATE/inbox.archive.jsonl"
 mkdir -p "$STATE"
+chmod 700 "$STATE" 2>/dev/null || true
 
 exec 9>"$STATE/drain.lock"
 flock -n 9 || silent "previous run still active"
 
-# Recover any orphaned processing files from a previously killed hook run
+# Safe orphan recovery: drain.lock guarantees no other hook instance is running,
+# so any inbox.processing.* file is from a previously killed hook run.
 shopt -s nullglob
 orphans=("$STATE"/inbox.processing.*)
 if [ ${#orphans[@]} -gt 0 ]; then
@@ -490,7 +541,7 @@ if [ "${HATCH_HOOK_DRY_RUN:-0}" != "1" ]; then
   bash "$BIN/ensure-listener.sh" >/dev/null 2>&1 || log "listener_start_failed" '{}'
   end=$((SECONDS + 38))   # 7 s safety margin inside the 45 s hook timeout
   last=$SECONDS
-  while [ ! -s "$INBOX" ] && [ $SECONDS -lt $end ]; do
+  while [ ! -s "$INBOX" ] && [ "$SECONDS" -lt "$end" ]; do
     sleep 0.2
     if [ $((SECONDS - last)) -ge 3 ]; then
       last=$SECONDS
@@ -504,13 +555,27 @@ fi
 work="$STATE/inbox.processing.$$"
 (
   exec 8>"$STATE/inbox.lock"; flock 8
-  [ -s "$INBOX" ] && mv "$INBOX" "$work"
+  if [ -s "$INBOX" ]; then
+    mv "$INBOX" "$work"
+  fi
 )
 [ -s "$work" ] || silent "no new messages"
 
-msgs=$(jq -sc '.' "$work")
-cat "$work" >> "$STATE/inbox.archive.jsonl"
+# Quarantine malformed JSONL instead of looping forever on a poison pill.
+if ! msgs=$(jq -sc '.' "$work" 2>/dev/null); then
+  corrupt="$STATE/inbox.corrupt.$(date +%s).$$"
+  mv -f "$work" "$corrupt"
+  log "inbox_corrupt_quarantined" "$(jq -nc --arg f "$(basename "$corrupt")" '{file:$f}')"
+  silent "quarantined malformed inbox batch"
+fi
+
+# Lock inbox.archive.jsonl so appends never race with listener log rotation.
+(
+  exec 7>"$ARCHIVE.lock"; flock 7
+  cat "$work" >> "$ARCHIVE"
+)
 rm -f "$work"
+
 wake "new telegram message from owner" "$(jq -nc --argjson m "$msgs" '{messages:$m}')"
 ```
 
@@ -554,7 +619,8 @@ video / animation_file_id / photos|documents|videos (album) / message_thread_id 
   specifies the operation on `inline_task`.
 Flags: `suggested: true` (owner tapped a suggested follow-up), `image_action` desc|ocr|edit|like,
 `photo_attached`, `template`, `mode` image|video|code|search|summary|recap (+ `note`), `concurrent: true`
-(another task is active: treat as follow-up/correction if related, otherwise handle independently).
+(another task is active; check `active_task_id`/`active_task_text` to treat as follow-up/correction if
+related, otherwise handle independently).
 
 CLI: TG = python3 ~/workspace/custom-connectors/custom.telegram-bot/bin/tg.py
 Pass message text via `--text -` on stdin. History is logged automatically by listener.py and tg.py—do NOT
@@ -585,7 +651,7 @@ Never use ForceReply. Every button you display must have a valid handler.
 FORMATTING & LONG TEXT:
 - Use Telegram HTML (escape `& < >`): `<b>`, `<i>`, `<u>`, `<s>`, `<tg-spoiler>`, `<a href>`, `<code>`,
   `<pre><code class="language-x">`, `<blockquote>`, `<blockquote expandable>` for long details/sources/logs.
-  No Markdown syntax. No raw Markdown tables (use bullets, `<pre>`, or `--rich` which falls back cleanly).
+  No Markdown syntax. No `<br>` tags (use `\n`). No raw Markdown tables (use bullets, `<pre>`, or `--rich`).
 - Reply in the language the owner wrote in (default <USER_LANGUAGE>). A forwarded foreign message with no
   instruction → translation + one-line gist. Keep paragraphs short with blank lines between them.
 - Let `tg.py` split long text automatically (`--long auto` turns > 3 parts or long code into summary + file;
@@ -597,7 +663,7 @@ Show diffs in `language-diff`. Single file → `TG code --path`. Multi-file proj
 `~/workspace/telegram_files/<project>/`, zip, and send via `TG document` with run instructions in caption.
 
 BUTTONS & REPLY TOOLS:
-Use inline buttons for choices (data ≤ 64 bytes). On substantial answers add `--actions` and
+Use inline buttons for choices (data ≤ 64 UTF-8 bytes). On substantial answers add `--actions` and
 `--suggest "Q1" "Q2"` (2–3 concise next questions) unless disabled in `prefs`.
 Replying to any message with "summarize / translate / explain / simpler / is this right?" operates on
 `reply_to_text`, `quoted_part`, or the replied attachment.
@@ -650,10 +716,10 @@ LISTENER-ONLY FEATURES (never duplicate):
 /reminders /panel /diag /test, photo quick-menu, 👎 offers.
 
 BRIDGE SELF-MODIFICATIONS (only when explicitly requested by the owner):
-Back up modified files → run `py_compile` / `bash -n` → run `tests/test_listener.py` (0 failures, including
-stranger zero-call suite) → send your Telegram reply BEFORE restarting (`systemctl stop telegram-listener;
-bash …/ensure-listener.sh`) → verify active + fresh heartbeat → roll back on any failure. Never add a second
-`getUpdates` consumer or weaken the owner-only firewall.
+Back up modified files → run `py_compile` / `bash -n` / `ruff` / `mypy --strict` → run `tests/test_listener.py`
+and `pytest` (0 failures, including stranger zero-call suite) → send your Telegram reply BEFORE restarting
+(`systemctl stop telegram-listener; bash …/ensure-listener.sh`) → verify active + fresh heartbeat → roll back
+on any failure. Never add a second `getUpdates` consumer or weaken the owner-only firewall.
 
 EXECUTE SUMMARY (for main Muse side chat only):
 One concise line; mention if something failed, awaits an app approval card, or includes a `SECURE CARD` token.
@@ -669,7 +735,7 @@ One concise line; mention if something failed, awaits an app approval card, or i
   * `setChatMenuButton`: set to `commands`.
 * **(may vary — probe live API first):**
   * Inline mode: try `setMySettings` (`supports_inline_queries`, inline feedback, placeholder) if documented in current Bot API; fallback: guide the user to enable `/setinline` + `/setinlinefeedback` in `@BotFather`.
-  * Private-chat topics: if supported by Bot API, enable `has_topics_enabled: true`, `has_topic_sidebar: true`, and keep **`allows_users_to_create_topics: false`** (prevents a persistent "New Thread" composer overlay). Confirm active flags via `getMe`.
+  * Private-chat topics: if supported by Bot API, enable `has_topics_enabled: true`, `has_topic_sidebar: true`, and keep **`allows_users_to_create_topics: false`** (prevents a persistent "New Thread" composer overlay). Confirm active `has_topics_enabled` flag via `getMe`.
 * Keep group privacy mode **ON** (default in BotFather).
 * Do not change the bot's display name or profile photo unless requested.
 
@@ -677,24 +743,25 @@ One concise line; mention if something failed, awaits an app approval card, or i
 
 ## 9. Step 8 — Mandatory Testing & Verification
 
-### 9.1 Offline unit tests (`tests/test_listener.py`)
+### 9.1 Offline unit tests (`tests/test_listener.py` + `pytest`)
 
-Import `listener` and `tg` with `tg.call` monkeypatched (recording every call and returning mock responses), `SYNC_BG = True`, and all state paths redirected to a temporary directory. Must assert and print `0 failures`:
+Run with transport mocked/injected (recording every call and returning mock responses), `SYNC_BG = True`, and all state paths redirected to a temporary directory. Must assert and print `0 failures`:
 
-* **Stranger firewall (EVERY update type):** private text, secret-bearing message, voice, command, group mention, button callback, inline query, chosen inline result, edited message, reaction, channel post, every registered command and callback prefix → **strictly 0 API calls and 0 queued items**, with IDs-only entry in `dropped.log`.
-* **Owner core & edge cases:** text → queued item + auto-logged history; secret → `deleteMessage` + redacted stub (raw secret absent from logs/state); voice lock → instant notice, 0 queued items; album → single combined item; group mention vs unmentioned group message (unmentioned ignored); edited message → `edit` item; zero-token commands answer without queueing; mode prompt (no ForceReply, closes after next message); stop on active vs completed task; `▶️ Continue` includes `progress`; concurrent tasks don't clobber `pending.json`; `threads.jsonl` / `cancel.json` don't collide between private chat and group message IDs; callback data > 64 bytes rejected/mapped; settings toggles; suggestions; inline queries/results; reminders parsing/delivery/snooze (with `<TIMEZONE>`); `html_split` (every part ≤ limit, balanced nested tags, no mid-word split); `wake_check` (recent restart, idle wake, mid-task wake, old pending, non-empty inbox).
-* Re-run after every code change.
+* **Stranger firewall (EVERY update type):** private text, secret-bearing message, voice, photo, commands, bool/string ID spoof, group mention/reply, button callback (every namespace), inline query, chosen inline result, edited message, reaction (`👎`), `stopped_message_generation` (private stranger + group), `channel_post`, `edited_channel_post`, `business_message`, `my_chat_member`, empty/malformed update → **strictly 0 API calls and 0 queued items**, with IDs-only entry in `dropped.log` (never message content).
+* **Transport & input security:** hard `chat_ok` blocks stranger on `sendMessage`, `copyMessage` (`from_chat_id`), `getChat`, uploads; unescaped surrogate URL (`:` intact); redirect refused; surrogate scrubbed from errors; secret guard covers text + caption + edited messages + trailing-`-` bot tokens + Persian ZWNJ; `https` URL validation; `getFile` path-traversal rejection; upload/temp filename sanitization; `code --lang` HTML escaping.
+* **Owner core & edge cases:** text → queued item + auto-logged history (queue-first before feedback); voice lock → instant notice, 0 queued items; album → single combined item; group mention (case-insensitive, rejects `@bot_fake`) vs unmentioned group message; edited message → `edit` item; zero-token commands answer without queueing; mode prompt (no ForceReply, closes after next message, auto-closes after 10 min); photo quick-menu + follow-up text attachment; `/saved` > 10 bookmarks stable IDs; stop on active vs completed task (deletes thinking bubble); `▶️ Continue` includes `progress`; clean finish deletes thinking bubble on multi-chunk/file/media/album sends; concurrent tasks don't clobber `pending.json` and include `active_task_text`; `threads.jsonl` / `cancel.json` don't collide between private chat and group message IDs; callback data > 64 UTF-8 bytes rejected; malformed callbacks answer cleanly; one-shot menu preserves `copy_text`/`url`; settings toggles; suggestions; inline queries/results; reminders parsing/delivery/snooze (English + Persian, invalid clock times safe, overrides quiet hours, concurrent add safe); approvals single-use atomic consume & TTL; `html_split` (UTF-16 limit, balanced nested tags, oversized word + entities + emoji pairs); `wake_check` (recent restart, idle wake, mid-task wake, non-empty inbox); `poll_once` (`401`/`409`/`429`/`5xx`); concurrent state updates + corruption recovery + locked log rotation.
+* Re-run after every code change alongside `ruff`, `mypy --strict`, `compileall`, and `bash -n`.
 
 ### 9.2 Live self-test (`/test`)
 
-Runs strictly against `<OWNER_ID>` private chat and deletes all temporary test messages afterward:
+Runs strictly against `<OWNER_ID>` private chat and deletes **ALL** temporary test messages afterward (including the broken-HTML fallback test message):
 
 * Verifies `getMe`, send, edit, reaction, typing, broken-HTML fallback, long split, buttons (copy/colored with fallback), draft/typewriter (or fallback), rich message (or fallback), cleanup, local process health (single listener, hook enabled, fresh heartbeat), and offline unit suite.
 * Edits the status message into `"X / Y passed"` with an `<blockquote expandable>` breakdown and a `🔄 Re-run` button. Run once and report results honestly.
 
 ### 9.3 Resilience checks
 
-* `kill -9` listener PID → supervisor restarts it in \~1–2 s.
+* `kill -9` listener PID → supervisor restarts it in ~1–2 s.
 * Stop unit → `telegram-inbox` hook's `ensure-listener.sh` brings it back within seconds.
 * Send a second message while a worker is busy → verified `concurrent: true` handling.
 
@@ -712,14 +779,14 @@ Runs strictly against `<OWNER_ID>` private chat and deletes all temporary test m
 
 Every item must have real evidence before concluding:
 
-* \[ \] `getMe` ok; user pressed Start; full live round-trip verified (👀 → thinking → reply → 👌).
-* \[ \] Exactly one listener process running; unit active; heartbeat < 10 s old.
-* \[ \] `telegram-inbox` hook enabled (5 s poll); dry-run and live pickup verified.
-* \[ \] `tests/test_listener.py`: `0 failures`.
-* \[ \] `/test` live self-test executed and reported honestly.
-* \[ \] Stranger test: invite the user to have a friend message the bot → zero response, IDs-only entry in `dropped.log`.
-* \[ \] Secret hygiene: token never seen in chat/disk/logs; `credentials_list` confirms connection (metadata only).
-* \[ \] Documentation & memory: `CONNECTOR.md` and `BUILD_PROGRESS.md` complete; `~/AGENTS.md` updated cleanly; memory records bridge existence, owner-only rule, and WhatsApp wake rule.
+* [ ] `getMe` ok; user pressed Start; full live round-trip verified (👀 → thinking → reply → 👌).
+* [ ] Exactly one listener process running; unit active; heartbeat < 10 s old.
+* [ ] `telegram-inbox` hook enabled (5 s poll); dry-run and live pickup verified.
+* [ ] `tests/test_listener.py` & `pytest`: `0 failures`; `ruff` & `mypy --strict`: `0 errors`; `bash -n`: clean.
+* [ ] `/test` live self-test executed and reported honestly (no temp messages left behind).
+* [ ] Stranger test: invite the user to have a friend message the bot → zero response, IDs-only entry in `dropped.log`.
+* [ ] Secret hygiene: token never seen in chat/disk/logs; `credentials_list` confirms connection (metadata only).
+* [ ] Documentation & memory: `CONNECTOR.md` and `BUILD_PROGRESS.md` complete; `~/AGENTS.md` updated cleanly; memory records bridge existence, owner-only rule, and WhatsApp wake rule.
 
 Deliver a clear report in `<USER_LANGUAGE>` covering: bot handle, verified working features, fallback notes for any `(may vary)` features, honest limits (§12), and exact commands to pause/disable the bridge (`systemctl stop telegram-listener` + disable `telegram-inbox` hook).
 
@@ -727,29 +794,45 @@ Deliver a clear report in `<USER_LANGUAGE>` covering: bot handle, verified worki
 
 ## 12. Known Limits & Troubleshooting (Share Honestly with User)
 
-* **VM Sleep:** when the Muse app stays closed for a while, the VM pauses and listener/hooks/crons stop. Telegram holds updates for \~24 h and delivers them on wake. Wake Muse by opening the app or sending any WhatsApp message to Muse.
-* **Latency:** typical simple replies take \~8–12 s (worker cold start + generation + Telegram API RTT). Listener reactions and zero-token commands are instant.
+* **VM Sleep:** when the Muse app stays closed for a while, the VM pauses and listener/hooks/crons stop. Telegram holds updates for ~24 h and delivers them on wake. Wake Muse by opening the app or sending any WhatsApp message to Muse.
+* **Latency:** typical simple replies take ~8–12 s (worker cold start + generation + Telegram API RTT). Listener reactions and zero-token commands are instant.
 * **App-only approvals:** Muse's native permission, login, and payment cards can only be approved inside the Muse app.
 * **Quota:** only messages that wake a Muse worker consume Muse quota; zero-token listener commands do not.
-* **Bot API variance:** features marked `(may vary)` (drafts/typewriter, private topics, colored buttons, rich messages, widgets — note widgets are typically rejected with `INPUT_MEDIA_WIDGET_NOT_ALLOWED` on standard bots) automatically degrade to clean fallbacks.
+* **Bot API variance:** features marked `(may vary)` (drafts/typewriter, private topics, colored buttons, `icon_custom_emoji_id`, rich messages, widgets — note widgets are typically rejected with `INPUT_MEDIA_WIDGET_NOT_ALLOWED` on standard bots) automatically degrade to clean fallbacks.
 * **Quick recovery if bot is silent:** (1) Open Muse app or ping Muse on WhatsApp; (2) send `/diag` in Telegram; (3) send `/test`; (4) ask Muse in-app: `"check the Telegram bridge"` (checks `ensure-listener.sh`, `journalctl -u telegram-listener`, and hook status).
 * **Common API errors:** `409 Conflict` = second `getUpdates` consumer or active webhook; `404` on all calls = URL-encoded credential surrogate; `401` = revoked token (use secure reconnect); `"chat not found"` = owner hasn't pressed Start yet.
 
 ---
 
-## Appendix A — State Files (`~/hooks/state/telegram/`)
+## Appendix A — State Files & Lock Ownership (`~/hooks/state/telegram/`)
 
-`inbox.jsonl` · `inbox.lock` · `inbox.archive.jsonl` · `history.jsonl` · `offset` · `listener.heartbeat` · `loop.heartbeat` · `pending.json` · `last_send` · `nudged` · `dropped.log` (IDs only) · `approvals.json` · `cancel.json` · `progress.jsonl` · `thinking.json` + `thinking.lock` · `settings.json` · `suggestions.json` · `modes.json` · `threads.jsonl` · `topics.jsonl` · `topic_names.json` · `sent_msgs.jsonl` · `sent_files.jsonl` · `saved.json` · `prompts.json` · `photo_menu.json` · `reminders.json` · `allowed_chats.json` · `callbacks.json` (optional short-key map) · `exports/` · `drain.lock`.
+| File | Lock | Owner / Writers |
+| --- | --- | --- |
+| `inbox.jsonl` | `inbox.lock` | `listener.py` (append), `telegram-inbox.sh` (atomic move + orphan recovery) |
+| `inbox.archive.jsonl` | `inbox.archive.jsonl.lock` | `telegram-inbox.sh` (append), `listener.py` (rotate + `.old.gz`) |
+| `history.jsonl` | `history.jsonl.lock` | `listener.py` (user/markers/reactions), `tg.py` CLI (assistant), `listener.py` (rotate + `.old.gz`) |
+| `offset` | `offset.lock` | `listener.py` (atomic offset persistence) |
+| `loop.heartbeat`, `listener.heartbeat` | atomic replace | `listener.py` (`loop.heartbeat`, `listener.heartbeat`), `ensure-listener.sh` (`listener.heartbeat`) |
+| `last_send` | atomic replace | `tg.py` CLI only (never written by `listener.py`) |
+| `pending.json` | `pending.json.lock` | `listener.py` (add/prune), `tg.py` (clear per task) |
+| `thinking.json` | `thinking.json.lock` + `bubble_<chat>_<msg>.lock` | `listener.py` (`start_thinking`, `_thinker`), `tg.py` (`consume_thinking`, `phase`) |
+| `cancel.json` | `cancel.json.lock` | `listener.py` (`stop_flow`, prune), `tg.py` (read) |
+| `approvals.json`, `grants.json` | `<file>.lock` | `tg.py` (`approve`), `listener.py` (atomic `consume`, `expire`, `/new` clear) |
+| `reminders.json` | `reminders.json.lock` | `listener.py` & `tg.py` (add/tick/actions) |
+| `settings.json`, `allowed_chats.json`, `nudged.json`, `suggestions.json`, `modes.json`, `photo_menu.json`, `saved.json`, `prompts.json` | `<file>.lock` | Atomic `locked_json_update` |
+| `sent_msgs.jsonl`, `sent_files.jsonl`, `progress.jsonl`, `dropped.log`, `threads.jsonl`, `topics.jsonl` | `<file>.lock` | Locked append + locked rotation |
+| `exports/` | N/A (`0700`/`0600`) | `listener.py` (`/export`, 7-day retention) |
+| `drain.lock` | `flock -n` | `telegram-inbox.sh` single-runner mutex |
 
-## Appendix B — Callback-Data Namespaces (All Must Be Handled; ≤ 64 Bytes)
+## Appendix B — Callback-Data Namespaces (All Must Be Handled; ≤ 64 UTF-8 Bytes)
 
-`cmd:<name>` menu · `act:<regen|short|long|file|tr|cont>:<src>` · `stop:<key>` · `sug:<id>` · `save:0` · `sv:<id>` / `svd:<id>` saved · `pr:<id>` / `prd:<id>` prompts · `set:<key>` settings · `mode:cancel` · `file:<i>` resend · `jump:<mid>` · `undo:<mid|0>` · `img:<desc|ocr|edit|like|no>:<mid>` · `rem:<done|snz|del|close>:<id>` · `appr:<once|session|deny>:<id>` · `cred_done:<slug>` · `cron_cancel:<id>` · `pick:<n>` (worker-handled) · `noop`.
+`cmd:<name>` menu · `act:<regen|short|long|file|tr|cont>:<src>` · `stop:<key>` · `sug:<id>` · `save:0` · `sv:<id>` / `svd:<id>` saved · `pr:<idx>` / `prd:<idx>` prompts · `set:<key>` settings · `mode:cancel` · `file:<i>` resend · `jump:<mid>` · `undo:<mid|0>` · `img:<desc|ocr|edit|like|no>:<mid>` · `rem:<done|snz|del|close>:<id>` · `appr:<once|session|deny>:<id>` · `cred_done:<slug>` · `cron_cancel:<id>` · `pick:<n>` (worker-handled) · `noop`.
 
 ## Appendix C — Mandatory Phased Build Order
 
 Execute strictly in these phases, verifying and recording each milestone in `BUILD_PROGRESS.md` before moving on:
 
-1. **Phase 1 — Core MVP & Live Round-Trip:** 1a. Read platform docs + collect `<OWNER_ID>`, `<TIMEZONE>`, and secure bot token → verify `getMe` + user presses Start. 1b. Build `bin/tg.py` core (locked state helpers, unescaped surrogate URL, no-redirect opener, hard `chat_ok` guard, limits, HTML fallback, `html_split`, `send`/`edit`/`react`/`history`). 1c. Build `bin/listener.py` core (`getUpdates`, HARD owner-only filter, `inbox.lock` queueing, `pending.json`, auto history logging, `_health` watchdog, `wake_check`). 1d. Build `bin/ensure-listener.sh` + `telegram-inbox` hook + worker prompt (§7) + `~/AGENTS.md` rules. 1e. **Checkpoint 1:** run a real Telegram message end-to-end (👀 → answer → 👌). Do not proceed until round-trip succeeds.
-2. **Phase 2 — UX, Security & Delivery Polish:** Thinking animation (probe `sendMessageDraft` or fallback bubble), typewriter (if supported), buttons/actions/suggestions, cooperative stop/continue, approvals (`--ttl` non-blocking), secure-entry flow, secret guard + voice lock, media upload/download, quiet hours, settings.
-3. **Phase 3 — Power Features & Zero-Token Tools:** Inline mode, group mentions/replies, private topics (probe API first), `/menu /help /status /new /settings /files /history /find /saved /save /prompts /undo /export /later /reminders /panel /diag`, photo quick-menu, 👎 offers, log & `/tmp/tg_*` rotation, bot profile (`setMyCommands`, descriptions).
-4. **Phase 4 — Verification, Resilience & Wake Button:** Complete `tests/test_listener.py` (`0 failures`), implement & run `/test`, verify resilience (`kill -9`, hook restart, concurrent messages), configure WhatsApp wake button (§10), run stranger test, finish `CONNECTOR.md`, and deliver final report (§11).
+1. **Phase 1 — Core MVP & Live Round-Trip:** 1a. Read platform docs + collect `<OWNER_ID>`, `<TIMEZONE>`, and secure bot token → verify `getMe` + user presses Start. 1b. Build layered core (`config`, `state` atomic locked store, `presentation` HTML fallback & `html_split`, `transport` unescaped surrogate + no-redirect + hard `chat_ok` guard) and `bin/tg.py` CLI (`send`/`edit`/`react`/`history`). 1c. Build `bin/listener.py` core (`getUpdates`, HARD owner-only filter, `inbox.lock` queueing, `pending.json`, auto history logging, `_health` watchdog, `wake_check`). 1d. Build `bin/ensure-listener.sh` (with `HOME` env & numeric heartbeat check) + `telegram-inbox` hook (with poison-pill quarantine & archive lock) + worker prompt (§7) + `~/AGENTS.md` rules. 1e. **Checkpoint 1:** run a real Telegram message end-to-end (👀 → answer → 👌). Do not proceed until round-trip succeeds.
+2. **Phase 2 — UX, Security & Delivery Polish:** Thinking animation (probe `sendMessageDraft` or fallback bubble with per-bubble lock + clean deletion on multi-chunk/media/stop), typewriter (if supported), buttons/actions/suggestions, cooperative stop/continue, atomic single-use approvals (`--ttl` non-blocking), secure-entry flow, secret guard (text + caption + edits) + voice lock, media upload/download (50 MB / 20 MB caps), quiet hours (reminders exempt), settings.
+3. **Phase 3 — Power Features & Zero-Token Tools:** Inline mode, group mentions/replies (spoof-safe), private topics (probe API first), `/menu /help /status /new /settings /files /history /find /saved /save /prompts /undo /export /later /reminders /panel /diag`, photo quick-menu + 10-min text attach, mode prompt 10-min auto-close, 👎 offers, locked log & `/tmp/tg_*` rotation, bot profile (`setMyCommands`, descriptions).
+4. **Phase 4 — Verification, Resilience & Wake Button:** Complete `tests/test_listener.py` + `pytest` (`0 failures`), `ruff` + `mypy --strict` + `bash -n` (`0 errors`), implement & run `/test` (verifying full temp cleanup), verify resilience (`kill -9`, hook restart, concurrent messages), configure WhatsApp wake button (§10), run stranger test, finish `CONNECTOR.md`, and deliver final report (§11).
