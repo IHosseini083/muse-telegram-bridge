@@ -1,0 +1,77 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "muse-telegram-bridge"
+version = "1.0.0"
+description = "Private owner-only Telegram bridge for Muse with strict firewall, atomic state, and zero-token local commands."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+dev = [
+    "mypy>=1.10",
+    "pytest>=8.0",
+    "ruff>=0.6",
+    "tzdata>=2024.1; sys_platform == 'win32'",
+]
+
+[tool.setuptools.packages.find]
+include = ["telegram_bridge*"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+src = ["telegram_bridge", "bin", "tests"]
+
+[tool.ruff.lint]
+select = [
+    "E",    # pycodestyle errors
+    "W",    # pycodestyle warnings
+    "F",    # pyflakes
+    "I",    # isort
+    "B",    # flake8-bugbear
+    "UP",   # pyupgrade
+    "SIM",  # flake8-simplify
+    "S",    # flake8-bandit (security)
+    "N",    # pep8-naming
+    "C4",   # flake8-comprehensions
+    "RUF",  # ruff-specific rules
+]
+ignore = [
+    "S101",  # assert allowed (further scoped in tests)
+    "S108",  # tempdir usage handled via tempfile.gettempdir()
+    "RUF001", # intentional Persian/emoji Unicode characters in strings
+    "RUF002", # intentional Unicode in docstrings
+    "RUF003", # intentional Unicode in comments
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*.py" = ["S101", "S105", "S106", "S108", "E402"]
+"bin/*.py" = ["E402"]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+line-ending = "lf"
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+warn_unused_configs = true
+warn_redundant_casts = true
+warn_unused_ignores = true
+disallow_any_generics = true
+no_implicit_reexport = true
+show_error_codes = true
+files = ["telegram_bridge", "bin"]
+
+[[tool.mypy.overrides]]
+module = ["dynamic_credentials"]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra -q"
