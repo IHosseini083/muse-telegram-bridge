@@ -20,6 +20,7 @@ from telegram_bridge.presentation.i18n import (
     t,
 )
 from telegram_bridge.presentation.keyboards import (
+    build_heartbeat_buttons,
     build_keyboard,
     build_language_buttons,
     build_panel_buttons,
@@ -183,6 +184,8 @@ class CallbackHandler:
             return self._handle_settings(chat_id, msg_id, data[4:])
         if data.startswith("panel:"):
             return self._handle_panel(chat_id, msg_id, data[6:])
+        if data.startswith("hb:"):
+            return self._handle_heartbeat(chat_id, msg_id, data[3:])
         if data == "diag:bundle":
             return self._handle_diag_bundle(chat_id)
         if data.startswith("lang:"):
@@ -392,7 +395,54 @@ class CallbackHandler:
                 [[{"text": t("panel.btn.back", lang), "data": "panel:main"}]],
             )
             return []
+        if tab == "heartbeat":
+            return self._handle_heartbeat(chat_id, msg_id, "refresh")
         self.commands.send_local(chat_id, t("callback.stale", lang))
+        return []
+
+    def _handle_heartbeat(
+        self, chat_id: int | str, msg_id: Any, action: str
+    ) -> list[dict[str, Any]]:
+        lang = self._lang()
+        hb = self.commands.status_cmds._heartbeat_svc()
+        if action == "on":
+            hb.set_enabled(True)
+        elif action == "off":
+            hb.set_enabled(False)
+        elif action == "reset_routine":
+            self._edit_or_send(
+                chat_id,
+                msg_id,
+                t("hb.btn.reset_routine", lang),
+                [
+                    [
+                        {
+                            "text": t("hb.btn.reset_confirm", lang),
+                            "data": "hb:reset_routine_confirm",
+                        },
+                        {"text": t("panel.grants.btn.no", lang), "data": "hb:refresh"},
+                    ]
+                ],
+            )
+            return []
+        elif action == "reset_routine_confirm":
+            hb.reset_learned_routine()
+            self.commands.send_local(chat_id, t("hb.routine.reset", lang))
+        elif action != "refresh":
+            self.commands.send_local(chat_id, t("callback.stale", lang))
+            return []
+
+        settings = self.store.get_settings()
+        self._edit_or_send(
+            chat_id,
+            msg_id,
+            hb.render_report(lang),
+            build_heartbeat_buttons(
+                bool(settings.get("heartbeat_enabled", False)),
+                bool(settings.get("learned_routine_enabled", False)),
+                lang,
+            ),
+        )
         return []
 
     def _handle_settings(self, chat_id: int | str, msg_id: Any, key: str) -> list[dict[str, Any]]:

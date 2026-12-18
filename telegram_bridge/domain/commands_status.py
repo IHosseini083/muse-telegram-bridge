@@ -12,6 +12,7 @@ from typing import Any
 
 from telegram_bridge.domain.commands_registry import CommandContext, CommandRegistry
 from telegram_bridge.domain.diag_bundle import export_redacted_diag_bundle
+from telegram_bridge.domain.heartbeat import HeartbeatService, parse_awake_duration
 from telegram_bridge.errors import ErrorClass, ValidationError
 from telegram_bridge.logging_utils import scrub_secrets
 from telegram_bridge.presentation.html_render import html_split, visible_len
@@ -21,6 +22,7 @@ from telegram_bridge.presentation.i18n import (
     t,
 )
 from telegram_bridge.presentation.keyboards import (
+    build_heartbeat_buttons,
     build_keyboard,
     build_menu_buttons,
     build_panel_buttons,
@@ -46,6 +48,8 @@ class StatusCommands:
         registry.register(("/status",), group="status", handler=self._cmd_status)
         registry.register(("/diag",), group="status", handler=self._cmd_diag)
         registry.register(("/doctor",), group="status", handler=self._cmd_doctor)
+        registry.register(("/heartbeat",), group="status", handler=self._cmd_heartbeat)
+        registry.register(("/awake",), group="status", handler=self._cmd_awake)
         registry.register(("/test",), group="status", handler=self._cmd_test)
 
     def _cmd_menu(
@@ -121,6 +125,70 @@ class StatusCommands:
             buttons=[[{"text": t("panel.btn.back", lang), "data": "panel:main"}]],
         )
         return []
+
+    def _heartbeat_svc(self) -> HeartbeatService:
+        if isinstance(self.ctx.heartbeat, HeartbeatService):
+            return self.ctx.heartbeat
+        svc = HeartbeatService(
+            self.ctx.config,
+            self.ctx.store,
+            reminders=self.ctx.reminders,
+            approvals=self.ctx.approvals,
+            metrics=self.ctx.metrics,
+        )
+        self.ctx.heartbeat = svc
+        return svc
+
+    def _cmd_heartbeat(
+        self, _msg: Mapping[str, Any], chat_id: int | str, args: str, lang: str
+    ) -> list[dict[str, Any]]:
+        hb = self._heartbeat_svc()
+        arg = args.strip().lower()
+        if arg == "off":
+            hb.set_enabled(False)
+            self.ctx.send_local(chat_id, t("hb.disabled", lang))
+            return []
+        if arg == "on":
+            hb.set_enabled(True)
+            self.ctx.send_local(chat_id, t("hb.enabled", lang))
+            return []
+        settings = self.ctx.store.get_settings()
+        self.ctx.send_local(
+            chat_id,
+            hb.render_report(lang),
+            buttons=build_heartbeat_buttons(
+                bool(settings.get("heartbeat_enabled", False)),
+                bool(settings.get("learned_routine_enabled", False)),
+                lang,
+            ),
+        )
+        return []
+
+    def _cmd_awake(
+        self, _msg: Mapping[str, Any], chat_id: int | str, args: str, lang: str
+    ) -> list[dict[str, Any]]:
+        hb = self._heartbeat_svc()
+        raw = args.strip()
+        if raw.lower() == "off":
+            hb.clear_awake_lease()
+            self.ctx.send_local(chat_id, t("hb.awake.off", lang))
+            return []
+        duration_s = parse_awake_duration(raw or "2h")
+        if duration_s is None:
+            self.ctx.send_local(chat_id, t("hb.awake.usage", lang))
+            return []
+        expiry, clamped = hb.set_awake_lease(duration_s)
+        settings = self.ctx.store.get_settings()
+        _, tz_name, _ = resolve_owner_timezone(settings, self.ctx.config.timezone)
+        until_str = bidi_ltr(format_local_time(expiry, tz_name, "%H:%M"))
+        tz_str = bidi_ltr(html.escape(tz_name))
+        msg_key = "hb.awake.clamped" if clamped else "hb.awake.set"
+        self.ctx.send_local(chat_id, t(msg_key, lang, until=until_str, tz=tz_str))
+        return []
+
+    def heartbeat_text(self) -> str:
+        """Render the localized `/heartbeat` report."""
+        return self._heartbeat_svc().render_report(self.ctx.language.resolve())
 
     def _cmd_test(
         self, _msg: Mapping[str, Any], chat_id: int | str, _args: str, _lang: str

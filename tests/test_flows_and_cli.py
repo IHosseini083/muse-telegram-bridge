@@ -256,9 +256,13 @@ def test_wake_check_and_poll_once_error_handling(bridge_env: BridgeEnv) -> None:
     # Recent restart -> silent
     assert daemon.wake_check() is False
 
-    # Simulate 20-minute sleep gap with idle state -> notice_due True
+    # Simulate 20-minute sleep gap with idle state -> silent by default (Phase 4)
     old = time.time() - 1200
     os.utime(hb, (old, old))
+    assert daemon.wake_check() is False
+
+    # Opt-in wake_notice=True -> notice_due True
+    bridge_env.store.update_settings({"wake_notice": True})
     assert daemon.wake_check() is True
 
     # Simulate 401 and 409 and 429 handling in poll_once

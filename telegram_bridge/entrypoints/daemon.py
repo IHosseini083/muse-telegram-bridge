@@ -15,6 +15,7 @@ from telegram_bridge.config import ALLOWED_UPDATES, BridgeConfig
 from telegram_bridge.domain.approvals import ApprovalService
 from telegram_bridge.domain.callbacks import CallbackHandler
 from telegram_bridge.domain.commands import CommandHandler
+from telegram_bridge.domain.heartbeat import HeartbeatService
 from telegram_bridge.domain.language import LanguageService
 from telegram_bridge.domain.reminders import ReminderService
 from telegram_bridge.domain.router import AlbumCollector, UpdateRouter
@@ -86,6 +87,13 @@ class ListenerDaemon:
         self.language = LanguageService(self.store)
         self.reminders = ReminderService(config, self.store)
         self.approvals = ApprovalService(config, self.store)
+        self.heartbeat = HeartbeatService(
+            config,
+            self.store,
+            reminders=self.reminders,
+            approvals=self.approvals,
+            metrics=self.metrics,
+        )
         self.thinking = ThinkingManager(config, self.store, self.transport)
         self.gateway = TelegramGateway(
             config,
@@ -109,6 +117,7 @@ class ListenerDaemon:
             last_error_getter=lambda: self._last_error,
             send_media_fn=self.gateway.send_media,
             metrics=self.metrics,
+            heartbeat=self.heartbeat,
         )
         self.callbacks = CallbackHandler(
             config,
@@ -134,6 +143,7 @@ class ListenerDaemon:
             self.albums,
             self.language,
             metrics=self.metrics,
+            heartbeat=self.heartbeat,
         )
 
     @property
@@ -148,19 +158,21 @@ class ListenerDaemon:
     def wake_check(self, now: float | None = None) -> bool:
         """Detect VM sleep/wake via loop.heartbeat mtime (NOT listener.heartbeat).
 
-        Returns True only when a wake notice should be sent if the initial poll yields
-        no pending owner updates.
+        Silent wake by default: returns True ONLY if opt-in `wake_notice` is True and
+        no inbox/resume items are pending. Never re-arms 12h dormancy without owner activity.
         """
         current_ts = now if now is not None else time.time()
         gap = self.store.file_age(self.store.paths.loop_heartbeat, current_ts)
         if gap is None or gap <= self.config.timing.wake_sleep_gap_s:
             return False
 
-        try:
-            if self.store.paths.inbox.exists() and self.store.paths.inbox.stat().st_size > 0:
-                return False
-        except OSError:
-            pass
+        inbox_rows = self.store.read_jsonl(self.store.paths.inbox)
+        inbox_depth = len(inbox_rows)
+        if inbox_depth > 0:
+            self.heartbeat.record_sleep_gap(
+                gap, current_ts, reason="vm_wake_inbox", inbox_depth=inbox_depth
+            )
+            return False
 
         pending = self.store.read_pending()
         sleep_start = current_ts - gap
@@ -168,21 +180,21 @@ class ListenerDaemon:
             0 <= (sleep_start - start_ts) < self.config.timing.wake_resume_window_s
             for start_ts in pending.values()
         ):
-            self.store.append_jsonl_locked(
-                self.store.paths.inbox,
-                [
-                    {
-                        "type": "resume",
-                        "chat_id": self.config.owner_id,
-                        "message_id": None,
-                        "text": "continue unfinished task",
-                    }
-                ],
-                lock_path=self.store.paths.inbox_lock,
-            )
+            self.heartbeat.record_sleep_gap(gap, current_ts, reason="vm_wake_resume", inbox_depth=1)
+            resume_item: dict[str, Any] = {
+                "type": "resume",
+                "chat_id": self.config.owner_id,
+                "message_id": None,
+                "text": "continue unfinished task",
+                "queued_at": current_ts,
+            }
+            if self.heartbeat.is_dormant(current_ts):
+                resume_item["queued_during_dormancy"] = True
+            self.store.append_inbox_locked([resume_item])
             return False
 
-        return True
+        self.heartbeat.record_sleep_gap(gap, current_ts, reason="vm_wake", inbox_depth=0)
+        return bool(self.store.get_settings().get("wake_notice", False))
 
     def health_tick(self, now: float | None = None) -> None:
         """Run one maintenance cycle: watchdog, approvals, modes, reminders, nudges, rotation."""

@@ -22,6 +22,7 @@ from telegram_bridge.domain.commands_registry import (
 from telegram_bridge.domain.commands_reminders import ReminderCommands
 from telegram_bridge.domain.commands_settings import SettingsCommands
 from telegram_bridge.domain.commands_status import StatusCommands
+from telegram_bridge.domain.heartbeat import HeartbeatService
 from telegram_bridge.domain.language import LanguageService
 from telegram_bridge.domain.reminders import ReminderService
 from telegram_bridge.domain.thinking import ThinkingManager
@@ -68,6 +69,14 @@ class CommandHandler:
         self._get_last_error = last_error_getter or (lambda: "")
         self._send_media_fn = send_media_fn
 
+        self.metrics = metrics or MetricsStore(store)
+        self.heartbeat = heartbeat or HeartbeatService(
+            config,
+            store,
+            reminders=reminders,
+            approvals=approvals,
+            metrics=self.metrics,
+        )
         self.ctx = CommandContext(
             config=config,
             store=store,
@@ -80,8 +89,8 @@ class CommandHandler:
             get_last_error=self._get_last_error,
             send_media_fn=send_media_fn,
             send_local=self.send_local,
-            metrics=metrics,
-            heartbeat=heartbeat,
+            metrics=self.metrics,
+            heartbeat=self.heartbeat,
         )
         self.registry = CommandRegistry()
         self.status_cmds = StatusCommands(self.ctx)
@@ -158,6 +167,9 @@ class CommandHandler:
 
     def doctor_text(self) -> str:
         return self.status_cmds.doctor_text()
+
+    def heartbeat_text(self) -> str:
+        return self.status_cmds.heartbeat_text()
 
     def export_history(self, thread_id: int | str | None) -> Path:
         return self.history_cmds.export_history(thread_id)
