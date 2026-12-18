@@ -209,9 +209,9 @@ def is_cancelled(chat_id: int | str | None, task_id: int | str | None) -> bool:
     return current_store().is_cancelled(chat_id, task_id)
 
 
-def parse_when(text: str, tz: str = TIMEZONE) -> tuple[float | None, str]:
+def parse_when(text: str, tz: str | None = None) -> tuple[float | None, str]:
     """Parse English or Persian relative/absolute reminder times."""
-    return _parse_when(text, tz=tz)
+    return _parse_when(text, tz=TIMEZONE if tz is None else tz)
 
 
 def send_text(chat_id: int | str, text: str, **kwargs: Any) -> ApiResponse:

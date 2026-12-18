@@ -568,9 +568,7 @@ class ThinkingManager:
             params = res.get("parameters")
             retry_after = params.get("retry_after") if isinstance(params, dict) else None
             next_retry = (
-                current_ts + max(1, min(int(retry_after), self.config.timing.retry_429_cap_s))
-                if retry_after is not None
-                else 0.0
+                current_ts + max(1.0, float(retry_after)) if retry_after is not None else 0.0
             )
             self._record_edit(key, current_ts, next_retry)
 

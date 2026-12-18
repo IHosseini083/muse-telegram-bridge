@@ -19,7 +19,7 @@ cd ~/workspace/custom-connectors/custom.telegram-bot
 ruff check telegram_bridge bin tests
 mypy --strict telegram_bridge bin
 python3 -m compileall -q telegram_bridge bin tests
-bash -n bin/ensure-listener.sh hooks/telegram-inbox.sh
+bash -n bin/ensure-listener.sh hooks/telegram-inbox.sh hooks/heartbeat-probe.sh .githooks/pre-commit
 pytest -v
 python3 tests/test_listener.py
 ```
@@ -72,7 +72,7 @@ Verify `"ok": true` on every response and inspect the returned command lists.
 | `404` on every Bot API call | Credential surrogate `:` was URL-encoded | Check `_build_url()` in `telegram_bridge/transport/client.py` interpolates surrogate unescaped |
 | `401 Unauthorized` | Bot token revoked in BotFather | Reconnect `custom.telegram-bot` via Muse secure credential flow (`reconnect: true`) |
 | `"chat not found"` | Owner hasn't pressed Start in Telegram | Ask owner to open `@<YOUR_BOT>` and tap **Start** once |
-| Bot silent after idle | Muse VM slept (listener/hooks paused) | Open Muse app or wake via WhatsApp; inspect `/diag` and `journalctl -u telegram-listener -n 50` |
+| Bot silent after idle | Check `/heartbeat` report first; then distinguish fault in `/diag` (`vm_sleep` vs `listener_crash` vs `telegram_outage` vs `hook_stall`) | 1. Run `/heartbeat` (check `DORMANT_MANUAL_WAKE`, `SLEEP_ALLOWED`, kill switch, or lease); 2. Run `/diag` & `/doctor`; 3. If `vm_sleep`: open Muse app or wake via WhatsApp; if `listener_crash`: `bash bin/ensure-listener.sh` & inspect `journalctl -u telegram-listener -n 50`; if `telegram_outage`: inspect `401`/`409`/`429` error class; if `hook_stall`: check `drain.lock` / `inbox.jsonl` |
 | `inbox.corrupt.*` file appears | Truncated/malformed line quarantined by `telegram-inbox.sh` | Inspect quarantined file safely, recover valid JSON lines if needed, remove file |
 | Stranger activity check | Verify owner-only firewall | Inspect `~/hooks/state/telegram/dropped.log` (must contain IDs only, never text) |
 

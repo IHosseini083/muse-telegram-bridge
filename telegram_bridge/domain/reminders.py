@@ -8,13 +8,14 @@ import time
 import uuid
 from collections.abc import Callable
 from datetime import datetime, timedelta
-from typing import Any
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+from typing import Any, cast
 
 from telegram_bridge.config import DEFAULT_TIMEZONE, BridgeConfig
+from telegram_bridge.models import ReminderRecord
 from telegram_bridge.presentation.i18n import t
 from telegram_bridge.state.store import StateStore
 from telegram_bridge.transport.protocol import ApiResponse
+from telegram_bridge.tz import resolve_owner_timezone, validate_timezone
 
 FA_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
 
@@ -52,10 +53,7 @@ def parse_when(
         return None, text
     norm = raw.translate(FA_DIGITS)
     base_ts = now_ts if now_ts is not None else time.time()
-    try:
-        zone = ZoneInfo(tz)
-    except ZoneInfoNotFoundError:
-        zone = ZoneInfo("UTC")
+    zone = validate_timezone(tz)
     now_dt = datetime.fromtimestamp(base_ts, zone)
 
     match = _REL_MIN_RE.match(norm)
@@ -123,33 +121,59 @@ class ReminderService:
         self.config = config
         self.store = store
 
-    def add(self, ts: float, text: str, reply_to: int | None = None) -> dict[str, Any]:
-        """Persist a new reminder with a collision-free ID."""
+    def add(
+        self,
+        ts: float,
+        text: str,
+        reply_to: int | None = None,
+        *,
+        created_tz: str | None = None,
+    ) -> ReminderRecord:
+        """Persist a new reminder with a collision-free ID and creator timezone."""
         rid = uuid.uuid4().hex[:10]
-        rec: dict[str, Any] = {
+        if created_tz:
+            validate_timezone(created_tz)
+            tz_name = created_tz.strip()
+        else:
+            _, tz_name, _ = resolve_owner_timezone(self.store.get_settings(), self.config.timezone)
+        rec: ReminderRecord = {
             "id": rid,
             "ts": float(ts),
             "text": text,
             "reply_to": reply_to,
             "done": False,
+            "created_tz": tz_name,
         }
-        self.store.update_dict(self.store.paths.reminders, lambda cur: {**cur, rid: rec})
+        out = dict(rec)
+        self.store.update_dict(self.store.paths.reminders, lambda cur: {**cur, rid: out})
         return rec
 
-    def list_pending(self) -> list[dict[str, Any]]:
+    def has_imminent(self, now: float | None = None, within_s: float = 3600.0) -> bool:
+        """Return True if any active reminder is due within `within_s` seconds."""
+        current = time.time() if now is None else float(now)
+        horizon = current + max(0.0, float(within_s))
+        for rec in self.list_pending():
+            ts = rec.get("ts")
+            if isinstance(ts, (int, float)) and not rec.get("delivered") and float(ts) <= horizon:
+                return True
+        return False
+
+    def list_pending(self) -> list[ReminderRecord]:
         """Return active (not done) reminders sorted by scheduled timestamp."""
         rems = self.store.read_dict(self.store.paths.reminders)
-        pending = [
-            r for r in rems.values() if isinstance(r, dict) and not r.get("done") and "ts" in r
+        pending: list[ReminderRecord] = [
+            cast(ReminderRecord, r)
+            for r in rems.values()
+            if isinstance(r, dict) and not r.get("done") and "ts" in r
         ]
-        return sorted(pending, key=lambda item: float(item["ts"]))
+        return sorted(pending, key=lambda item: float(item.get("ts", 0.0)))
 
     def apply_action(
         self, action: str, rid: str, now: float | None = None
-    ) -> dict[str, Any] | None:
+    ) -> ReminderRecord | None:
         """Atomically update or delete a single reminder (`done`, `snz`, `del`, `close`)."""
         current_ts = now if now is not None else time.time()
-        affected: list[dict[str, Any] | None] = [None]
+        affected: list[ReminderRecord | None] = [None]
 
         def _update(cur: dict[str, Any]) -> dict[str, Any]:
             rec = cur.get(rid)
@@ -160,16 +184,16 @@ class ReminderService:
                 updated = dict(rec)
                 updated["done"] = True
                 out[rid] = updated
-                affected[0] = updated
+                affected[0] = cast(ReminderRecord, updated)
             elif action == "snz":
                 updated = dict(rec)
                 updated["ts"] = current_ts + self.config.timing.reminder_snooze_s
                 updated["done"] = False
                 updated.pop("delivered", None)
                 out[rid] = updated
-                affected[0] = updated
+                affected[0] = cast(ReminderRecord, updated)
             elif action == "del":
-                affected[0] = dict(rec)
+                affected[0] = cast(ReminderRecord, dict(rec))
                 out.pop(rid, None)
             return out
 

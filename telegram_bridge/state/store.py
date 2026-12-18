@@ -4,7 +4,8 @@ Concurrency ownership:
 - All JSON files use `<path>.lock` + atomic `<path>.tmp.<pid>.<tid>` + fsync + os.replace.
 - `inbox.jsonl` uses `inbox.lock` (shared with `hooks/telegram-inbox.sh`).
 - All other JSONL files use `<path>.lock` for both appends and log rotation.
-- Corrupted JSON files are quarantined to `<path>.corrupt.<ts>` so the bridge recovers cleanly.
+- JSON files carry `_schema_version` (v1) with transparent v0->v1 migration and
+  corruption quarantine (`<path>.corrupt.<ts>.<pid>`) so recovery never crash-loops.
 """
 
 from __future__ import annotations
@@ -17,7 +18,7 @@ import os
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, TypeVar
 
@@ -28,11 +29,29 @@ from telegram_bridge.config import (
     BridgePaths,
     task_key,
 )
+from telegram_bridge.errors import ErrorClass, FutureSchemaError
 from telegram_bridge.logging_utils import get_logger, log_event
-from telegram_bridge.state.locking import ensure_private_dir, file_lock, set_private_mode
+from telegram_bridge.state.locking import (
+    ensure_private_dir,
+    file_lock,
+    set_private_mode,
+    try_file_lock,
+)
+from telegram_bridge.tz import validate_timezone
 
 T = TypeVar("T")
 _LOGGER = get_logger("telegram_bridge.state")
+
+STATE_SCHEMA_VERSION: int = 1
+_SCHEMA_KEY = "_schema_version"
+_DATA_KEY = "data"
+_IDEMPOTENCY_TTL_S: float = 86400.0
+
+
+def migrate_state_payload(filename: str, from_version: int, data: Any) -> Any:
+    """Migrate a decoded state payload from `from_version` to `STATE_SCHEMA_VERSION`."""
+    _ = (filename, from_version)
+    return data
 
 
 class StateStore:
@@ -69,30 +88,142 @@ class StateStore:
                 pass
             raise
 
-    def _quarantine_corrupt(self, path: Path) -> None:
+    def _quarantine_corrupt(self, path: Path, *, reason: str = "corrupt_json") -> None:
         """Move an unreadable/corrupted state file aside so recovery never loops."""
         try:
             if path.exists():
-                dest = Path(f"{path}.corrupt.{int(time.time())}")
+                dest = Path(f"{path}.corrupt.{int(time.time())}.{os.getpid()}")
                 os.replace(path, dest)
-                log_event(_LOGGER, logging.WARNING, "state_corrupt_quarantined", path=path.name)
+                log_event(
+                    _LOGGER,
+                    logging.WARNING,
+                    "state_quarantined",
+                    path=path.name,
+                    reason=reason,
+                    error_class=ErrorClass.STATE_CORRUPTION.value,
+                )
+        except OSError as exc:
+            log_event(
+                _LOGGER,
+                logging.ERROR,
+                "state_read_failed",
+                path=path.name,
+                error=str(exc),
+                error_class=ErrorClass.STATE_CORRUPTION.value,
+            )
+
+    def list_quarantined_files(self) -> list[str]:
+        """Return sorted filenames of any quarantined `*.corrupt.*` state files."""
+        if not self.paths.state_dir.exists():
+            return []
+        try:
+            return sorted(
+                p.name
+                for p in self.paths.state_dir.iterdir()
+                if p.is_file() and ".corrupt." in p.name
+            )
         except OSError:
-            pass
+            return []
+
+    def _unwrap_versioned_payload(
+        self,
+        path: Path,
+        raw: Any,
+        expected: T,
+    ) -> tuple[bool, Any]:
+        """Validate schema envelope or transparently migrate v0 state payloads."""
+        if (
+            isinstance(raw, dict)
+            and set(raw.keys()) == {_SCHEMA_KEY, _DATA_KEY}
+            and isinstance(raw[_SCHEMA_KEY], int)
+            and not isinstance(raw[_SCHEMA_KEY], bool)
+        ):
+            version = int(raw[_SCHEMA_KEY])
+            payload = raw[_DATA_KEY]
+            if version > STATE_SCHEMA_VERSION:
+                log_event(
+                    _LOGGER,
+                    logging.ERROR,
+                    "state_future_schema",
+                    path=path.name,
+                    schema_version=version,
+                    supported_version=STATE_SCHEMA_VERSION,
+                    error_class=ErrorClass.STATE_CORRUPTION.value,
+                )
+                raise FutureSchemaError(
+                    f"State file {path.name} uses schema v{version} "
+                    f"(supported <= v{STATE_SCHEMA_VERSION}); refusing to reset state."
+                )
+            if version < 0:
+                return False, None
+            if version < STATE_SCHEMA_VERSION:
+                payload = migrate_state_payload(path.name, version, payload)
+                log_event(
+                    _LOGGER,
+                    logging.INFO,
+                    "state_migrated",
+                    path=path.name,
+                    from_version=version,
+                    to_version=STATE_SCHEMA_VERSION,
+                )
+            if expected is not None and not isinstance(payload, type(expected)):
+                return False, None
+            return True, payload
+
+        # Legacy unversioned v0 payload
+        if expected is not None and not isinstance(raw, type(expected)):
+            return False, None
+        migrated = migrate_state_payload(path.name, 0, raw)
+        return True, migrated
+
+    def validate_state_schemas(self) -> None:
+        """Fail closed if any persisted JSON state file uses a newer schema version."""
+        if not self.paths.state_dir.exists():
+            return
+        for path in sorted(self.paths.state_dir.glob("*.json")):
+            if ".corrupt." in path.name:
+                continue
+            try:
+                raw: Any = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError, ValueError):
+                continue
+            if (
+                isinstance(raw, dict)
+                and set(raw.keys()) == {_SCHEMA_KEY, _DATA_KEY}
+                and isinstance(raw[_SCHEMA_KEY], int)
+                and not isinstance(raw[_SCHEMA_KEY], bool)
+                and int(raw[_SCHEMA_KEY]) > STATE_SCHEMA_VERSION
+            ):
+                version = int(raw[_SCHEMA_KEY])
+                log_event(
+                    _LOGGER,
+                    logging.ERROR,
+                    "state_future_schema",
+                    path=path.name,
+                    schema_version=version,
+                    supported_version=STATE_SCHEMA_VERSION,
+                    error_class=ErrorClass.STATE_CORRUPTION.value,
+                )
+                raise FutureSchemaError(
+                    f"State file {path.name} uses schema v{version} "
+                    f"(supported <= v{STATE_SCHEMA_VERSION}); refusing to start or reset state."
+                )
 
     def _read_json_unlocked(self, path: Path, default_factory: Callable[[], T]) -> T:
         if not path.exists():
             return default_factory()
         try:
             with open(path, encoding="utf-8") as handle:
-                data: Any = json.load(handle)
+                raw: Any = json.load(handle)
         except (OSError, json.JSONDecodeError, ValueError):
-            self._quarantine_corrupt(path)
+            self._quarantine_corrupt(path, reason="decode_error")
             return default_factory()
         expected = default_factory()
-        if expected is not None and not isinstance(data, type(expected)):
-            self._quarantine_corrupt(path)
+        ok, payload = self._unwrap_versioned_payload(path, raw, expected)
+        if not ok:
+            self._quarantine_corrupt(path, reason="invalid_schema_or_type")
             return expected
-        return data  # type: ignore[no-any-return]
+        return payload  # type: ignore[no-any-return]  # validated against expected runtime type
 
     def locked_json_read(self, path: Path, default_factory: Callable[[], T]) -> T:
         """Read a JSON state file under its exclusive lock with corruption recovery."""
@@ -101,7 +232,14 @@ class StateStore:
             with file_lock(self._lock_for(path)):
                 return self._read_json_unlocked(path, default_factory)
         except OSError as exc:
-            log_event(_LOGGER, logging.ERROR, "state_read_failed", path=path.name, error=str(exc))
+            log_event(
+                _LOGGER,
+                logging.ERROR,
+                "state_read_failed",
+                path=path.name,
+                error=str(exc),
+                error_class=ErrorClass.STATE_CORRUPTION.value,
+            )
             return default_factory()
 
     def locked_json_update(
@@ -110,12 +248,13 @@ class StateStore:
         updater: Callable[[T], T],
         default_factory: Callable[[], T],
     ) -> T:
-        """Atomically read-modify-write a JSON state file under its exclusive lock."""
+        """Atomically read-modify-write a schema-versioned JSON state file under lock."""
         self.ensure_dir()
         with file_lock(self._lock_for(path)):
             current = self._read_json_unlocked(path, default_factory)
             updated = updater(current)
-            serialized = json.dumps(updated, ensure_ascii=False)
+            envelope = {_SCHEMA_KEY: STATE_SCHEMA_VERSION, _DATA_KEY: updated}
+            serialized = json.dumps(envelope, ensure_ascii=False)
             self.atomic_write_text(path, serialized)
             return updated
 
@@ -146,7 +285,7 @@ class StateStore:
     def append_jsonl_locked(
         self,
         path: Path,
-        records: Sequence[dict[str, Any]],
+        records: Sequence[Mapping[str, Any]],
         lock_path: Path | None = None,
     ) -> None:
         """Append JSON records atomically under an exclusive lock and fsync."""
@@ -156,10 +295,223 @@ class StateStore:
         with file_lock(self._lock_for(path, lock_path)):
             with open(path, "a", encoding="utf-8", newline="\n") as handle:
                 for record in records:
-                    handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+                    handle.write(json.dumps(dict(record), ensure_ascii=False) + "\n")
                 handle.flush()
                 os.fsync(handle.fileno())
             set_private_mode(path, 0o600)
+
+    def overflow_count(self) -> int:
+        """Return number of queued owner items currently held in `inbox.overflow.jsonl`."""
+        if not self.paths.inbox_overflow.exists():
+            return 0
+        try:
+            with open(self.paths.inbox_overflow, encoding="utf-8", errors="replace") as handle:
+                return sum(1 for line in handle if line.strip())
+        except OSError:
+            return 0
+
+    def _promote_overflow_unlocked(self, cap: int) -> int:
+        """Caller MUST hold `inbox.lock`. Move overflow lines back into `inbox.jsonl`."""
+        if not self.paths.inbox_overflow.exists():
+            return 0
+        try:
+            overflow_lines = [
+                line
+                for line in self.paths.inbox_overflow.read_text(
+                    encoding="utf-8", errors="replace"
+                ).splitlines()
+                if line.strip()
+            ]
+        except OSError:
+            return 0
+        if not overflow_lines:
+            with contextlib.suppress(OSError):
+                self.paths.inbox_overflow.unlink()
+            return 0
+
+        existing: list[str] = []
+        if self.paths.inbox.exists():
+            with contextlib.suppress(OSError):
+                existing = [
+                    line
+                    for line in self.paths.inbox.read_text(
+                        encoding="utf-8", errors="replace"
+                    ).splitlines()
+                    if line.strip()
+                ]
+        room = max(0, cap - len(existing))
+        if room <= 0:
+            return 0
+
+        take = overflow_lines[:room]
+        rest = overflow_lines[room:]
+        with open(self.paths.inbox, "a", encoding="utf-8", newline="\n") as handle:
+            for line in take:
+                handle.write(line + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        set_private_mode(self.paths.inbox, 0o600)
+        if rest:
+            self.atomic_write_text(self.paths.inbox_overflow, "\n".join(rest) + "\n")
+        else:
+            with contextlib.suppress(OSError):
+                self.paths.inbox_overflow.unlink()
+        log_event(
+            _LOGGER,
+            logging.INFO,
+            "inbox_overflow_promoted",
+            promoted=len(take),
+            remaining=len(rest),
+        )
+        return len(take)
+
+    def append_inbox_locked(self, records: Sequence[Mapping[str, Any]]) -> tuple[int, int]:
+        """Append inbox items under `inbox.lock`, spilling excess oldest items to overflow.
+
+        Returns `(primary_written_count, spilled_to_overflow_count)`.
+        """
+        if not records:
+            return 0, 0
+        self.ensure_dir()
+        cap = max(1, self.config.limits.inbox_max_items)
+        new_lines = [json.dumps(dict(rec), ensure_ascii=False) for rec in records]
+        with file_lock(self._lock_for(self.paths.inbox, self.paths.inbox_lock)):
+            existing: list[str] = []
+            if self.paths.inbox.exists():
+                with contextlib.suppress(OSError):
+                    existing = [
+                        line
+                        for line in self.paths.inbox.read_text(
+                            encoding="utf-8", errors="replace"
+                        ).splitlines()
+                        if line.strip()
+                    ]
+            total = len(existing) + len(new_lines)
+            if total <= cap:
+                with open(self.paths.inbox, "a", encoding="utf-8", newline="\n") as handle:
+                    for line in new_lines:
+                        handle.write(line + "\n")
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                set_private_mode(self.paths.inbox, 0o600)
+                return len(new_lines), 0
+
+            combined = existing + new_lines
+            spilled_lines = combined[:-cap]
+            kept = combined[-cap:]
+            with open(self.paths.inbox_overflow, "a", encoding="utf-8", newline="\n") as ov_handle:
+                for line in spilled_lines:
+                    ov_handle.write(line + "\n")
+                ov_handle.flush()
+                os.fsync(ov_handle.fileno())
+            set_private_mode(self.paths.inbox_overflow, 0o600)
+            self.atomic_write_text(self.paths.inbox, "\n".join(kept) + "\n")
+            log_event(
+                _LOGGER,
+                logging.WARNING,
+                "inbox_overflow_spilled",
+                spilled=len(spilled_lines),
+                cap=cap,
+                overflow_total=self.overflow_count(),
+            )
+            return min(len(new_lines), cap), len(spilled_lines)
+
+    def _drain_inbox_under_drain_lock(self) -> tuple[str, list[dict[str, Any]]]:
+        """Atomically drain `inbox.jsonl` into `inbox.archive.jsonl` while holding `drain.lock`."""
+        self.ensure_dir()
+        cap = max(1, self.config.limits.inbox_max_items)
+        work = self.paths.state_dir / f"inbox.processing.{os.getpid()}"
+
+        with file_lock(self._lock_for(self.paths.inbox, self.paths.inbox_lock)):
+            for orphan in sorted(self.paths.state_dir.glob("inbox.processing.*")):
+                if not orphan.is_file():
+                    continue
+                try:
+                    orphan_text = orphan.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    continue
+                if orphan_text:
+                    with open(self.paths.inbox, "a", encoding="utf-8", newline="\n") as handle:
+                        handle.write(orphan_text)
+                        if not orphan_text.endswith("\n"):
+                            handle.write("\n")
+                        handle.flush()
+                        os.fsync(handle.fileno())
+                    set_private_mode(self.paths.inbox, 0o600)
+                with contextlib.suppress(OSError):
+                    orphan.unlink()
+
+            has_primary = self.paths.inbox.exists() and self.paths.inbox.stat().st_size > 0
+            if not has_primary:
+                self._promote_overflow_unlocked(cap)
+                has_primary = self.paths.inbox.exists() and self.paths.inbox.stat().st_size > 0
+            if not has_primary:
+                return "empty", []
+            os.replace(self.paths.inbox, work)
+            set_private_mode(work, 0o600)
+
+        try:
+            raw_lines = [
+                line
+                for line in work.read_text(encoding="utf-8", errors="replace").splitlines()
+                if line.strip()
+            ]
+        except OSError:
+            with contextlib.suppress(OSError):
+                work.unlink()
+            return "empty", []
+
+        if not raw_lines:
+            with contextlib.suppress(OSError):
+                work.unlink()
+            return "empty", []
+
+        messages: list[dict[str, Any]] = []
+        for raw_line in raw_lines:
+            try:
+                parsed = json.loads(raw_line)
+            except json.JSONDecodeError:
+                parsed = None
+            if not isinstance(parsed, dict):
+                corrupt = self.paths.state_dir / f"inbox.corrupt.{int(time.time())}.{os.getpid()}"
+                os.replace(work, corrupt)
+                log_event(
+                    _LOGGER,
+                    logging.WARNING,
+                    "state_quarantined",
+                    path=work.name,
+                    reason="corrupt_jsonl",
+                    error_class=ErrorClass.STATE_CORRUPTION.value,
+                )
+                with file_lock(self._lock_for(self.paths.inbox, self.paths.inbox_lock)):
+                    self._promote_overflow_unlocked(cap)
+                return "corrupt", []
+            messages.append(parsed)
+
+        with file_lock(self._lock_for(self.paths.inbox_archive)):
+            with open(self.paths.inbox_archive, "a", encoding="utf-8", newline="\n") as arch:
+                for line in raw_lines:
+                    arch.write(line + "\n")
+                arch.flush()
+                os.fsync(arch.fileno())
+            set_private_mode(self.paths.inbox_archive, 0o600)
+        with contextlib.suppress(OSError):
+            work.unlink()
+
+        with file_lock(self._lock_for(self.paths.inbox, self.paths.inbox_lock)):
+            self._promote_overflow_unlocked(cap)
+        return "drained", messages
+
+    def drain_inbox_locked(self, *, non_blocking: bool = True) -> tuple[str, list[dict[str, Any]]]:
+        """Coordinate with `hooks/telegram-inbox.sh` via `drain.lock` and drain inbox once."""
+        self.ensure_dir()
+        if non_blocking:
+            with try_file_lock(self.paths.drain_lock) as acquired:
+                if not acquired:
+                    return "already_draining", []
+                return self._drain_inbox_under_drain_lock()
+        with file_lock(self.paths.drain_lock):
+            return self._drain_inbox_under_drain_lock()
 
     def read_jsonl(self, path: Path, limit: int | None = None) -> list[dict[str, Any]]:
         """Read valid JSON object lines from a JSONL file, skipping corrupted lines."""
@@ -223,8 +575,10 @@ class StateStore:
         merged.update(stored)
         return merged
 
-    def update_settings(self, patch: dict[str, Any]) -> dict[str, Any]:
-        """Atomically apply a settings patch without lost updates."""
+    def update_settings(self, patch: Mapping[str, Any]) -> dict[str, Any]:
+        """Atomically apply a settings patch without lost updates, validating timezone."""
+        if "timezone" in patch:
+            validate_timezone(str(patch["timezone"]))
 
         def _apply(current: dict[str, Any]) -> dict[str, Any]:
             merged = self.config.default_settings()
@@ -301,6 +655,99 @@ class StateStore:
         with file_lock(self._lock_for(self.paths.offset)):
             self.atomic_write_text(self.paths.offset, str(int(value)))
 
+    def mark_update_processed(self, update_id: int, now: float | None = None) -> bool:
+        """Record `update_id` idempotently; returns False if already processed."""
+        current_ts = now if now is not None else time.time()
+        key = str(int(update_id))
+        cap = max(10, self.config.limits.processed_updates_max)
+        recorded = [False]
+
+        def _apply(cur: dict[str, Any]) -> dict[str, Any]:
+            live: dict[str, float] = {
+                str(k): float(v)
+                for k, v in cur.items()
+                if isinstance(v, (int, float)) and (current_ts - float(v)) < _IDEMPOTENCY_TTL_S
+            }
+            if key in live:
+                return live
+            recorded[0] = True
+            live[key] = current_ts
+            if len(live) > cap:
+                ordered = sorted(live.items(), key=lambda pair: pair[1])
+                live = dict(ordered[-cap:])
+            return dict(live)
+
+        self.update_dict(self.paths.processed_updates, _apply)
+        return recorded[0]
+
+    def is_update_processed(self, update_id: int, now: float | None = None) -> bool:
+        """Return True if `update_id` was already processed within the idempotency window."""
+        current_ts = now if now is not None else time.time()
+        data = self.read_dict(self.paths.processed_updates)
+        ts = data.get(str(int(update_id)))
+        return isinstance(ts, (int, float)) and (current_ts - float(ts)) < _IDEMPOTENCY_TTL_S
+
+    def get_sent_idempotency(self, key: str, now: float | None = None) -> dict[str, Any] | None:
+        """Return recorded send idempotency state for `key` if unexpired."""
+        if not key:
+            return None
+        current_ts = now if now is not None else time.time()
+        data = self.read_dict(self.paths.sent_idempotency)
+        rec = data.get(key)
+        if not isinstance(rec, dict):
+            return None
+        ts = rec.get("ts")
+        if not isinstance(ts, (int, float)) or (current_ts - float(ts)) >= _IDEMPOTENCY_TTL_S:
+            return None
+        return dict(rec)
+
+    def record_sent_idempotency(
+        self,
+        key: str,
+        *,
+        chunks_sent: int,
+        total_chunks: int,
+        last_result: Mapping[str, Any],
+        now: float | None = None,
+    ) -> None:
+        """Atomically record progress/completion of a send keyed by `idempotency_key`."""
+        if not key:
+            return
+        current_ts = now if now is not None else time.time()
+        cap = max(10, self.config.limits.sent_idempotency_max)
+
+        def _apply(cur: dict[str, Any]) -> dict[str, Any]:
+            live: dict[str, dict[str, Any]] = {
+                str(k): dict(v)
+                for k, v in cur.items()
+                if isinstance(v, dict)
+                and isinstance(v.get("ts"), (int, float))
+                and (current_ts - float(v["ts"])) < _IDEMPOTENCY_TTL_S
+            }
+            live[key] = {
+                "ts": current_ts,
+                "chunks_sent": int(chunks_sent),
+                "total_chunks": int(total_chunks),
+                "completed": chunks_sent >= total_chunks,
+                "last_result": dict(last_result),
+            }
+            if len(live) > cap:
+                ordered = sorted(live.items(), key=lambda pair: float(pair[1].get("ts", 0.0)))
+                live = dict(ordered[-cap:])
+            return dict(live)
+
+        self.update_dict(self.paths.sent_idempotency, _apply)
+
+    def save_pending_albums(self, groups: Mapping[str, Any]) -> None:
+        """Persist buffered incomplete albums for crash recovery."""
+        payload = {str(k): dict(v) for k, v in groups.items() if isinstance(v, Mapping)}
+        self.update_dict(self.paths.albums_pending, lambda _cur: payload)
+
+    def load_pending_albums(self) -> dict[str, dict[str, Any]]:
+        """Load persisted buffered albums from disk."""
+        raw = self.read_dict(self.paths.albums_pending)
+        return {str(k): dict(v) for k, v in raw.items() if isinstance(v, dict)}
+
     def touch_heartbeat(self, path: Path, now: float | None = None) -> None:
         """Atomically update a heartbeat timestamp file."""
         ts = int(now if now is not None else time.time())
@@ -327,18 +774,28 @@ class StateStore:
         self.atomic_write_text(self.paths.last_send, str(ts))
 
     def record_pending(self, keys: Sequence[str], now: float | None = None) -> dict[str, Any]:
-        """Record active task keys in pending.json."""
+        """Record active task keys in pending.json with bounded cap."""
         ts = now if now is not None else time.time()
+        cap = max(1, self.config.limits.pending_max_items)
+        evicted = 0
 
         def _add(current: dict[str, Any]) -> dict[str, Any]:
-            out: dict[str, Any] = {
+            nonlocal evicted
+            out: dict[str, float] = {
                 str(k): float(v) for k, v in current.items() if isinstance(v, (int, float))
             }
             for key in keys:
                 out[key] = ts
-            return out
+            if len(out) > cap:
+                evicted = len(out) - cap
+                ordered = sorted(out.items(), key=lambda pair: pair[1])
+                out = dict(ordered[-cap:])
+            return dict(out)
 
-        return self.update_dict(self.paths.pending, _add)
+        res = self.update_dict(self.paths.pending, _add)
+        if evicted > 0:
+            log_event(_LOGGER, logging.WARNING, "pending_cap_evicted", evicted=evicted, cap=cap)
+        return res
 
     def clear_pending(self, chat_id: int | str, message_id: int | str) -> None:
         """Remove a single task key from pending.json without clobbering concurrent tasks."""
@@ -459,6 +916,8 @@ class StateStore:
                 log_event(_LOGGER, logging.WARNING, "rotate_failed", file=name, error=str(exc))
 
         self._prune_ttl_map(self.paths.cancel, self.config.timing.cancel_ttl_s, current_ts)
+        self._prune_ttl_map(self.paths.processed_updates, _IDEMPOTENCY_TTL_S, current_ts)
+        self._prune_ts_records(self.paths.sent_idempotency, _IDEMPOTENCY_TTL_S, current_ts)
         self._prune_ts_records(
             self.paths.suggestions, self.config.timing.suggestion_ttl_s, current_ts
         )

@@ -13,18 +13,25 @@ from telegram_bridge.domain.approvals import ApprovalService
 from telegram_bridge.domain.commands import CommandHandler
 from telegram_bridge.domain.language import LanguageService
 from telegram_bridge.domain.reminders import ReminderService
+from telegram_bridge.errors import classify_api_error
+from telegram_bridge.models import ButtonRows, CallbackContext, InboxItem
+from telegram_bridge.presentation.error_ui import format_user_error
 from telegram_bridge.presentation.i18n import (
     LANGUAGE_MODES,
+    bidi_ltr,
     format_language_mode_label,
     t,
 )
 from telegram_bridge.presentation.keyboards import (
+    build_heartbeat_buttons,
     build_keyboard,
     build_language_buttons,
+    build_panel_buttons,
     build_settings_buttons,
 )
 from telegram_bridge.state.store import StateStore
 from telegram_bridge.transport.protocol import TelegramTransport
+from telegram_bridge.tz import format_local_time, resolve_owner_timezone
 
 _PERSISTENT_PREFIXES: tuple[str, ...] = (
     "act:",
@@ -39,6 +46,9 @@ _PERSISTENT_PREFIXES: tuple[str, ...] = (
     "undo:",
     "img:",
     "mode:",
+    "panel:",
+    "hb:",
+    "diag:",
 )
 
 
@@ -87,29 +97,52 @@ class CallbackHandler:
     def _lang(self) -> str:
         return self.language.resolve()
 
-    def handle(self, cb: Mapping[str, Any]) -> list[dict[str, Any]]:
-        """Answer callback_query immediately and execute or queue its action safely."""
-        data = str(cb.get("data") or "")
+    def _parse_context(self, cb: Mapping[str, Any]) -> CallbackContext:
         msg = _as_map(cb.get("message"))
         chat = _as_map(msg.get("chat"))
         chat_id = chat.get("id", self.config.owner_id)
-        msg_id = msg.get("message_id")
+        chat_type = str(chat.get("type") or "private")
+        msg_id = msg.get("message_id") if isinstance(msg.get("message_id"), int) else None
+        raw_tid = msg.get("message_thread_id")
+        thread_id = raw_tid if isinstance(raw_tid, int) else None
+        data = str(cb.get("data") or "")
         markup = _as_map(msg.get("reply_markup"))
         raw_keyboard = markup.get("inline_keyboard")
-        kb_rows = raw_keyboard if isinstance(raw_keyboard, list) else []
-
+        kb_rows = tuple(
+            tuple(btn for btn in row if isinstance(btn, Mapping))
+            for row in (raw_keyboard if isinstance(raw_keyboard, list) else [])
+            if isinstance(row, list)
+        )
         label = ""
         for row in kb_rows:
-            if not isinstance(row, list):
-                continue
             for btn in row:
-                if isinstance(btn, Mapping) and btn.get("callback_data") == data:
+                if btn.get("callback_data") == data:
                     label = str(btn.get("text") or "")
+        return CallbackContext(
+            callback_id=cb.get("id"),
+            data=data,
+            chat_id=chat_id,
+            chat_type=chat_type,
+            message_id=msg_id,
+            thread_id=thread_id,
+            message_text=str(msg.get("text") or ""),
+            label=label,
+            keyboard_rows=kb_rows,
+        )
+
+    def handle(self, cb: Mapping[str, Any]) -> list[InboxItem]:
+        """Answer callback_query immediately and execute or queue its action safely."""
+        ctx = self._parse_context(cb)
+        data = ctx.data
+        msg = _as_map(cb.get("message"))
+        chat_id = ctx.chat_id
+        msg_id = msg.get("message_id")
+        label = ctx.label
 
         self.transport.call(
             "answerCallbackQuery",
             {
-                "callback_query_id": cb.get("id"),
+                "callback_query_id": ctx.callback_id,
                 "text": f"✓ {label}"[:60] if label else "✓",
             },
         )
@@ -121,12 +154,10 @@ class CallbackHandler:
             and isinstance(msg_id, int)
             and label
             and not label.startswith("✓")
-            and kb_rows
+            and ctx.keyboard_rows
         ):
             updated_rows = [
-                [_preserve_button_with_mark(b, data) for b in row if isinstance(b, Mapping)]
-                for row in kb_rows
-                if isinstance(row, list)
+                [_preserve_button_with_mark(b, data) for b in row] for row in ctx.keyboard_rows
             ]
             self.transport.call(
                 "editMessageReplyMarkup",
@@ -149,9 +180,9 @@ class CallbackHandler:
         if data.startswith("cmd:"):
             name = data[4:]
             fake_msg = {
-                "chat": {"id": chat_id, "type": chat.get("type", "private")},
+                "chat": {"id": chat_id, "type": ctx.chat_type},
                 "message_id": msg_id,
-                "message_thread_id": msg.get("message_thread_id"),
+                "message_thread_id": ctx.thread_id,
                 "text": "/" + name,
             }
             return self.commands.handle(fake_msg, "/" + name)
@@ -175,6 +206,12 @@ class CallbackHandler:
             return []
         if data.startswith("set:"):
             return self._handle_settings(chat_id, msg_id, data[4:])
+        if data.startswith("panel:"):
+            return self._handle_panel(chat_id, msg_id, data[6:])
+        if data.startswith("hb:"):
+            return self._handle_heartbeat(chat_id, msg_id, data[3:])
+        if data == "diag:bundle":
+            return self._handle_diag_bundle(chat_id)
         if data.startswith("lang:"):
             return self._handle_language_pick(chat_id, msg_id, data[5:])
         if data.startswith("stop:"):
@@ -234,7 +271,209 @@ class CallbackHandler:
         self.commands.send_local(chat_id, t("callback.stale", lang))
         return []
 
-    def _handle_settings(self, chat_id: int | str, msg_id: Any, key: str) -> list[dict[str, Any]]:
+    def _handle_diag_bundle(self, chat_id: int | str) -> list[InboxItem]:
+        lang = self._lang()
+        bundle_path = self.commands.status_cmds.export_diag_bundle()
+        caption = t("diag.bundle.sent", lang)
+        send_media = self.commands.ctx.send_media_fn
+        if send_media is not None:
+            res = send_media(chat_id, "document", str(bundle_path), caption=caption, no_log=True)
+        else:
+            res = self.transport.upload_file(
+                "sendDocument",
+                chat_id,
+                "document",
+                bundle_path,
+                {"caption": caption, "parse_mode": "HTML"},
+                no_log=True,
+            )
+        if not res.get("ok"):
+            err_cls = str(res.get("error_class") or classify_api_error(res).value)
+            body, btns = format_user_error(
+                err_cls, lang, message_safe=True, retry_data="diag:bundle"
+            )
+            self.commands.send_local(chat_id, body, buttons=btns)
+        return []
+
+    def _edit_or_send(
+        self,
+        chat_id: int | str,
+        msg_id: Any,
+        text: str,
+        buttons: ButtonRows | None = None,
+    ) -> None:
+        if isinstance(msg_id, int):
+            markup = build_keyboard(
+                buttons if buttons is not None else [], limits=self.config.limits
+            )
+            res = self.transport.call(
+                "editMessageText",
+                {
+                    "chat_id": chat_id,
+                    "message_id": msg_id,
+                    "text": text,
+                    "parse_mode": "HTML",
+                    "reply_markup": markup,
+                },
+                no_log=True,
+            )
+            if res.get("ok"):
+                return
+        self.commands.send_local(chat_id, text, buttons=buttons)
+
+    def _handle_panel(self, chat_id: int | str, msg_id: Any, tab: str) -> list[InboxItem]:
+        lang = self._lang()
+        if tab == "main":
+            self._edit_or_send(
+                chat_id, msg_id, self.commands.panel_text(), build_panel_buttons(lang)
+            )
+            return []
+        if tab == "status":
+            self._edit_or_send(
+                chat_id,
+                msg_id,
+                self.commands.status_text(),
+                [
+                    [
+                        {"text": t("status.btn.refresh", lang), "data": "panel:status"},
+                        {"text": t("panel.btn.back", lang), "data": "panel:main"},
+                    ]
+                ],
+            )
+            return []
+        if tab == "settings":
+            cur = self.store.get_settings()
+            self._edit_or_send(
+                chat_id,
+                msg_id,
+                t("settings.title", lang),
+                build_settings_buttons(cur, lang, detected_lang=self.language.detected()),
+            )
+            return []
+        if tab == "grants":
+            now = time.time()
+            grants = self.approvals.list_grants(now)
+            settings = self.store.get_settings()
+            zone, _tz_name, _ = resolve_owner_timezone(settings, self.config.timezone)
+            if not grants:
+                self._edit_or_send(
+                    chat_id,
+                    msg_id,
+                    t("panel.grants.empty", lang),
+                    [[{"text": t("panel.btn.back", lang), "data": "panel:main"}]],
+                )
+                return []
+            lines = "\n".join(
+                f"• {bidi_ltr(html.escape(cat))} → "
+                f"{bidi_ltr(format_local_time(exp, zone, '%H:%M'))}"
+                for cat, exp in sorted(grants.items())
+            )
+            self._edit_or_send(
+                chat_id,
+                msg_id,
+                t("panel.grants.title", lang, lines=lines),
+                [
+                    [{"text": t("panel.grants.btn.revoke", lang), "data": "panel:grants_revoke"}],
+                    [{"text": t("panel.btn.back", lang), "data": "panel:main"}],
+                ],
+            )
+            return []
+        if tab == "grants_revoke":
+            self._edit_or_send(
+                chat_id,
+                msg_id,
+                t("panel.grants.confirm", lang),
+                [
+                    [
+                        {
+                            "text": t("panel.grants.btn.yes", lang),
+                            "data": "panel:grants_revoke_confirm",
+                        },
+                        {"text": t("panel.grants.btn.no", lang), "data": "panel:grants"},
+                    ]
+                ],
+            )
+            return []
+        if tab == "grants_revoke_confirm":
+            self.approvals.revoke_grant()
+            self._edit_or_send(
+                chat_id,
+                msg_id,
+                t("panel.grants.revoked", lang),
+                [[{"text": t("panel.btn.back", lang), "data": "panel:main"}]],
+            )
+            return []
+        if tab == "diag":
+            self._edit_or_send(
+                chat_id,
+                msg_id,
+                self.commands.diag_text(),
+                [
+                    [
+                        {"text": t("diag.btn.refresh", lang), "data": "panel:diag"},
+                        {"text": t("diag.btn.bundle", lang), "data": "diag:bundle"},
+                    ],
+                    [{"text": t("panel.btn.back", lang), "data": "panel:main"}],
+                ],
+            )
+            return []
+        if tab == "doctor":
+            self._edit_or_send(
+                chat_id,
+                msg_id,
+                self.commands.doctor_text(),
+                [[{"text": t("panel.btn.back", lang), "data": "panel:main"}]],
+            )
+            return []
+        if tab == "heartbeat":
+            return self._handle_heartbeat(chat_id, msg_id, "refresh")
+        self.commands.send_local(chat_id, t("callback.stale", lang))
+        return []
+
+    def _handle_heartbeat(self, chat_id: int | str, msg_id: Any, action: str) -> list[InboxItem]:
+        lang = self._lang()
+        hb = self.commands.status_cmds._heartbeat_svc()
+        if action == "on":
+            hb.set_enabled(True)
+        elif action == "off":
+            hb.set_enabled(False)
+        elif action == "reset_routine":
+            self._edit_or_send(
+                chat_id,
+                msg_id,
+                t("hb.btn.reset_routine", lang),
+                [
+                    [
+                        {
+                            "text": t("hb.btn.reset_confirm", lang),
+                            "data": "hb:reset_routine_confirm",
+                        },
+                        {"text": t("panel.grants.btn.no", lang), "data": "hb:refresh"},
+                    ]
+                ],
+            )
+            return []
+        elif action == "reset_routine_confirm":
+            hb.reset_learned_routine()
+            self.commands.send_local(chat_id, t("hb.routine.reset", lang))
+        elif action != "refresh":
+            self.commands.send_local(chat_id, t("callback.stale", lang))
+            return []
+
+        settings = self.store.get_settings()
+        self._edit_or_send(
+            chat_id,
+            msg_id,
+            hb.render_report(lang),
+            build_heartbeat_buttons(
+                bool(settings.get("heartbeat_enabled", False)),
+                bool(settings.get("learned_routine_enabled", False)),
+                lang,
+            ),
+        )
+        return []
+
+    def _handle_settings(self, chat_id: int | str, msg_id: Any, key: str) -> list[InboxItem]:
         if key == "close":
             if isinstance(msg_id, int):
                 self.transport.call("deleteMessage", {"chat_id": chat_id, "message_id": msg_id})
@@ -276,7 +515,7 @@ class CallbackHandler:
 
     def _handle_language_pick(
         self, chat_id: int | str, msg_id: Any, choice: str
-    ) -> list[dict[str, Any]]:
+    ) -> list[InboxItem]:
         if choice not in LANGUAGE_MODES:
             self.commands.send_local(chat_id, t("callback.stale", self._lang()))
             return []
@@ -300,7 +539,7 @@ class CallbackHandler:
 
     def _handle_action(
         self, chat_id: int | str, msg: Mapping[str, Any], data: str
-    ) -> list[dict[str, Any]]:
+    ) -> list[InboxItem]:
         parts = data.split(":", 2)
         if len(parts) != 3:
             self.commands.send_local(chat_id, t("callback.stale", self._lang()))
@@ -309,7 +548,7 @@ class CallbackHandler:
         if action not in ("regen", "short", "long", "file", "tr", "cont"):
             self.commands.send_local(chat_id, t("callback.stale", self._lang()))
             return []
-        item: dict[str, Any] = {
+        item: InboxItem = {
             "type": "action",
             "action": action,
             "chat_id": chat_id,
@@ -322,7 +561,7 @@ class CallbackHandler:
             item["progress"] = [r for r in progress_rows if str(r.get("task")) == src][-20:]
         return [item]
 
-    def _handle_suggestion(self, chat_id: int | str, msg_id: Any, sid: str) -> list[dict[str, Any]]:
+    def _handle_suggestion(self, chat_id: int | str, msg_id: Any, sid: str) -> list[InboxItem]:
         sug = self.store.read_dict(self.store.paths.suggestions)
         rec = sug.get(sid)
         if (
@@ -343,9 +582,7 @@ class CallbackHandler:
         self.commands.send_local(chat_id, t("suggestion.expired", self._lang()))
         return []
 
-    def _handle_save_bookmark(
-        self, chat_id: int | str, msg: Mapping[str, Any]
-    ) -> list[dict[str, Any]]:
+    def _handle_save_bookmark(self, chat_id: int | str, msg: Mapping[str, Any]) -> list[InboxItem]:
         entry = {
             "id": uuid.uuid4().hex[:8],
             "text": str(msg.get("text") or msg.get("caption") or ""),
@@ -361,7 +598,7 @@ class CallbackHandler:
         self.commands.send_local(chat_id, t("saved.added", self._lang()))
         return []
 
-    def _handle_saved_action(self, chat_id: int | str, data: str) -> list[dict[str, Any]]:
+    def _handle_saved_action(self, chat_id: int | str, data: str) -> list[InboxItem]:
         lang = self._lang()
         prefix, token = data.split(":", 1)
         is_delete = prefix == "svd"
@@ -411,9 +648,7 @@ class CallbackHandler:
             self.commands.send_local(chat_id, html.escape(str(rec.get("text") or "")))
         return []
 
-    def _handle_prompt_action(
-        self, chat_id: int | str, msg_id: Any, data: str
-    ) -> list[dict[str, Any]]:
+    def _handle_prompt_action(self, chat_id: int | str, msg_id: Any, data: str) -> list[InboxItem]:
         lang = self._lang()
         prefix, raw_idx = data.split(":", 1)
         idx = _parse_non_negative_int(raw_idx)
@@ -450,12 +685,13 @@ class CallbackHandler:
         self.commands.send_local(chat_id, t("prompts.missing", lang))
         return []
 
-    def _handle_file_resend(self, chat_id: int | str, raw_idx: str) -> list[dict[str, Any]]:
+    def _handle_file_resend(self, chat_id: int | str, raw_idx: str) -> list[InboxItem]:
+        lang = self._lang()
         idx = _parse_non_negative_int(raw_idx)
         files = self.store.read_jsonl(self.store.paths.sent_files, limit=10)
         rev = list(reversed(files))
         if idx is None or idx >= len(rev):
-            self.commands.send_local(chat_id, t("files.missing", self._lang()))
+            self.commands.send_local(chat_id, t("files.missing", lang))
             return []
         rec = rev[idx]
         kind = str(rec.get("kind") or "document")
@@ -467,10 +703,16 @@ class CallbackHandler:
             "sendVideo": "video",
             "sendAnimation": "animation",
         }.get(method, "document")
-        self.transport.call(method, {"chat_id": chat_id, key: rec["file_id"]})
+        res = self.transport.call(method, {"chat_id": chat_id, key: rec["file_id"]})
+        if not res.get("ok"):
+            err_cls = str(res.get("error_class") or classify_api_error(res).value)
+            body, btns = format_user_error(
+                err_cls, lang, message_safe=True, retry_data=f"file:{idx}"
+            )
+            self.commands.send_local(chat_id, body, buttons=btns)
         return []
 
-    def _handle_undo(self, chat_id: int | str, msg_id: Any, raw_mid: str) -> list[dict[str, Any]]:
+    def _handle_undo(self, chat_id: int | str, msg_id: Any, raw_mid: str) -> list[InboxItem]:
         lang = self._lang()
         mid = _parse_non_negative_int(raw_mid)
         if isinstance(msg_id, int):
@@ -504,9 +746,7 @@ class CallbackHandler:
             self.commands.send_local(chat_id, t("undo.cancelled", lang))
         return []
 
-    def _handle_photo_menu(
-        self, chat_id: int | str, msg_id: Any, data: str
-    ) -> list[dict[str, Any]]:
+    def _handle_photo_menu(self, chat_id: int | str, msg_id: Any, data: str) -> list[InboxItem]:
         lang = self._lang()
         parts = data.split(":", 2)
         if len(parts) != 3:
@@ -553,7 +793,7 @@ class CallbackHandler:
             }
         ]
 
-    def _handle_reminder(self, chat_id: int | str, msg_id: Any, data: str) -> list[dict[str, Any]]:
+    def _handle_reminder(self, chat_id: int | str, msg_id: Any, data: str) -> list[InboxItem]:
         lang = self._lang()
         parts = data.split(":", 2)
         if len(parts) != 3:
@@ -591,7 +831,7 @@ class CallbackHandler:
                 )
         return []
 
-    def _handle_approval(self, chat_id: int | str, msg_id: Any, data: str) -> list[dict[str, Any]]:
+    def _handle_approval(self, chat_id: int | str, msg_id: Any, data: str) -> list[InboxItem]:
         lang = self._lang()
         parts = data.split(":", 2)
         if len(parts) != 3:

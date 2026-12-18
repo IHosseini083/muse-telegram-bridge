@@ -1,0 +1,332 @@
+"""Typed boundary dataclasses and TypedDicts for Telegram updates, state, and results."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any, Literal, TypedDict
+
+
+class DocumentMeta(TypedDict, total=False):
+    """Normalized Telegram document metadata."""
+
+    file_id: str
+    file_name: str | None
+    mime_type: str | None
+
+
+class VideoMeta(TypedDict, total=False):
+    """Normalized Telegram video metadata."""
+
+    file_id: str
+
+
+class WorkerPrefs(TypedDict, total=False):
+    """Resolved user preferences embedded into queued inbox items."""
+
+    length: str
+    voice_lock: bool
+    actions: bool
+    suggest: bool
+    timer: bool
+    stream: bool
+    rich: bool
+    language: str
+    language_mode: str
+
+
+class InboxItem(TypedDict, total=False):
+    """Normalized work item written to `inbox.jsonl` and consumed by Muse workers."""
+
+    type: str | None
+    update_id: int | None
+    idempotency_key: str
+    correlation_id: str
+    queued_at: float
+    queued_during_dormancy: bool
+    require_confirmation_for_sensitive: bool
+    message_id: int | str | None
+    chat_id: int | str
+    text: str
+    message_thread_id: int | None
+    thinking: str
+    group_title: str | None
+    photo_file_id: str | None
+    document: DocumentMeta
+    video: VideoMeta
+    animation_file_id: str | None
+    sticker_emoji: str | None
+    location: dict[str, Any]
+    venue: dict[str, Any]
+    contact: dict[str, Any]
+    poll: dict[str, Any]
+    reply_to_text: str
+    reply_to_message_id: int | None
+    reply_photo_file_id: str | None
+    reply_document: DocumentMeta
+    quoted_part: str
+    forwarded_from: str
+    media_group_id: str
+    photos: list[str]
+    documents: list[DocumentMeta]
+    videos: list[VideoMeta]
+    mode: str | None
+    action: str
+    answer_text: str
+    progress: list[dict[str, Any]]
+    decision: str
+    title: str
+    plan: str
+    category: str
+    inline_message_id: str | None
+    inline_kind: str | None
+    inline_task: str | None
+    button_data: str
+    button_label: str
+    buttons_message_text: str
+    suggested: bool
+    image_action: str
+    photo_attached: bool
+    template: str
+    concurrent: bool
+    active_task_id: str
+    active_task_text: str
+    prefs: WorkerPrefs
+
+
+class ThinkingRecord(TypedDict, total=False):
+    """Per-task entry persisted in `thinking.json`."""
+
+    chat_id: int | str
+    mode: Literal["draft", "bubble"] | str
+    draft_id: int | None
+    bubble_id: int | None
+    thread_id: int | None
+    start: float
+    done: bool
+    last_edit: float
+    last_phase: str
+    phase: str
+    retry_until: float
+    lang: str
+
+
+class ReminderRecord(TypedDict, total=False):
+    """Persisted reminder item in `reminders.json`."""
+
+    id: str
+    ts: float
+    text: str
+    reply_to: int | None
+    done: bool
+    delivered: float
+    created_tz: str
+
+
+class ApprovalRecord(TypedDict, total=False):
+    """Persisted approval request in `approvals.json`."""
+
+    id: str
+    title: str
+    details: str
+    plan: str
+    category: str
+    risk: str
+    expires: float
+    reply_to: int | str | None
+    chat_id: int | str
+
+
+class UserSettings(TypedDict, total=False):
+    """Merged user settings stored in `settings.json`."""
+
+    length: str
+    language: str
+    anim: bool
+    actions: bool
+    effects: bool
+    suggest: bool
+    timer: bool
+    stream: bool
+    rich: bool
+    ephemeral: bool
+    quiet: bool
+    quiet_from: str
+    quiet_to: str
+    timezone: str
+    auto_topic: bool
+    voice_lock: bool
+    wake_notice: bool
+    heartbeat_enabled: bool
+    lease_duration_min: int
+    inactivity_cutoff_hours: int
+    sleep_quiet_from: str
+    sleep_quiet_to: str
+    idle_threshold_day_min: int
+    idle_threshold_night_min: int
+    probe_min_interval_min: int
+    max_wakes_per_day: int
+    task_no_progress_s: int
+    learned_routine_enabled: bool
+
+
+class ApiResult(TypedDict, total=False):
+    """Typed boundary result returned by Telegram transport and gateway methods."""
+
+    ok: bool
+    result: Any
+    error_code: int
+    description: str
+    parameters: dict[str, Any]
+    error_class: str
+    fallback_plain: bool
+    cancelled: bool
+    deduplicated: bool
+    rate_limited: bool
+    rate_limit_429: bool
+    skipped: bool
+    secret_blocked: bool
+
+
+@dataclass(frozen=True, slots=True)
+class UpdateEnvelope:
+    """Normalized firewall classification for an incoming Telegram Update."""
+
+    update_id: int | None
+    sender_id: int | None
+    kind: str | None
+    chat_id: int | str | None
+    raw: Mapping[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class CallbackContext:
+    """Typed parsed context for an incoming Telegram callback_query."""
+
+    callback_id: Any
+    data: str
+    chat_id: int | str
+    chat_type: str
+    message_id: int | None
+    thread_id: int | None
+    message_text: str
+    label: str
+    keyboard_rows: tuple[tuple[Mapping[str, Any], ...], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class PendingEntry:
+    """Active worker task entry keyed by `f"{chat_id}:{message_id}"`."""
+
+    task_key: str
+    start_ts: float
+
+
+class InlineButton(TypedDict, total=False):
+    """Telegram inline keyboard button payload."""
+
+    text: str
+    data: str
+    url: str
+    style: str
+    icon_custom_emoji_id: str
+    copy_text: dict[str, str]
+
+
+ButtonRows = list[list[InlineButton]]
+
+
+class LatencyStats(TypedDict):
+    """Rolling percentile summary for a metric series."""
+
+    count: int
+    p50: float
+    p95: float
+    max: float
+
+
+class MetricsSnapshot(TypedDict):
+    """Aggregated local counters, labeled counters, and latencies."""
+
+    counters: dict[str, int]
+    labeled: dict[str, dict[str, int]]
+    latencies: dict[str, LatencyStats]
+
+
+class HeartbeatWakeRecord(TypedDict):
+    """Recorded wake or scheduled-probe outcome entry."""
+
+    ts: float
+    reason: str
+    gap_s: float
+    processed: int
+
+
+class HeartbeatState(TypedDict, total=False):
+    """Persisted state machine record stored in `heartbeat.json`."""
+
+    state: str
+    state_reason: str
+    state_since_ts: float
+    last_owner_interaction_ts: float
+    last_owner_interaction_mono: float
+    last_owner_boot_id: str
+    lease_duration_s: float
+    lease_expires_ts: float
+    explicit_awake_until: float
+    explicit_awake_mono_until: float
+    dormant: bool
+    sleep_allowed_latched: bool
+    last_probe_ts: float
+    consecutive_empty_probes: int
+    consecutive_failed_probes: int
+    last_sleep_gap_s: float
+    last_sleep_gap_ts: float
+    last_wake_processed: int
+    last_error_class: str
+    wakes: list[HeartbeatWakeRecord]
+    wake_counts_by_day: dict[str, int]
+    owner_hour_histogram: dict[str, int]
+    learned_quiet_from: str
+    learned_quiet_to: str
+    learned_idle_day_min: int
+    learned_idle_night_min: int
+
+
+class HeartbeatSnapshot(TypedDict):
+    """Structured heartbeat diagnostics snapshot for `/heartbeat`, `/diag`, and CLI."""
+
+    enabled: bool
+    state: str
+    reason: str
+    threshold_min: int
+    timezone: str
+    timezone_error: str | None
+    local_time: str
+    lease_expires_ts: float
+    last_owner_interaction_ts: float
+    cutoff_remaining_s: float
+    last_sleep_gap_s: float
+    wakes_24h: int
+    wakes_24h_reasons: dict[str, int]
+    last_wake_processed: int
+    last_error_class: str
+    next_probe_at: float | None
+    learned_routine_enabled: bool
+    owner_hour_histogram: dict[str, int]
+    inbox_overflow_count: int
+
+
+class ProbeResult(TypedDict, total=False):
+    """JSON output returned by `bin/tg.py heartbeat-probe`."""
+
+    ok: bool
+    allowed: bool
+    probed: bool
+    action: str
+    state: str
+    reason: str
+    threshold_min: int
+    inbox_depth: int
+    loop_hb_age_s: int
+    messages: list[InboxItem]

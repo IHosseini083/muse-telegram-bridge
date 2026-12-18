@@ -11,6 +11,7 @@ from telegram_bridge.config import (
     is_stream_env_disabled,
 )
 from telegram_bridge.errors import ValidationError
+from telegram_bridge.models import ButtonRows
 from telegram_bridge.presentation.i18n import (
     DEFAULT_LOCALE,
     format_language_mode_label,
@@ -23,7 +24,7 @@ _LIMITS = TelegramLimits()
 _ALLOWED_STYLES: frozenset[str] = frozenset({"success", "danger", "primary"})
 
 
-def build_menu_buttons(lang: str = DEFAULT_LOCALE) -> list[list[dict[str, Any]]]:
+def build_menu_buttons(lang: str = DEFAULT_LOCALE) -> ButtonRows:
     """Build the main interactive command menu keyboard in the target language."""
     return [
         [
@@ -45,10 +46,48 @@ def build_menu_buttons(lang: str = DEFAULT_LOCALE) -> list[list[dict[str, Any]]]
     ]
 
 
+def build_panel_buttons(lang: str = DEFAULT_LOCALE) -> ButtonRows:
+    """Build the unified `/panel` hub inline keyboard."""
+    return [
+        [
+            {"text": t("panel.btn.status", lang), "data": "panel:status"},
+            {"text": t("panel.btn.settings", lang), "data": "panel:settings"},
+        ],
+        [
+            {"text": t("panel.btn.grants", lang), "data": "panel:grants"},
+            {"text": t("panel.btn.heartbeat", lang), "data": "panel:heartbeat"},
+        ],
+        [
+            {"text": t("panel.btn.diag", lang), "data": "panel:diag"},
+            {"text": t("panel.btn.doctor", lang), "data": "panel:doctor"},
+        ],
+    ]
+
+
+def build_heartbeat_buttons(
+    enabled: bool,
+    learned_enabled: bool,
+    lang: str = DEFAULT_LOCALE,
+) -> ButtonRows:
+    """Build inline controls for `/heartbeat` and the panel heartbeat tab."""
+    toggle_btn = (
+        {"text": t("hb.btn.disable", lang), "data": "hb:off", "style": "danger"}
+        if enabled
+        else {"text": t("hb.btn.enable", lang), "data": "hb:on", "style": "success"}
+    )
+    rows: ButtonRows = [
+        [toggle_btn, {"text": t("hb.btn.refresh", lang), "data": "hb:refresh"}],  # type: ignore[list-item]
+    ]
+    if learned_enabled:
+        rows.append([{"text": t("hb.btn.reset_routine", lang), "data": "hb:reset_routine"}])
+    rows.append([{"text": t("panel.btn.back", lang), "data": "panel:main"}])
+    return rows
+
+
 def build_language_buttons(
     current_mode: str,
     lang: str = DEFAULT_LOCALE,
-) -> list[list[dict[str, Any]]]:
+) -> ButtonRows:
     """Build the explicit `/language` picker keyboard with active selection marked."""
     norm = normalize_language_mode(current_mode)
 
@@ -66,7 +105,7 @@ def build_language_buttons(
 
 
 # Backward-compatible Persian defaults for callers importing constants directly.
-MENU_BUTTONS: list[list[dict[str, Any]]] = build_menu_buttons(DEFAULT_LOCALE)
+MENU_BUTTONS: ButtonRows = build_menu_buttons(DEFAULT_LOCALE)
 HELP_FA: str = t("help.body", DEFAULT_LOCALE)
 
 
@@ -154,7 +193,7 @@ def build_settings_buttons(
     lang: str = DEFAULT_LOCALE,
     *,
     detected_lang: str | None = None,
-) -> list[list[dict[str, Any]]]:
+) -> ButtonRows:
     """Render the localized interactive inline settings toggle panel."""
     ui_lang = normalize_locale(lang)
 

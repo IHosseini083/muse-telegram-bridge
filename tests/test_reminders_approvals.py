@@ -101,10 +101,12 @@ def test_approval_atomic_single_use_and_ttl(bridge_env: BridgeEnv) -> None:
         now=now,
     )
 
-    # First consume succeeds and grants session when decision == "session"
+    # First consume succeeds and grants session when decision == "session" (2h cap)
     consumed = svc.consume(rec["id"], "session", now=now + 10)
     assert consumed is not None
     assert svc.is_granted("fs_delete", now=now + 20) is True
+    assert svc.is_granted("fs_delete", now=now + 7200) is True
+    assert svc.is_granted("fs_delete", now=now + 7215) is False
 
     # Second consume of same approval MUST return None (no double execution)
     assert svc.consume(rec["id"], "once", now=now + 11) is None

@@ -118,6 +118,69 @@ def test_stranger_firewall_zero_calls_all_update_types(bridge_env: BridgeEnv) ->
             "inline_query": {"id": "iq1", "from": {"id": STRANGER}, "query": "test"},
         },
         {
+            "update_id": 112,
+            "message": {
+                "message_id": 12,
+                "from": {"id": STRANGER},
+                "chat": {"id": STRANGER, "type": "private"},
+                "text": "/heartbeat",
+            },
+        },
+        {
+            "update_id": 113,
+            "message": {
+                "message_id": 13,
+                "from": {"id": STRANGER},
+                "chat": {"id": STRANGER, "type": "private"},
+                "text": "/awake 2h",
+            },
+        },
+        {
+            "update_id": 114,
+            "message": {
+                "message_id": 14,
+                "from": {"id": STRANGER},
+                "chat": {"id": STRANGER, "type": "private"},
+                "text": "/timezone Asia/Tehran",
+            },
+        },
+        {
+            "update_id": 115,
+            "message": {
+                "message_id": 15,
+                "from": {"id": STRANGER},
+                "chat": {"id": STRANGER, "type": "private"},
+                "text": "/doctor",
+            },
+        },
+        {
+            "update_id": 116,
+            "callback_query": {
+                "id": "cb_p",
+                "from": {"id": STRANGER},
+                "data": "panel:grants",
+                "message": {"message_id": 16, "chat": {"id": STRANGER, "type": "private"}},
+            },
+        },
+        {
+            "update_id": 117,
+            "callback_query": {
+                "id": "cb_h",
+                "from": {"id": STRANGER},
+                "data": "hb:off",
+                "message": {"message_id": 17, "chat": {"id": STRANGER, "type": "private"}},
+            },
+        },
+        {
+            "update_id": 118,
+            "callback_query": {
+                "id": "cb_d",
+                "from": {"id": STRANGER},
+                "data": "diag:bundle",
+                "message": {"message_id": 18, "chat": {"id": STRANGER, "type": "private"}},
+            },
+        },
+        {
             "update_id": 103,
             "chosen_inline_result": {
                 "result_id": "ask",

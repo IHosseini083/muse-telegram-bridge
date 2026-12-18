@@ -32,6 +32,7 @@ def run_suite() -> list[str]:
     orig_tg_owner = tg.OWNER_ID
     orig_tg_bot_user = tg.BOT_USERNAME
     orig_tg_bot_id = tg.BOT_ID
+    orig_tg_tz = tg.TIMEZONE
     orig_listener_state = listener.STATE
     orig_listener_owner = listener.OWNER
     orig_tg_call = tg.call
@@ -45,6 +46,7 @@ def run_suite() -> list[str]:
     tg.OWNER_ID = fake_owner
     tg.BOT_USERNAME = fake_bot_username
     tg.BOT_ID = fake_bot_id
+    tg.TIMEZONE = "Asia/Tehran"
     listener.STATE = state
     listener.OWNER = fake_owner
     listener.INBOX = os.path.join(state, "inbox.jsonl")
@@ -332,6 +334,7 @@ def run_suite() -> list[str]:
         tg.OWNER_ID = orig_tg_owner
         tg.BOT_USERNAME = orig_tg_bot_user
         tg.BOT_ID = orig_tg_bot_id
+        tg.TIMEZONE = orig_tg_tz
         listener.STATE = orig_listener_state
         listener.OWNER = orig_listener_owner
         tg.call = orig_tg_call

@@ -7,14 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-18
+
 ### Security
-- Session approval grants capped at 2 hours (was 24h), listed with remaining time in `/panel`, and revocable there; grants never replace Muse app approval/payment/login cards for sensitive actions.
+- Session approval grants capped at 2 hours (was 24h), listed with remaining time in `/panel`, and revocable there or via `/new`; grants never replace Muse app approval/payment/login cards for sensitive actions.
 - Group/inline data fence in the worker prompt: public answers only, no personal memory/files/connector data without explicit in-the-moment confirmation.
 
+### Added
+- **Unified Error Taxonomy & Strict Owner Timezone Clock (`telegram_bridge/errors.py`, `telegram_bridge/tz.py`, `telegram_bridge/models.py`):**
+  - Classified all failures (`auth`, `forbidden`, `conflict`, `rate_limit`, `telegram_5xx`, `network_timeout`, `malformed_update`, `state_corruption`, `user_input`, `cancelled`) with explicit retry/backoff+jitter (never clamping Telegram's `retry_after`), 3-state half-open `CircuitBreaker` (with `getUpdates` exempt), and quarantine policies.
+  - Enforced strict owner IANA timezone evaluation across quiet hours, sleep thresholds, reminders, scheduled probes, `/status`, `/diag`, `/heartbeat`, `/doctor`, and `/timezone`: unset timezones fail closed at startup (`validate_runtime`) and surface errors in `/doctor`/`/diag`/`/heartbeat`; invalid stored values fail visibly and fall back loudly to configured zone.
+- **State Robustness & Crash Idempotency (`telegram_bridge/state/store.py`, `telegram_bridge/state/metrics.py`):**
+  - Schema-versioned JSON state files (`_schema_version: 1`) with transparent v0→v1 migration, hard refusal (`FutureSchemaError`) on unsupported future schemas instead of wiping/quarantining, corruption quarantine (`*.corrupt.*`) for malformed JSON/types, zero-loss inbox overflow spill (`inbox.overflow.jsonl`) + owner alert + `/diag`/`/heartbeat` visibility, bounded `pending.json` cap, exception-safe `poll_once` offset/dedup commit (holding offset and skipping processed-mark on dispatch failures), `update_id` deduplication (`processed_updates.json`), multi-chunk send idempotency (`sent_idempotency.json`), batched type-safe `MetricsStore`, and crash-resilient album persistence (`albums_pending.json`).
+- **UX & Diagnostics (`telegram_bridge/presentation/error_ui.py`, `telegram_bridge/domain/commands_status.py`, `telegram_bridge/domain/callbacks.py`):**
+  - Unified `/panel` hub for status, settings, 2h session grants (listed and revocable in `/panel` or `/status`), heartbeat, diagnostics, and `/doctor` (zero-token, zero-spam health checks with fix hints).
+  - Plain-language verdicts on `/status` and `/diag` with root-cause fault distinction (`vm_sleep`, `listener_crash`, `telegram_outage`, `hook_stall`) and production error paths routed through the localized 3-part `format_user_error` contract.
+- **Structured Logging & Redacted Diagnostic Bundle (`telegram_bridge/logging_utils.py`, `telegram_bridge/domain/diag_bundle.py`):**
+  - Strict `EVENT_TAXONOMY` enforcement in `log_event` with `chat_id:message_id` correlation IDs (`cid`) preserved across background feedback threads, scrubbed exception tracebacks, bounded `RotatingFileHandler`, empty-poll suppression, local-only `MetricsStore`, and `export-diag` / `diag:bundle` export (secrets and message content excluded).
+- **Silent Heartbeat & Adaptive Sleep Policy (`telegram_bridge/domain/heartbeat.py`, `hooks/heartbeat-probe.sh`):**
+  - Explicit presence state machine (`AWAKE`, `LEASE_ACTIVE`, `IDLE`, `SLEEP_ALLOWED`, `DEGRADED`, `DORMANT_MANUAL_WAKE`) using monotonic/boottime elapsed tracking (immune to wall-clock NTP jumps) for leases/cutoffs and owner timezone for clock windows.
+  - Full-rate lease window (default 2h) stepping down to `IDLE` progressive backoff (15→30→60m) until `SLEEP_ALLOWED` (90m inside `00:00`–`07:00` owner-timezone quiet hours, 4h daytime; no active-hours cutoff), blocked by progressing tasks/queued items/approvals/imminent reminders/explicit `/awake` leases, with hysteresis, degraded no-progress detection, opt-in-only routine histogram (`learned_routine_enabled`), `/heartbeat` + `/awake` commands (with disabled guard on `/awake`), immediate `/heartbeat off` kill switch, hard 12h inactivity cutoff unaffected by reactions/group non-mentions, silent wake by default (`wake_notice: false`), and no auto-resume in dormancy or for sensitive unfinished work.
+  - Complete end-to-end probe contract (`bin/tg.py heartbeat-probe --check-only|--drain`, `hooks/heartbeat-probe.sh`) coordinated via shared `drain.lock` + `inbox.lock` and counting empty probes toward `max_wakes_per_day`, shipped **disabled by default** (**NOT YET VERIFIED LIVE**).
+
 ### Changed
-- Availability wording corrected to match Muse docs (computer stays on; temporary unavailability only during VM replacement/maintenance or outages).
+- Availability wording aligned with Muse docs (computer stays on; temporary unavailability only during sleep/inactive state, VM replacement/maintenance, or outages).
 - Install-time `~/AGENTS.md`/memory changes now require explicit user opt-in.
-- Documented state-directory export/reset coverage limits, manual cleanup, and listener health-check guidance; refreshed stale `CONNECTOR.md` verification notes.
+- Documented state-directory export/reset coverage limits, manual cleanup, and listener health-check guidance; refreshed `CONNECTOR.md` verification notes.
+- Split `telegram_bridge/entrypoints/gateway.py` into `gateway_send.py`, `gateway_media.py`, `gateway_cli.py`, and `gateway.py` facade.
+- Split `telegram_bridge/domain/commands.py` into `commands_registry.py` plus cohesive group modules (`commands_status.py`, `commands_history.py`, `commands_settings.py`, `commands_reminders.py`, `commands_modes.py`, and `commands.py` facade).
 
 ## [1.1.0] - 2026-12-17
 

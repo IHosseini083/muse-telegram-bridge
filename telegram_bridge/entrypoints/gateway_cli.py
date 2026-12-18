@@ -1,0 +1,645 @@
+"""CLI argument parsing and subcommand dispatch for `bin/tg.py`."""
+
+from __future__ import annotations
+
+import argparse
+import html
+import json
+import sys
+from collections.abc import Sequence
+from contextlib import suppress
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from telegram_bridge.config import BridgeConfig
+from telegram_bridge.domain.bot_settings import BotFullInfo, sync_bot_settings
+from telegram_bridge.domain.diag_bundle import (
+    build_redacted_diag_bundle,
+    export_redacted_diag_bundle,
+)
+from telegram_bridge.domain.heartbeat import HeartbeatService
+from telegram_bridge.domain.probe105 import run_probe_105
+from telegram_bridge.domain.reminders import parse_when
+from telegram_bridge.domain.security import sanitize_code_lang, validate_https_url
+from telegram_bridge.errors import SecurityError, StateError, ValidationError
+from telegram_bridge.presentation.i18n import t
+from telegram_bridge.state.store import StateStore
+from telegram_bridge.transport.client import TelegramClient
+from telegram_bridge.transport.protocol import ApiResponse, TelegramTransport
+from telegram_bridge.tz import resolve_owner_timezone, validate_timezone
+
+if TYPE_CHECKING:
+    from telegram_bridge.entrypoints.gateway import TelegramGateway
+
+
+def _read_text_arg(value: str | None) -> str:
+    return sys.stdin.read() if value == "-" else (value or "")
+
+
+def build_arg_parser(default_owner_id: int) -> argparse.ArgumentParser:
+    """Build the backward-compatible tg.py CLI argument parser."""
+    parser = argparse.ArgumentParser(prog="tg.py")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("send")
+    s.add_argument("--chat", required=True)
+    s.add_argument("--text", default="-")
+    s.add_argument("--html", action="store_true")
+    s.add_argument("--reply-to")
+    s.add_argument("--quote")
+    s.add_argument("--buttons")
+    s.add_argument("--silent", action="store_true")
+    s.add_argument("--no-preview", action="store_true")
+    s.add_argument("--preview-url")
+    s.add_argument("--preview-small", action="store_true")
+    s.add_argument("--preview-large", action="store_true")
+    s.add_argument("--preview-above", action="store_true")
+    s.add_argument("--effect")
+    s.add_argument("--long", default="auto", choices=["auto", "split", "file"])
+    s.add_argument("--title")
+    s.add_argument("--file-name")
+    s.add_argument("--summary")
+    s.add_argument("--actions", action="store_true")
+    s.add_argument("--suggest", nargs="*")
+    s.add_argument("--rich", action="store_true")
+    s.add_argument("--task")
+    s.add_argument("--thread")
+    s.add_argument("--idempotency-key")
+    s.add_argument("--no-thinking", action="store_true")
+    s.add_argument("--no-timer", action="store_true")
+    s.add_argument("--keep-typing", action="store_true")
+    s.add_argument("--no-log", action="store_true")
+
+    e = sub.add_parser("edit")
+    e.add_argument("--chat")
+    e.add_argument("--message-id")
+    e.add_argument("--inline-message-id")
+    e.add_argument("--text", default="-")
+    e.add_argument("--html", action="store_true")
+    e.add_argument("--buttons")
+    e.add_argument("--rich", action="store_true")
+    e.add_argument("--no-log", action="store_true")
+    e.add_argument("--task")
+
+    ph = sub.add_parser("phase")
+    ph.add_argument("--text", required=True)
+    ph.add_argument("--progress", type=int)
+    ph.add_argument("--task")
+    ph.add_argument("--chat", default=str(default_owner_id))
+
+    r = sub.add_parser("react")
+    r.add_argument("--chat", required=True)
+    r.add_argument("--message-id", required=True)
+    r.add_argument("--emoji", required=True)
+
+    for kind in ("photo", "video", "animation", "document"):
+        m = sub.add_parser(kind)
+        m.add_argument("--chat", required=True)
+        m.add_argument("--path", required=True)
+        m.add_argument("--caption")
+        m.add_argument("--spoiler", action="store_true")
+        m.add_argument("--above", action="store_true")
+        m.add_argument("--with-original", action="store_true")
+        m.add_argument("--reply-to")
+        m.add_argument("--thread")
+        m.add_argument("--task")
+
+    al = sub.add_parser("album")
+    al.add_argument("--chat", required=True)
+    al.add_argument("--paths", nargs="+", required=True)
+    al.add_argument("--caption")
+    al.add_argument("--reply-to")
+    al.add_argument("--thread")
+
+    co = sub.add_parser("code")
+    co.add_argument("--chat", required=True)
+    co.add_argument("--path", required=True)
+    co.add_argument("--lang")
+    co.add_argument("--title")
+    co.add_argument("--reply-to")
+    co.add_argument("--thread")
+
+    po = sub.add_parser("poll")
+    po.add_argument("--chat", required=True)
+    po.add_argument("--question", required=True)
+    po.add_argument("--option", action="append", required=True)
+    po.add_argument("--quiz", type=int)
+    po.add_argument("--explanation")
+    po.add_argument("--multiple", action="store_true")
+
+    ap = sub.add_parser("approve")
+    ap.add_argument("--chat", required=True)
+    ap.add_argument("--reply-to")
+    ap.add_argument("--title", required=True)
+    ap.add_argument("--details", required=True)
+    ap.add_argument("--plan", required=True)
+    ap.add_argument("--category", required=True)
+    ap.add_argument("--risk", default="medium")
+    ap.add_argument("--ttl", type=int, default=300)
+
+    cg = sub.add_parser("check-grant")
+    cg.add_argument("--category", required=True)
+
+    sl = sub.add_parser("secure-link")
+    sl.add_argument("--chat", required=True)
+    sl.add_argument("--url", required=True)
+    sl.add_argument("--service", required=True)
+    sl.add_argument("--provider", required=True)
+
+    cc = sub.add_parser("check-cancel")
+    cc.add_argument("--chat", required=True)
+    cc.add_argument("--message-id", required=True)
+
+    hi = sub.add_parser("history")
+    hi.add_argument("--thread")
+    hi.add_argument("--last", type=int, default=30)
+
+    tc = sub.add_parser("topic-create")
+    tc.add_argument("--name", required=True)
+    tc.add_argument("--emoji")
+
+    tr = sub.add_parser("topic-rename")
+    tr.add_argument("--thread", required=True)
+    tr.add_argument("--name", required=True)
+    tr.add_argument("--emoji")
+
+    rm = sub.add_parser("remind")
+    rm.add_argument("--when", required=True)
+    rm.add_argument("--text", required=True)
+    rm.add_argument("--reply-to")
+
+    sub.add_parser("reminders")
+    sub.add_parser("settings")
+    tzp = sub.add_parser("set-timezone")
+    tzp.add_argument("--timezone", required=True)
+
+    sub.add_parser("set-profile")
+    gc = sub.add_parser("get-commands")
+    gc.add_argument("--lang")
+    sub.add_parser("thinking-status")
+
+    ty = sub.add_parser("typing")
+    ty.add_argument("--chat", required=True)
+    ty.add_argument("--action", default="typing")
+
+    dl = sub.add_parser("download")
+    dl.add_argument("--file-id", required=True)
+    dl.add_argument("--out", required=True)
+
+    sub.add_parser("get-me")
+    sub.add_parser("delete-webhook")
+    sub.add_parser("get-updates")
+
+    es = sub.add_parser("ephemeral-send")
+    es.add_argument("--chat", required=True)
+    es.add_argument("--text", default="-")
+    es.add_argument("--callback-query-id")
+    es.add_argument("--replace-callback", action="store_true")
+    es.add_argument("--buttons")
+
+    ee = sub.add_parser("ephemeral-edit")
+    ee.add_argument("--chat", required=True)
+    ee.add_argument("--ephemeral-message-id", type=int, required=True)
+    ee.add_argument("--text", default="-")
+    ee.add_argument("--buttons")
+
+    ed = sub.add_parser("ephemeral-delete")
+    ed.add_argument("--chat", required=True)
+    ed.add_argument("--ephemeral-message-id", type=int, required=True)
+
+    bs = sub.add_parser("bot-settings")
+    bs.add_argument("--inline", choices=["true", "false"])
+    bs.add_argument("--inline-placeholder")
+    bs.add_argument("--join-groups", choices=["true", "false"])
+    bs.add_argument("--group-privacy", choices=["on", "off"])
+    bs.add_argument("--topics", choices=["true", "false"])
+    bs.add_argument("--topic-sidebar", choices=["true", "false"])
+    bs.add_argument("--user-topics", choices=["true", "false"])
+    bs.add_argument("--apply", action="store_true")
+
+    pr = sub.add_parser("probe-105")
+    pr.add_argument("--keep", action="store_true")
+    sub.add_parser("export-diag")
+    hp = sub.add_parser("heartbeat-probe")
+    hp.add_argument("--check-only", action="store_true")
+    hp.add_argument("--drain", action="store_true")
+    sub.add_parser("heartbeat-status")
+    return parser
+
+
+def dispatch_cli(gateway: TelegramGateway, args: argparse.Namespace) -> ApiResponse:
+    """Execute a parsed CLI subcommand through the gateway."""
+    cmd = str(args.cmd)
+
+    if cmd == "send":
+        preview: dict[str, Any] | None = None
+        if args.no_preview:
+            preview = {"is_disabled": True}
+        elif args.preview_url or args.preview_small or args.preview_large or args.preview_above:
+            raw_preview = {
+                "url": args.preview_url,
+                "prefer_small_media": args.preview_small,
+                "prefer_large_media": args.preview_large,
+                "show_above_text": args.preview_above,
+            }
+            preview = {k: v for k, v in raw_preview.items() if v}
+        buttons = json.loads(args.buttons) if args.buttons else None
+        return gateway.send_text(
+            args.chat,
+            _read_text_arg(args.text),
+            reply_to=args.reply_to,
+            quote=args.quote,
+            buttons=buttons,
+            silent=args.silent,
+            preview=preview,
+            effect=args.effect,
+            thread=args.thread,
+            task=args.task,
+            no_thinking=args.no_thinking,
+            no_timer=args.no_timer,
+            keep_typing=args.keep_typing,
+            no_log=args.no_log,
+            long_mode=args.long,
+            title=args.title,
+            file_name=args.file_name,
+            summary=args.summary,
+            actions=args.actions,
+            suggest=args.suggest,
+            rich=args.rich,
+            idempotency_key=getattr(args, "idempotency_key", None),
+        )
+
+    if cmd == "edit":
+        buttons = json.loads(args.buttons) if args.buttons is not None else None
+        return gateway.edit_text(
+            _read_text_arg(args.text),
+            chat_id=args.chat,
+            message_id=args.message_id,
+            inline_message_id=args.inline_message_id,
+            buttons=buttons,
+            no_log=args.no_log,
+            task=args.task,
+            rich=args.rich,
+        )
+
+    if cmd == "phase":
+        gateway.thinking.update_phase(args.chat, args.task, args.text, progress=args.progress)
+        return {"ok": True}
+
+    if cmd == "react":
+        return gateway.transport.call(
+            "setMessageReaction",
+            {
+                "chat_id": args.chat,
+                "message_id": int(args.message_id),
+                "reaction": [{"type": "emoji", "emoji": args.emoji}],
+            },
+        )
+
+    if cmd in ("photo", "video", "animation", "document"):
+        res = gateway.send_media(
+            args.chat,
+            cmd,
+            args.path,
+            caption=args.caption,
+            reply_to=args.reply_to,
+            thread=args.thread,
+            spoiler=args.spoiler,
+            above=args.above,
+            task=args.task,
+        )
+        if args.with_original and res.get("ok") and cmd != "document":
+            gateway.send_media(
+                args.chat,
+                "document",
+                args.path,
+                reply_to=args.reply_to,
+                thread=args.thread,
+                no_thinking=True,
+            )
+        return res
+
+    if cmd == "album":
+        return gateway.send_album(
+            args.chat,
+            args.paths,
+            caption=args.caption,
+            reply_to=args.reply_to,
+            thread=args.thread,
+        )
+
+    if cmd == "code":
+        fpath = Path(args.path)
+        try:
+            code = fpath.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            return {"ok": False, "description": f"cannot read file: {exc}"}
+        lang = sanitize_code_lang(args.lang or fpath.suffix.lstrip("."))
+        if len(code) <= gateway.config.limits.code_inline_limit:
+            heading = html.escape(args.title or fpath.name)
+            escaped_code = html.escape(code)
+            rendered = (
+                f'<b>{heading}</b>\n<pre><code class="language-{lang}">{escaped_code}</code></pre>'
+            )
+            return gateway.send_text(
+                args.chat,
+                rendered,
+                reply_to=args.reply_to,
+                thread=args.thread,
+            )
+        ui_lang = gateway.language.resolve()
+        return gateway.send_media(
+            args.chat,
+            "document",
+            fpath,
+            caption=f"<b>{html.escape(args.title or t('code.default_title', ui_lang))}</b>",
+            reply_to=args.reply_to,
+            thread=args.thread,
+        )
+
+    if cmd == "poll":
+        payload: dict[str, Any] = {
+            "chat_id": args.chat,
+            "question": args.question,
+            "options": [{"text": opt} for opt in args.option],
+            "is_anonymous": False,
+            "allows_multiple_answers": args.multiple,
+        }
+        if args.quiz is not None:
+            payload["type"] = "quiz"
+            payload["correct_option_id"] = args.quiz
+            payload["explanation"] = args.explanation or ""
+        return gateway.transport.call("sendPoll", payload)
+
+    if cmd == "approve":
+        if gateway.approvals.is_granted(args.category):
+            return {"ok": True, "auto": True}
+        rec = gateway.approvals.create(
+            chat_id=args.chat,
+            reply_to=args.reply_to,
+            title=args.title,
+            details=args.details,
+            plan=args.plan,
+            category=args.category,
+            risk=args.risk,
+            ttl=args.ttl,
+        )
+        aid = rec["id"]
+        ui_lang = gateway.language.resolve()
+        risk_label = (
+            t(f"approval.risk.{args.risk}", ui_lang)
+            if args.risk in ("low", "medium", "high")
+            else str(args.risk)
+        )
+        body = t(
+            "approval.card",
+            ui_lang,
+            title=html.escape(args.title),
+            details=html.escape(args.details),
+            risk=html.escape(risk_label),
+        )
+        return gateway.send_text(
+            args.chat,
+            body,
+            reply_to=args.reply_to,
+            no_thinking=True,
+            buttons=[
+                [
+                    {"text": t("approval.btn.once", ui_lang), "data": f"appr:once:{aid}"},
+                    {"text": t("approval.btn.session", ui_lang), "data": f"appr:session:{aid}"},
+                    {"text": t("approval.btn.deny", ui_lang), "data": f"appr:deny:{aid}"},
+                ]
+            ],
+        )
+
+    if cmd == "check-grant":
+        return {"ok": True, "granted": gateway.approvals.is_granted(args.category)}
+
+    if cmd == "secure-link":
+        try:
+            safe_url = validate_https_url(args.url)
+        except SecurityError as exc:
+            return {"ok": False, "description": str(exc)}
+        ui_lang = gateway.language.resolve()
+        return gateway.send_text(
+            args.chat,
+            t("secure_link.body", ui_lang, service=html.escape(args.service)),
+            no_thinking=True,
+            buttons=[
+                [{"text": t("secure_link.btn.open", ui_lang), "url": safe_url}],
+                [
+                    {
+                        "text": t("secure_link.btn.done", ui_lang),
+                        "data": f"cred_done:{args.provider}",
+                    }
+                ],
+            ],
+        )
+
+    if cmd == "check-cancel":
+        return {
+            "ok": True,
+            "cancelled": gateway.store.is_cancelled(args.chat, args.message_id),
+        }
+
+    if cmd == "history":
+        rows = gateway.store.read_jsonl(gateway.store.paths.history)
+        if args.thread is not None:
+            rows = [r for r in rows if str(r.get("thread")) == str(args.thread)]
+        limit = max(1, int(args.last))
+        return {"ok": True, "history": rows[-limit:]}
+
+    if cmd == "topic-create":
+        return gateway.transport.call(
+            "createForumTopic", {"chat_id": gateway.config.owner_id, "name": args.name}
+        )
+
+    if cmd == "topic-rename":
+        return gateway.transport.call(
+            "editForumTopic",
+            {
+                "chat_id": gateway.config.owner_id,
+                "message_thread_id": int(args.thread),
+                "name": args.name,
+            },
+        )
+
+    if cmd == "remind":
+        _, tz_name, _ = resolve_owner_timezone(
+            gateway.store.get_settings(), gateway.config.timezone
+        )
+        ts, _rest = parse_when(args.when, tz=tz_name)
+        if ts is None:
+            return {"ok": False, "description": "could not parse --when"}
+        reply_id = int(args.reply_to) if args.reply_to and str(args.reply_to).isdigit() else None
+        rem_rec = gateway.reminders.add(ts, args.text, reply_id, created_tz=tz_name)
+        return {"ok": True, "id": rem_rec["id"], "at": ts}
+
+    if cmd == "reminders":
+        return {"ok": True, "reminders": gateway.store.read_dict(gateway.store.paths.reminders)}
+
+    if cmd == "settings":
+        return {
+            "ok": True,
+            "settings": gateway.store.get_settings(),
+            "detected_language": gateway.language.detected(),
+            "resolved_language": gateway.language.resolve(),
+        }
+
+    if cmd == "set-timezone":
+        validate_timezone(args.timezone)
+        updated = gateway.store.update_settings({"timezone": args.timezone.strip()})
+        return {"ok": True, "timezone": updated["timezone"]}
+
+    if cmd == "set-profile":
+        return gateway.set_profile()
+
+    if cmd == "get-commands":
+        return gateway.get_commands(language_code=args.lang)
+
+    if cmd == "thinking-status":
+        return {"ok": True, "thinking": gateway.store.read_dict(gateway.store.paths.thinking)}
+
+    if cmd == "typing":
+        return gateway.transport.call(
+            "sendChatAction", {"chat_id": args.chat, "action": args.action}
+        )
+
+    if cmd == "download":
+        return gateway.transport.download_file(args.file_id, Path(args.out))
+
+    if cmd == "get-me":
+        res = gateway.transport.call("getMe", {})
+        if res.get("ok"):
+            with suppress(ValidationError):
+                res = {**res, "bot_full_info": BotFullInfo.from_get_me(res).to_dict()}
+        return res
+
+    if cmd == "delete-webhook":
+        return gateway.transport.call("deleteWebhook", {"drop_pending_updates": False})
+
+    if cmd == "get-updates":
+        return {
+            "ok": False,
+            "description": "FORBIDDEN while listener runs (single getUpdates consumer)",
+        }
+
+    if cmd == "ephemeral-send":
+        buttons = json.loads(args.buttons) if args.buttons else None
+        text = _read_text_arg(args.text)
+        if args.callback_query_id:
+            return gateway.ephemeral.send_callback_ephemeral(
+                args.chat,
+                args.callback_query_id,
+                text,
+                replace_callback_query_message=args.replace_callback,
+                buttons=buttons,
+            )
+        return gateway.ephemeral.send_group_ephemeral(args.chat, text, buttons=buttons)
+
+    if cmd == "ephemeral-edit":
+        buttons = json.loads(args.buttons) if args.buttons is not None else None
+        return gateway.ephemeral.edit_ephemeral(
+            args.chat,
+            args.ephemeral_message_id,
+            _read_text_arg(args.text),
+            buttons=buttons,
+        )
+
+    if cmd == "ephemeral-delete":
+        return gateway.ephemeral.delete_ephemeral(args.chat, args.ephemeral_message_id)
+
+    if cmd == "bot-settings":
+        desired: dict[str, Any] = {}
+        if args.inline is not None:
+            desired["supports_inline_queries"] = args.inline == "true"
+        if args.inline_placeholder is not None:
+            desired["inline_query_placeholder"] = args.inline_placeholder
+        if args.join_groups is not None:
+            desired["can_join_groups"] = args.join_groups == "true"
+        if args.group_privacy is not None:
+            desired["can_read_all_group_messages"] = args.group_privacy == "off"
+        if args.topics is not None:
+            desired["has_topics_enabled"] = args.topics == "true"
+        if args.topic_sidebar is not None:
+            desired["has_topic_sidebar"] = args.topic_sidebar == "true"
+        if args.user_topics is not None:
+            desired["allows_users_to_create_topics"] = args.user_topics == "true"
+        return sync_bot_settings(gateway.transport, desired, apply=bool(args.apply))
+
+    if cmd == "probe-105":
+        return run_probe_105(gateway.config, gateway.transport, keep_messages=bool(args.keep))
+
+    if cmd == "export-diag":
+        hb = HeartbeatService(
+            gateway.config,
+            gateway.store,
+            reminders=gateway.reminders,
+            approvals=gateway.approvals,
+            metrics=gateway.metrics,
+        )
+        out_path = export_redacted_diag_bundle(
+            gateway.config,
+            gateway.store,
+            gateway.metrics,
+            hb,
+        )
+        bundle = build_redacted_diag_bundle(
+            gateway.config,
+            gateway.store,
+            gateway.metrics,
+            hb,
+        )
+        return {"ok": True, "path": str(out_path), "bundle": bundle}
+
+    if cmd == "heartbeat-probe":
+        hb = HeartbeatService(
+            gateway.config,
+            gateway.store,
+            reminders=gateway.reminders,
+            approvals=gateway.approvals,
+            metrics=gateway.metrics,
+        )
+        return dict(
+            hb.run_probe(
+                check_only=bool(getattr(args, "check_only", False)),
+                drain=bool(getattr(args, "drain", False)),
+            )
+        )
+
+    if cmd == "heartbeat-status":
+        hb = HeartbeatService(
+            gateway.config,
+            gateway.store,
+            reminders=gateway.reminders,
+            approvals=gateway.approvals,
+            metrics=gateway.metrics,
+        )
+        return {"ok": True, "heartbeat": hb.status_snapshot()}
+
+    return {"ok": False, "description": "unknown command"}
+
+
+def cli_main(
+    argv: Sequence[str] | None = None,
+    *,
+    config: BridgeConfig | None = None,
+    transport: TelegramTransport | None = None,
+) -> int:
+    """Entrypoint for `bin/tg.py` CLI."""
+    from telegram_bridge.entrypoints.gateway import TelegramGateway
+
+    cfg = config or BridgeConfig.from_env(cli_mode=True)
+    parser = build_arg_parser(cfg.owner_id)
+    parsed = parser.parse_args(list(argv) if argv is not None else None)
+    try:
+        cfg.validate_runtime()
+        store = StateStore(cfg)
+        store.validate_state_schemas()
+        client = transport or TelegramClient(cfg, store)
+        gateway = TelegramGateway(cfg, store, client)
+        out = dispatch_cli(gateway, parsed)
+    except (ValidationError, SecurityError, StateError, json.JSONDecodeError, ValueError) as exc:
+        out = {"ok": False, "description": str(exc)}
+    print(json.dumps(out, ensure_ascii=False))
+    return 0 if out.get("ok", True) else 1

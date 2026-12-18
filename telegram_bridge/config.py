@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
-from telegram_bridge.errors import SecurityError
+from telegram_bridge.errors import SecurityError, ValidationError
+from telegram_bridge.models import UserSettings
+from telegram_bridge.tz import validate_timezone
 
 # Placeholder defaults — the bridge FAILS CLOSED until real values are configured via
 # environment variables (TG_OWNER_ID, TG_BOT_USERNAME, TG_BOT_ID, TG_TIMEZONE) or a
@@ -16,7 +19,7 @@ from telegram_bridge.errors import SecurityError
 DEFAULT_OWNER_ID: int = 0
 DEFAULT_BOT_USERNAME: str = "<YOUR_BOT>"
 DEFAULT_BOT_ID: int = 0
-DEFAULT_TIMEZONE: str = "UTC"
+DEFAULT_TIMEZONE: str = ""
 DEFAULT_API_HOST: str = "api.telegram.org"
 DEFAULT_CREDENTIAL_ID: str = "custom.telegram-bot"
 DEFAULT_STATE_DIR: str = "~/hooks/state/telegram"
@@ -93,6 +96,12 @@ class TelegramLimits:
     rich_max_nesting: int = 16
     rich_max_media: int = 50
     rich_max_table_cols: int = 20
+    inbox_max_items: int = 200
+    pending_max_items: int = 100
+    processed_updates_max: int = 2000
+    sent_idempotency_max: int = 500
+    log_max_bytes: int = 2 * 1024 * 1024
+    log_backup_count: int = 3
 
 
 @dataclass(frozen=True, slots=True)
@@ -161,6 +170,15 @@ class BridgePaths:
     def inbox_lock(self) -> Path:
         # Shared lock name with hooks/telegram-inbox.sh
         return self.state_dir / "inbox.lock"
+
+    @property
+    def drain_lock(self) -> Path:
+        # Shared lock name with hooks/telegram-inbox.sh and heartbeat probe drain
+        return self.state_dir / "drain.lock"
+
+    @property
+    def inbox_overflow(self) -> Path:
+        return self.state_dir / "inbox.overflow.jsonl"
 
     @property
     def inbox_archive(self) -> Path:
@@ -275,6 +293,30 @@ class BridgePaths:
         return self.state_dir / "draft_rate.json"
 
     @property
+    def heartbeat(self) -> Path:
+        return self.state_dir / "heartbeat.json"
+
+    @property
+    def metrics(self) -> Path:
+        return self.state_dir / "metrics.json"
+
+    @property
+    def processed_updates(self) -> Path:
+        return self.state_dir / "processed_updates.json"
+
+    @property
+    def sent_idempotency(self) -> Path:
+        return self.state_dir / "sent_idempotency.json"
+
+    @property
+    def albums_pending(self) -> Path:
+        return self.state_dir / "albums_pending.json"
+
+    @property
+    def bridge_log(self) -> Path:
+        return self.state_dir / "bridge.log"
+
+    @property
     def exports_dir(self) -> Path:
         return self.state_dir / "exports"
 
@@ -314,8 +356,20 @@ class BridgeConfig:
         name = self.bot_username.strip()
         return bool(name) and not name.startswith("<") and not name.endswith(">")
 
+    @property
+    def is_timezone_configured(self) -> bool:
+        """Return True only when timezone is explicitly configured with a valid IANA name."""
+        name = self.timezone.strip()
+        if not name or (name.startswith("<") and name.endswith(">")):
+            return False
+        try:
+            validate_timezone(name)
+        except ValidationError:
+            return False
+        return True
+
     def validate_runtime(self) -> None:
-        """Fail closed if required owner/bot identity is still unset or a placeholder."""
+        """Fail closed if required owner/bot identity or timezone is unset or invalid."""
         if not self.is_owner_configured:
             raise SecurityError(
                 "TG_OWNER_ID / config.local.json owner_id is not configured "
@@ -326,9 +380,15 @@ class BridgeConfig:
                 "TG_BOT_USERNAME / config.local.json bot_username is not configured "
                 "(replace <YOUR_BOT> placeholder before starting)."
             )
+        if not self.timezone.strip():
+            raise ValidationError(
+                "TG_TIMEZONE / config.local.json timezone is not configured "
+                "(must be a valid IANA timezone such as Asia/Tehran or UTC; refusing to start)."
+            )
+        validate_timezone(self.timezone)
 
-    def default_settings(self) -> dict[str, Any]:
-        """Return a fresh copy of the default user settings dictionary."""
+    def default_user_settings(self) -> UserSettings:
+        """Return a typed UserSettings snapshot with bridge defaults."""
         return {
             "length": "normal",
             "language": "auto",
@@ -346,7 +406,23 @@ class BridgeConfig:
             "timezone": self.timezone,
             "auto_topic": False,
             "voice_lock": True,
+            "wake_notice": False,
+            "heartbeat_enabled": False,
+            "lease_duration_min": 120,
+            "inactivity_cutoff_hours": 12,
+            "sleep_quiet_from": "00:00",
+            "sleep_quiet_to": "07:00",
+            "idle_threshold_day_min": 240,
+            "idle_threshold_night_min": 90,
+            "probe_min_interval_min": 15,
+            "max_wakes_per_day": 32,
+            "task_no_progress_s": 900,
+            "learned_routine_enabled": False,
         }
+
+    def default_settings(self) -> dict[str, Any]:
+        """Return a fresh copy of the default user settings dictionary."""
+        return cast(dict[str, Any], dict(self.default_user_settings()))
 
     @classmethod
     def from_env(
@@ -469,7 +545,7 @@ def is_stream_env_disabled() -> bool:
     return os.environ.get("TG_NO_STREAM", "").strip() == "1"
 
 
-def is_streaming_enabled(settings: dict[str, Any]) -> bool:
+def is_streaming_enabled(settings: Mapping[str, Any]) -> bool:
     """Return True when draft streaming is allowed by both env and user settings."""
     if is_stream_env_disabled():
         return False
@@ -481,7 +557,7 @@ def is_rich_env_disabled() -> bool:
     return os.environ.get("TG_NO_RICH", "").strip() == "1"
 
 
-def is_rich_enabled(settings: dict[str, Any]) -> bool:
+def is_rich_enabled(settings: Mapping[str, Any]) -> bool:
     """Return True when Bot API 10.5 Rich Messages are allowed by env and user settings."""
     if is_rich_env_disabled():
         return False
@@ -493,7 +569,7 @@ def is_ephemeral_env_disabled() -> bool:
     return os.environ.get("TG_NO_EPHEMERAL", "").strip() == "1"
 
 
-def is_ephemeral_enabled(settings: dict[str, Any]) -> bool:
+def is_ephemeral_enabled(settings: Mapping[str, Any]) -> bool:
     """Return True when Bot API 10.5 ephemeral messages are allowed by env and user settings."""
     if is_ephemeral_env_disabled():
         return False

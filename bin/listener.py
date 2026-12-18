@@ -25,6 +25,7 @@ from telegram_bridge.domain.commands import message_to_item as msg_item
 from telegram_bridge.domain.router import AlbumCollector
 from telegram_bridge.domain.security import SECRET_RE
 from telegram_bridge.entrypoints.daemon import ListenerDaemon, sd_notify
+from telegram_bridge.models import InboxItem
 from telegram_bridge.state.store import StateStore
 
 import tg
@@ -69,12 +70,12 @@ def touch(path: str | Path) -> None:
     StateStore(_build_daemon().config).touch_heartbeat(Path(path))
 
 
-def dispatch(update: Mapping[str, Any]) -> list[dict[str, Any]]:
+def dispatch(update: Mapping[str, Any]) -> list[InboxItem]:
     """Dispatch a single Telegram update behind the owner-only firewall."""
     return _build_daemon().router.dispatch(update)
 
 
-def queue_items(items: list[dict[str, Any]]) -> None:
+def queue_items(items: list[InboxItem]) -> None:
     """Append work items to inbox.jsonl under lock before async feedback."""
     _build_daemon().router.queue_items(items)
 
@@ -84,7 +85,7 @@ def stop_flow(chat_id: int | str, key: str | None) -> None:
     _build_daemon().commands.stop_flow(chat_id, key)
 
 
-def mark_concurrent(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def mark_concurrent(items: list[InboxItem]) -> list[InboxItem]:
     """Tag incoming items with active task metadata when another task is pending."""
     return _build_daemon().router.mark_concurrent(items)
 
@@ -94,7 +95,7 @@ def wake_check() -> bool:
     return _build_daemon().wake_check()
 
 
-def album_collect(items: Sequence[dict[str, Any]], now: float) -> list[dict[str, Any]]:
+def album_collect(items: Sequence[InboxItem], now: float) -> list[InboxItem]:
     """Buffer media_group_id items and emit combined albums after buffer window."""
     collector = AlbumCollector(_build_daemon().config.timing.album_buffer_s)
     collector._groups = ALBUMS

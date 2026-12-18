@@ -11,6 +11,7 @@ inline-only cells, and raw unescaped LaTeX formulas).
 
 from __future__ import annotations
 
+import logging
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -18,8 +19,11 @@ from html.parser import HTMLParser
 from typing import Any
 
 from telegram_bridge.config import TelegramLimits
-from telegram_bridge.errors import ValidationError
+from telegram_bridge.errors import ErrorClass, ValidationError
+from telegram_bridge.logging_utils import get_logger, log_event
 from telegram_bridge.presentation.html_render import build_typewriter_frames, strip_html
+
+_LOGGER = get_logger("telegram_bridge.rich")
 
 _RICH_CONSTRUCT_RE = re.compile(
     r"<\s*(?:table|details|h[1-6]|ul|ol|hr|math)\b"
@@ -259,6 +263,15 @@ def validate_rich_html(
         inspector.feed(normalized)
         inspector.close()
     except Exception as exc:
+        log_event(
+            _LOGGER,
+            logging.WARNING,
+            "api_error",
+            method="validate_rich_html",
+            error_class=ErrorClass.USER_INPUT.value,
+            error=str(exc),
+            exc_info=True,
+        )
         return RichValidationResult(ok=False, reason=f"malformed rich HTML: {exc}")
 
     if inspector.error:

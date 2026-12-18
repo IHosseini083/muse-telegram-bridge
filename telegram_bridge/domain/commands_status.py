@@ -1,0 +1,535 @@
+"""Unified /panel hub, plain-language status/diagnostics, /doctor, and /test handlers."""
+
+from __future__ import annotations
+
+import html
+import os
+import threading
+import time
+from collections.abc import Callable, Mapping
+from pathlib import Path
+from typing import Any
+
+from telegram_bridge.domain.commands_registry import CommandContext, CommandRegistry
+from telegram_bridge.domain.diag_bundle import export_redacted_diag_bundle
+from telegram_bridge.domain.heartbeat import HeartbeatService, parse_awake_duration
+from telegram_bridge.errors import ErrorClass, ValidationError
+from telegram_bridge.logging_utils import scrub_secrets
+from telegram_bridge.models import ButtonRows, InboxItem
+from telegram_bridge.presentation.html_render import html_split, visible_len
+from telegram_bridge.presentation.i18n import (
+    bidi_ltr,
+    format_language_mode_label,
+    t,
+)
+from telegram_bridge.presentation.keyboards import (
+    build_heartbeat_buttons,
+    build_keyboard,
+    build_menu_buttons,
+    build_panel_buttons,
+)
+from telegram_bridge.tz import (
+    format_local_time,
+    is_in_clock_window,
+    parse_hhmm,
+    resolve_owner_timezone,
+)
+
+
+class StatusCommands:
+    """Handles `/start`, `/menu`, `/help`, `/panel`, `/status`, `/diag`, `/doctor`, `/test`."""
+
+    def __init__(self, ctx: CommandContext) -> None:
+        self.ctx = ctx
+
+    def register(self, registry: CommandRegistry) -> None:
+        registry.register(("/start", "/menu"), group="status", handler=self._cmd_menu)
+        registry.register(("/help",), group="status", handler=self._cmd_help)
+        registry.register(("/panel",), group="status", handler=self._cmd_panel)
+        registry.register(("/status",), group="status", handler=self._cmd_status)
+        registry.register(("/diag",), group="status", handler=self._cmd_diag)
+        registry.register(("/doctor",), group="status", handler=self._cmd_doctor)
+        registry.register(("/heartbeat",), group="status", handler=self._cmd_heartbeat)
+        registry.register(("/awake",), group="status", handler=self._cmd_awake)
+        registry.register(("/test",), group="status", handler=self._cmd_test)
+
+    def _cmd_menu(
+        self, _msg: Mapping[str, Any], chat_id: int | str, _args: str, lang: str
+    ) -> list[InboxItem]:
+        self.ctx.send_local(
+            chat_id,
+            t("menu.greeting", lang),
+            buttons=build_menu_buttons(lang),
+        )
+        return []
+
+    def _cmd_help(
+        self, _msg: Mapping[str, Any], chat_id: int | str, _args: str, lang: str
+    ) -> list[InboxItem]:
+        self.ctx.send_local(chat_id, t("help.body", lang))
+        return []
+
+    def _cmd_panel(
+        self, _msg: Mapping[str, Any], chat_id: int | str, _args: str, lang: str
+    ) -> list[InboxItem]:
+        self.ctx.send_local(
+            chat_id,
+            self.panel_text(),
+            buttons=build_panel_buttons(lang),
+        )
+        return []
+
+    def _cmd_status(
+        self, _msg: Mapping[str, Any], chat_id: int | str, _args: str, lang: str
+    ) -> list[InboxItem]:
+        rows: ButtonRows = [
+            [
+                {"text": t("status.btn.refresh", lang), "data": "cmd:status"},
+                {"text": t("status.btn.diag", lang), "data": "cmd:diag"},
+                {"text": t("status.btn.panel", lang), "data": "panel:main"},
+            ]
+        ]
+        if self.ctx.approvals.list_grants():
+            rows.append(
+                [
+                    {
+                        "text": t("status.btn.revoke_grants", lang),
+                        "data": "grant:revoke_all",
+                    }
+                ]
+            )
+        self.ctx.send_local(chat_id, self.status_text(), buttons=rows)
+        return []
+
+    def _cmd_diag(
+        self, _msg: Mapping[str, Any], chat_id: int | str, _args: str, lang: str
+    ) -> list[InboxItem]:
+        self.ctx.send_local(
+            chat_id,
+            self.diag_text(),
+            buttons=[
+                [
+                    {"text": t("diag.btn.refresh", lang), "data": "cmd:diag"},
+                    {"text": t("diag.btn.bundle", lang), "data": "diag:bundle"},
+                ],
+                [{"text": t("panel.btn.back", lang), "data": "panel:main"}],
+            ],
+        )
+        return []
+
+    def _cmd_doctor(
+        self, _msg: Mapping[str, Any], chat_id: int | str, _args: str, lang: str
+    ) -> list[InboxItem]:
+        self.ctx.send_local(
+            chat_id,
+            self.doctor_text(),
+            buttons=[[{"text": t("panel.btn.back", lang), "data": "panel:main"}]],
+        )
+        return []
+
+    def _heartbeat_svc(self) -> HeartbeatService:
+        if isinstance(self.ctx.heartbeat, HeartbeatService):
+            return self.ctx.heartbeat
+        svc = HeartbeatService(
+            self.ctx.config,
+            self.ctx.store,
+            reminders=self.ctx.reminders,
+            approvals=self.ctx.approvals,
+            metrics=self.ctx.metrics,
+        )
+        self.ctx.heartbeat = svc
+        return svc
+
+    def _cmd_heartbeat(
+        self, _msg: Mapping[str, Any], chat_id: int | str, args: str, lang: str
+    ) -> list[InboxItem]:
+        hb = self._heartbeat_svc()
+        arg = args.strip().lower()
+        if arg == "off":
+            hb.set_enabled(False)
+            self.ctx.send_local(chat_id, t("hb.disabled", lang))
+            return []
+        if arg == "on":
+            hb.set_enabled(True)
+            self.ctx.send_local(chat_id, t("hb.enabled", lang))
+            return []
+        settings = self.ctx.store.get_settings()
+        self.ctx.send_local(
+            chat_id,
+            hb.render_report(lang),
+            buttons=build_heartbeat_buttons(
+                bool(settings.get("heartbeat_enabled", False)),
+                bool(settings.get("learned_routine_enabled", False)),
+                lang,
+            ),
+        )
+        return []
+
+    def _cmd_awake(
+        self, _msg: Mapping[str, Any], chat_id: int | str, args: str, lang: str
+    ) -> list[InboxItem]:
+        hb = self._heartbeat_svc()
+        raw = args.strip()
+        if raw.lower() == "off":
+            hb.clear_awake_lease()
+            self.ctx.send_local(chat_id, t("hb.awake.off", lang))
+            return []
+        settings = self.ctx.store.get_settings()
+        if not settings.get("heartbeat_enabled", False):
+            self.ctx.send_local(chat_id, t("hb.awake.disabled", lang))
+            return []
+        duration_s = parse_awake_duration(raw or "2h")
+        if duration_s is None:
+            self.ctx.send_local(chat_id, t("hb.awake.usage", lang))
+            return []
+        expiry, clamped = hb.set_awake_lease(duration_s)
+        zone, tz_name, _ = resolve_owner_timezone(settings, self.ctx.config.timezone)
+        until_str = bidi_ltr(format_local_time(expiry, zone, "%H:%M"))
+        tz_str = bidi_ltr(html.escape(tz_name))
+        msg_key = "hb.awake.clamped" if clamped else "hb.awake.set"
+        self.ctx.send_local(chat_id, t(msg_key, lang, until=until_str, tz=tz_str))
+        return []
+
+    def heartbeat_text(self) -> str:
+        """Render the localized `/heartbeat` report."""
+        return self._heartbeat_svc().render_report(self.ctx.language.resolve())
+
+    def _cmd_test(
+        self, _msg: Mapping[str, Any], chat_id: int | str, _args: str, _lang: str
+    ) -> list[InboxItem]:
+        if self.ctx.config.sync_bg:
+            self.run_self_test(chat_id)
+        else:
+            threading.Thread(target=self.run_self_test, args=(chat_id,), daemon=True).start()
+        return []
+
+    def _verdict_and_fault(self, now: float) -> tuple[str, str]:
+        """Return `(verdict_i18n_key, fault_i18n_key)` using heartbeat + local signals."""
+        settings = self.ctx.store.get_settings()
+        _, _tz_name, tz_err = resolve_owner_timezone(settings, self.ctx.config.timezone)
+        if tz_err is not None:
+            return "verdict.tz_invalid", "diag.fault.listener_crash"
+
+        last_err = self.ctx.get_last_error()
+        hb_svc = self.ctx.heartbeat
+        if hb_svc is not None:
+            diag = hb_svc.classify_health_fault(now, last_error=last_err)
+            return diag.verdict_key, diag.fault_key
+
+        loop_age = self.ctx.store.file_age(self.ctx.store.paths.loop_heartbeat, now)
+        low_err = last_err.lower()
+        if "401" in low_err or "unauthorized" in low_err:
+            return "verdict.auth_error", "diag.fault.telegram_outage"
+        if "409" in low_err or "conflict" in low_err:
+            return "verdict.conflict", "diag.fault.telegram_outage"
+        if "429" in low_err or ErrorClass.RATE_LIMIT.value in low_err:
+            return "verdict.rate_limited", "diag.fault.telegram_outage"
+        if loop_age is not None and loop_age > self.ctx.config.timing.wake_sleep_gap_s:
+            return "verdict.waiting_wake", "diag.fault.vm_sleep"
+        if loop_age is not None and loop_age > self.ctx.config.timing.loop_hb_stale_s:
+            return "verdict.degraded", "diag.fault.listener_crash"
+        if last_err:
+            return "verdict.degraded", "diag.fault.listener_crash"
+        return "verdict.normal", "diag.fault.healthy"
+
+    def panel_text(self) -> str:
+        """Render the unified `/panel` hub overview."""
+        lang = self.ctx.language.resolve()
+        now = time.time()
+        settings = self.ctx.store.get_settings()
+        zone, tz_name, _ = resolve_owner_timezone(settings, self.ctx.config.timezone)
+        verdict_key, _ = self._verdict_and_fault(now)
+        pending = self.ctx.store.read_pending()
+        grants = self.ctx.approvals.list_grants(now)
+        bot_handle = bidi_ltr(f"@{html.escape(self.ctx.config.bot_username)}")
+        return t(
+            "panel.title",
+            lang,
+            verdict=t(verdict_key, lang),
+            bot=bot_handle,
+            tz=bidi_ltr(html.escape(tz_name)),
+            local_time=bidi_ltr(format_local_time(now, zone, "%H:%M")),
+            pending=len(pending),
+            grants_n=len(grants),
+        )
+
+    def status_text(self) -> str:
+        """Render plain-language localized bridge status leading with a clear verdict."""
+        lang = self.ctx.language.resolve()
+        now = time.time()
+        settings = self.ctx.store.get_settings()
+        _, tz_name, _ = resolve_owner_timezone(settings, self.ctx.config.timezone)
+        verdict_key, _ = self._verdict_and_fault(now)
+        pending = self.ctx.store.read_pending()
+        lang_label = format_language_mode_label(
+            self.ctx.language.mode(), lang, self.ctx.language.detected()
+        )
+        loop_age = self.ctx.store.file_age(self.ctx.store.paths.loop_heartbeat, now)
+        listener_ok = loop_age is None or loop_age <= self.ctx.config.timing.loop_hb_stale_s
+        listener_state = t("status.listener_ok" if listener_ok else "status.listener_stale", lang)
+        bot_handle = bidi_ltr(f"@{html.escape(self.ctx.config.bot_username)}")
+        body = t(
+            "status.body",
+            lang,
+            verdict=t(verdict_key, lang),
+            bot=bot_handle,
+            pending=len(pending),
+            lang_label=html.escape(lang_label),
+            tz=bidi_ltr(html.escape(tz_name)),
+            listener_state=listener_state,
+        )
+        grants = self.ctx.approvals.list_grants(now)
+        if grants:
+            listing = ", ".join(
+                f"{bidi_ltr(html.escape(cat))} ({max(1, int((exp - now) // 60))}m)"
+                for cat, exp in sorted(grants.items())
+            )
+        else:
+            listing = t("status.grants.none", lang)
+        return body + "\n" + t("status.grants", lang, grants=listing)
+
+    def diag_text(self) -> str:
+        """Render plain-language verdict + detailed operational diagnostics (no secrets)."""
+        lang = self.ctx.language.resolve()
+        now = time.time()
+        settings = self.ctx.store.get_settings()
+        zone, tz_name, _ = resolve_owner_timezone(settings, self.ctx.config.timezone)
+        verdict_key, fault_key = self._verdict_and_fault(now)
+        loop_age = self.ctx.store.file_age(self.ctx.store.paths.loop_heartbeat, now)
+        hb_age = self.ctx.store.file_age(self.ctx.store.paths.listener_heartbeat, now)
+        dropped = self.ctx.store.read_jsonl(self.ctx.store.paths.dropped)
+        recent_dropped = sum(1 for d in dropped if now - float(d.get("ts", 0)) < 86400)
+        inbox_n = len(self.ctx.store.read_jsonl(self.ctx.store.paths.inbox))
+        overflow_n = self.ctx.store.overflow_count()
+        pending = self.ctx.store.read_pending()
+        quarantine_n = len(self.ctx.store.list_quarantined_files())
+        last_err = scrub_secrets(self.ctx.get_last_error() or "—")
+
+        metrics_summary = "—"
+        if self.ctx.metrics is not None:
+            snap = self.ctx.metrics.snapshot()
+            counters = snap["counters"]
+            errs = sum(snap["labeled"].get("api_errors", {}).values())
+            metrics_summary = bidi_ltr(
+                f"rx={counters.get('updates_received', 0)} "
+                f"q={counters.get('queued_items', 0)} err={errs}"
+            )
+
+        return t(
+            "diag.body",
+            lang,
+            verdict=t(verdict_key, lang),
+            fault=t(fault_key, lang),
+            tz=bidi_ltr(html.escape(tz_name)),
+            local_time=bidi_ltr(format_local_time(now, zone, "%Y-%m-%d %H:%M")),
+            uptime=int(now - self.ctx.start_ts) // 60,
+            pid=bidi_ltr(f"PID {os.getpid()}"),
+            loop_age=int(loop_age) if loop_age is not None else -1,
+            hb_age=int(hb_age) if hb_age is not None else -1,
+            inbox_n=inbox_n,
+            overflow_n=overflow_n,
+            pending_n=len(pending),
+            quarantine_n=quarantine_n,
+            dropped_n=recent_dropped,
+            metrics_summary=metrics_summary,
+            last_error=bidi_ltr(html.escape(last_err)),
+        )
+
+    def doctor_checks(self) -> list[tuple[bool, str, str]]:
+        """Run non-invasive local health checks (zero Telegram test spam, zero worker wake)."""
+        lang = self.ctx.language.resolve()
+        now = time.time()
+        settings = self.ctx.store.get_settings()
+        checks: list[tuple[bool, str, str]] = []
+
+        cfg_ok = self.ctx.config.is_owner_configured and self.ctx.config.is_bot_username_configured
+        checks.append((cfg_ok, t("doctor.chk.config", lang), t("doctor.fix.config", lang)))
+
+        _, tz_name, tz_err = resolve_owner_timezone(settings, self.ctx.config.timezone)
+        tz_ok = tz_err is None and tz_name != "UNSET"
+        try:
+            raw_tz = settings.get("timezone")
+            if isinstance(raw_tz, str) and raw_tz.strip():
+                from telegram_bridge.tz import validate_timezone
+
+                validate_timezone(raw_tz)
+        except ValidationError:
+            tz_ok = False
+        checks.append(
+            (
+                tz_ok,
+                t("doctor.chk.timezone", lang, tz=bidi_ltr(html.escape(tz_name))),
+                t("doctor.fix.timezone", lang),
+            )
+        )
+
+        fw_ok = self.ctx.config.is_owner_configured and self.ctx.store.is_chat_allowed(
+            self.ctx.config.owner_id
+        )
+        checks.append((fw_ok, t("doctor.chk.firewall", lang), t("doctor.fix.firewall", lang)))
+
+        loop_age = self.ctx.store.file_age(self.ctx.store.paths.loop_heartbeat, now)
+        conflict_err = "409" in self.ctx.get_last_error()
+        consumer_ok = (not conflict_err) and (
+            loop_age is None or loop_age <= self.ctx.config.timing.loop_hb_stale_s
+        )
+        checks.append((consumer_ok, t("doctor.chk.consumer", lang), t("doctor.fix.consumer", lang)))
+
+        q_from = str(settings.get("quiet_from") or "")
+        q_to = str(settings.get("quiet_to") or "")
+        sq_from = str(settings.get("sleep_quiet_from") or "00:00")
+        sq_to = str(settings.get("sleep_quiet_to") or "07:00")
+        settings_ok = (
+            parse_hhmm(q_from) is not None
+            and parse_hhmm(q_to) is not None
+            and parse_hhmm(sq_from) is not None
+            and parse_hhmm(sq_to) is not None
+        )
+        _ = is_in_clock_window
+        checks.append((settings_ok, t("doctor.chk.settings", lang), t("doctor.fix.settings", lang)))
+
+        quarantined = self.ctx.store.list_quarantined_files()
+        overflow_n = self.ctx.store.overflow_count()
+        state_ok = len(quarantined) == 0 and overflow_n == 0
+        checks.append(
+            (
+                state_ok,
+                t("doctor.chk.state", lang, quarantine_n=len(quarantined), overflow_n=overflow_n),
+                t("doctor.fix.state", lang),
+            )
+        )
+        return checks
+
+    def doctor_text(self) -> str:
+        """Format `/doctor` results with pass/fail and actionable fixes."""
+        lang = self.ctx.language.resolve()
+        lines = [
+            t("doctor.pass", lang, label=label)
+            if ok
+            else t("doctor.fail", lang, label=label, fix=fix)
+            for ok, label, fix in self.doctor_checks()
+        ]
+        return t("doctor.title", lang, lines="\n".join(lines))
+
+    def export_diag_bundle(self) -> Path:
+        """Write a redacted diagnostic bundle JSON file and return its path."""
+        from telegram_bridge.state.metrics import MetricsStore
+
+        metrics = self.ctx.metrics or MetricsStore(self.ctx.store)
+        return export_redacted_diag_bundle(
+            self.ctx.config,
+            self.ctx.store,
+            metrics,
+            self.ctx.heartbeat,
+            last_error=self.ctx.get_last_error(),
+        )
+
+    def run_self_test(self, chat_id: int | str) -> list[tuple[str, bool]]:
+        """Execute live self-test strictly on owner chat and delete all temporary messages."""
+        lang = self.ctx.language.resolve()
+        results: list[tuple[str, bool]] = []
+        tmp_ids: list[int] = []
+
+        def _check(name: str, fn: Callable[[], Any]) -> None:
+            try:
+                results.append((name, bool(fn())))
+            except Exception:
+                results.append((name, False))
+
+        status = self.ctx.send_local(chat_id, t("selftest.running", lang))
+        status_res = status.get("result")
+        sid = status_res.get("message_id") if isinstance(status_res, dict) else None
+
+        _check("getMe", lambda: self.ctx.transport.call("getMe", {}).get("ok"))
+
+        def _test_send() -> bool:
+            res = self.ctx.send_local(chat_id, t("selftest.send", lang))
+            inner = res.get("result")
+            if isinstance(inner, dict) and isinstance(inner.get("message_id"), int):
+                tmp_ids.append(int(inner["message_id"]))
+            return bool(res.get("ok"))
+
+        _check("send", _test_send)
+        _check(
+            "edit",
+            lambda: (
+                bool(tmp_ids)
+                and self.ctx.transport.call(
+                    "editMessageText",
+                    {
+                        "chat_id": chat_id,
+                        "message_id": tmp_ids[0],
+                        "text": t("selftest.edit", lang),
+                        "parse_mode": "HTML",
+                    },
+                    no_log=True,
+                ).get("ok")
+            ),
+        )
+        _check(
+            "reaction",
+            lambda: (
+                bool(tmp_ids)
+                and self.ctx.transport.call(
+                    "setMessageReaction",
+                    {
+                        "chat_id": chat_id,
+                        "message_id": tmp_ids[0],
+                        "reaction": [{"type": "emoji", "emoji": "👌"}],
+                    },
+                ).get("ok")
+            ),
+        )
+        _check(
+            "typing",
+            lambda: self.ctx.transport.call(
+                "sendChatAction", {"chat_id": chat_id, "action": "typing"}
+            ).get("ok"),
+        )
+
+        def _test_html_fallback() -> bool:
+            res = self.ctx.send_local(chat_id, t("selftest.broken_html", lang))
+            inner = res.get("result")
+            if isinstance(inner, dict) and isinstance(inner.get("message_id"), int):
+                tmp_ids.append(int(inner["message_id"]))
+            return bool(res.get("ok"))
+
+        _check("html fallback", _test_html_fallback)
+        _check(
+            "html_split",
+            lambda: all(
+                visible_len(chunk) <= self.ctx.config.limits.text_limit
+                for chunk in html_split(
+                    "<b>" + "واژه " * 2000 + "</b>", limit=self.ctx.config.limits.text_limit
+                )
+            ),
+        )
+        _check(
+            "heartbeat",
+            lambda: (
+                (age := self.ctx.store.file_age(self.ctx.store.paths.loop_heartbeat)) is not None
+                and age < self.ctx.config.timing.loop_hb_stale_s
+            ),
+        )
+
+        for mid in tmp_ids:
+            self.ctx.transport.call("deleteMessage", {"chat_id": chat_id, "message_id": mid})
+
+        passed = sum(1 for _, ok in results if ok)
+        lines = "\n".join(f"{'✅' if ok else '❌'} {bidi_ltr(name)}" for name, ok in results)
+        ratio = bidi_ltr(f"{passed} / {len(results)}")
+        if isinstance(sid, int):
+            self.ctx.transport.call(
+                "editMessageText",
+                {
+                    "chat_id": chat_id,
+                    "message_id": sid,
+                    "text": t("selftest.summary", lang, ratio=ratio, lines=lines),
+                    "parse_mode": "HTML",
+                    "reply_markup": build_keyboard(
+                        [[{"text": t("selftest.btn.rerun", lang), "data": "cmd:test"}]]
+                    ),
+                },
+                no_log=True,
+            )
+        return results

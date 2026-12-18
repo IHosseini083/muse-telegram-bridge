@@ -24,10 +24,11 @@
 | `offset` | `offset.lock` | `listener.py` only |
 | `loop.heartbeat`, `listener.heartbeat` | atomic replace | `listener.py`, `bin/ensure-listener.sh` |
 | `last_send` | atomic replace | `tg.py` CLI only (never `listener.py`) |
-| `pending.json`, `cancel.json`, `approvals.json`, `grants.json`, `reminders.json`, `settings.json`, `language.json`, `saved.json`, `prompts.json`, `modes.json`, `photo_menu.json`, `suggestions.json`, `allowed_chats.json`, `nudged.json` | `<file>.lock` | Atomic `StateStore.update_dict` / `update_list` |
+| `pending.json`, `cancel.json`, `approvals.json`, `grants.json`, `reminders.json`, `settings.json`, `language.json`, `saved.json`, `prompts.json`, `modes.json`, `photo_menu.json`, `suggestions.json`, `allowed_chats.json`, `nudged.json`, `heartbeat.json`, `metrics.json`, `processed_updates.json`, `sent_idempotency.json`, `albums_pending.json` | `<file>.lock` | Atomic `StateStore.update_dict` / `update_list` (`_schema_version: 1`) |
 | `sent_msgs.jsonl`, `sent_files.jsonl`, `progress.jsonl`, `dropped.log`, `threads.jsonl`, `topics.jsonl` | `<file>.lock` | Locked append + locked rotation |
+| `bridge.log` | `RotatingFileHandler` | Structured scrubbed JSON logs (`0600`, bounded rotation) |
 | `drain.lock` | `flock -n` | `hooks/telegram-inbox.sh` single-runner mutex |
 
 ## Callback-Data Namespaces (Appendix B)
 
-`cmd:<name>` · `act:<regen|short|long|file|tr|cont>:<src>` · `stop:<key>` · `sug:<id>` · `save:0` · `sv:<id>` / `svd:<id>` · `pr:<idx>` / `prd:<idx>` · `set:<key>` · `lang:<auto|fa|en>` · `mode:cancel` · `file:<i>` · `jump:<mid>` · `undo:<mid|0>` · `img:<desc|ocr|edit|like|no>:<mid>` · `rem:<done|snz|del|close>:<id>` · `appr:<once|session|deny>:<id>` · `cred_done:<slug>` · `cron_cancel:<id>` · `pick:<n>` · `noop`.
+`cmd:<name>` · `panel:<main|status|settings|grants|heartbeat|diag|doctor>` · `hb:<on|off|refresh|reset_routine|reset_routine_confirm>` · `diag:bundle` · `act:<regen|short|long|file|tr|cont>:<src>` · `stop:<key>` · `sug:<id>` · `save:0` · `sv:<id>` / `svd:<id>` · `pr:<idx>` / `prd:<idx>` · `set:<key>` · `lang:<auto|fa|en>` · `mode:cancel` · `file:<i>` · `jump:<mid>` · `undo:<mid|0>` · `img:<desc|ocr|edit|like|no>:<mid>` · `rem:<done|snz|del|close>:<id>` · `appr:<once|session|deny>:<id>` · `cred_done:<slug>` · `cron_cancel:<id>` · `pick:<n>` · `noop`.
