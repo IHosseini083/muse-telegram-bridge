@@ -176,7 +176,7 @@ Precedence: **environment variables** > **`TG_CONFIG`** > **`./config.local.json
 | `TG_OWNER_ID` | `0` (placeholder — **required**) | Numeric Telegram user ID of the sole owner |
 | `TG_BOT_USERNAME` | `<YOUR_BOT>` (**required**) | Bot username (without `@`) |
 | `TG_BOT_ID` | `0` | Numeric Telegram bot user ID (used for group reply detection) |
-| `TG_TIMEZONE` | `UTC` | Default IANA timezone for quiet hours & reminders (e.g. `Asia/Tehran`, `Europe/Berlin`) |
+| `TG_TIMEZONE` | unset (**required**) | Owner IANA timezone (fails closed at startup if unset; e.g. `Asia/Tehran`, `Europe/Berlin`, `UTC`) |
 | `TG_STATE` | `~/hooks/state/telegram` | Persistent runtime state directory (`0700`) |
 | `TG_HOST` | `api.telegram.org` | Telegram Bot API host |
 | `TG_CRED` | `custom.telegram-bot` | Muse `dynamic_credentials` provider ID |
@@ -263,7 +263,7 @@ Implemented in [telegram_bridge/domain/language.py](telegram_bridge/domain/langu
 
 | State File | Lock File | Writers |
 | --- | --- | --- |
-| `inbox.jsonl` | `inbox.lock` | `listener.py` (append), `telegram-inbox.sh` (atomic move + orphan recovery) |
+| `inbox.jsonl`, `inbox.overflow.jsonl` | `inbox.lock` | `listener.py` (append + overflow spill beyond `inbox_max_items`), `telegram-inbox.sh` / `heartbeat-probe --drain` (atomic drain + overflow promotion) |
 | `inbox.archive.jsonl` | `inbox.archive.jsonl.lock` | `telegram-inbox.sh` (append), `listener.py` (locked rotation + `.old.gz`) |
 | `history.jsonl` | `history.jsonl.lock` | `listener.py` (user/markers/reactions), `tg.py` CLI (assistant), `listener.py` (rotation + `.old.gz`) |
 | `thinking.json` | `thinking.json.lock` + `bubble_<chat>_<msg>.lock` | `listener.py` (`_thinker`), `tg.py` (`consume_state`, `phase`) |
@@ -274,7 +274,7 @@ Implemented in [telegram_bridge/domain/language.py](telegram_bridge/domain/langu
 | `last_send` | atomic replace | `tg.py` CLI only |
 | `heartbeat.json`, `metrics.json`, `processed_updates.json`, `sent_idempotency.json`, `albums_pending.json` | `<file>.lock` | Schema-versioned (`v1`) heartbeat state, local metrics, update/send idempotency, and crash-safe album buffer |
 | `bridge.log` | `RotatingFileHandler` | Scrubbed structured JSON logs with correlation IDs (`0600`, bounded size) |
-| `drain.lock` | `flock -n` | `telegram-inbox.sh` single-runner mutex |
+| `drain.lock` | `flock -n` / `msvcrt` | `telegram-inbox.sh` & `tg.py heartbeat-probe --drain` mutual-exclusion drain lock |
 
 ---
 
@@ -285,10 +285,35 @@ Everything inside the Muse VM pauses when Muse sleeps — **code inside the VM c
 - **Full-rate lease window (default 2 h, 15 min probes):** Accepted owner Telegram interactions extend the lease. Lease expiry alone steps down to `IDLE` (progressive backoff: `15 → 30 → 60` min) rather than stopping probing.
 - **Adaptive `SLEEP_ALLOWED` (no active-hours cutoff):** Quiet hours (`00:00`–`07:00` owner timezone) select the **90 min** night idle threshold; daytime uses **4 hours** (`240` min). Crossing into `00:00` with silence already ≥ 90 min triggers `SLEEP_ALLOWED`. Active progressing tasks, queued inbox items, unexpired approvals, imminent reminders (< 1 h), or `/awake` leases block `SLEEP_ALLOWED` (with hysteresis and no-progress `DEGRADED` detection after 15 min).
 - **12-hour hard inactivity cutoff (`DORMANT_MANUAL_WAKE`):** After 12 hours with no accepted owner Telegram interaction, heartbeat disarms completely and stops all wake attempts until the owner manually wakes Muse and interacts in Telegram (or sends `/awake`, clamped to the remaining 12 h budget). Probes, worker replies, reminders, and strangers never reset this clock.
-- **Silent wake & scheduled probe (NOT YET VERIFIED LIVE):** `wake_notice` defaults to `false` (no unsolicited `"I'm awake"` spam). `hooks/heartbeat-probe.sh` / `bin/tg.py heartbeat-probe` ships **disabled by default**. Live probe verification procedure:
-  1. Enable `heartbeat_enabled: true` and schedule `hooks/heartbeat-probe.sh` at 15 min cadence via Muse cron.
-  2. Let Muse go idle/asleep inside a lease window, send an owner message, and observe whether the scheduled cron fires, drains `inbox.jsonl`, and delivers a reply without opening the Muse app, and measure empty-run cost.
-  3. Disable immediately anytime with `/heartbeat off`. **Probe status:** not yet verified live.
+- **Silent wake & scheduled probe contract (NOT YET VERIFIED LIVE):** `wake_notice` defaults to `false` (no unsolicited `"I'm awake"` spam), and wake recovery never auto-resumes during dormancy or for sensitive unfinished tasks. `hooks/heartbeat-probe.sh` / `bin/tg.py heartbeat-probe` ships **disabled by default** (`heartbeat_enabled: false`). End-to-end probe contract:
+  - **Consumer:** A scheduled Muse cron job (disabled by default; e.g., 15-minute cadence) runs `bash ~/workspace/custom-connectors/custom.telegram-bot/hooks/heartbeat-probe.sh` with instruction: *"Run `hooks/heartbeat-probe.sh`. If stdout is empty, stop silently without replying. If stdout contains JSON with `action: process_inbox` and `messages`, process those owner messages once using `MUSE_TELEGRAM_BRIDGE_PROMPT.md` §7 and reply via `bin/tg.py`."*
+  - **Execution order inside `hooks/heartbeat-probe.sh`:**
+    1. `tg.py heartbeat-probe --check-only`: evaluates `should_probe()` offline (zero listener start, zero Telegram API calls). Exits `0` silently unless permitted.
+    2. Starts/verifies `bin/listener.py` (`ensure-listener.sh`) and waits `TG_PROBE_SETTLE_S` (default `4` s) so `getUpdates` lands pending updates into `inbox.jsonl`.
+    3. `tg.py heartbeat-probe --drain`: acquires `drain.lock` (shared with `hooks/telegram-inbox.sh`, returning `already_draining` if a hook drain is active) + `inbox.lock`, increments the daily wake counter (`max_wakes_per_day`, including empty probes), moves `inbox.jsonl` → `inbox.archive.jsonl` (recovering orphans, quarantining poison pills, and promoting `inbox.overflow.jsonl`), and emits `process_inbox` + `messages` only when non-empty.
+    4. Prints the JSON to stdout **only** when `action == "process_inbox"`, so each drained message wakes the cron agent at most once; empty/skipped runs produce zero stdout and zero Telegram calls.
+  - **Live probe verification procedure (remaining):** Enable `heartbeat_enabled: true`, schedule the cron job above, let Muse go idle inside a lease window, send an owner message while the Muse app is closed, confirm delivery + empty-run cost, and keep `/heartbeat off` ready as immediate kill switch. **Probe status:** **NOT YET VERIFIED LIVE**.
+
+---
+
+## Upgrade & Rollback (State Schema v1)
+
+- **Before upgrading from `v1.1.0` to `v1.2.0`:** Back up your runtime state directory first:
+  ```bash
+  systemctl stop telegram-listener
+  cp -a ~/hooks/state/telegram ~/hooks/state/telegram.bak.v110
+  ```
+- **Schema compatibility (`_schema_version: 1`):** `v1.2.0` transparently migrates legacy unversioned (`v0`) JSON state files into the `{"_schema_version": 1, "data": ...}` envelope. If a state file ever carries a **newer** schema version (`> 1`), the bridge refuses to start (`FutureSchemaError`) rather than quarantining or resetting settings/grants.
+- **Rolling back from `v1.2.0` to `v1.1.0`:** `v1.1.0` does **not** understand `_schema_version: 1` envelopes. Before downgrading code to `v1.1.0`:
+  1. Stop the listener (`systemctl stop telegram-listener`).
+  2. Restore your pre-upgrade backup (`rm -rf ~/hooks/state/telegram && cp -a ~/hooks/state/telegram.bak.v110 ~/hooks/state/telegram`), **or** unwrap each v1 JSON file's `.data` field into plain v0 JSON before restarting `v1.1.0`:
+     ```bash
+     python3 -c 'import json, pathlib
+     for p in pathlib.Path("~/hooks/state/telegram").expanduser().glob("*.json"):
+         raw = json.loads(p.read_text())
+         if isinstance(raw, dict) and "_schema_version" in raw and "data" in raw:
+             p.write_text(json.dumps(raw["data"], ensure_ascii=False))'
+     ```
 
 ---
 
@@ -334,7 +359,7 @@ mypy --strict telegram_bridge bin scripts
 
 # Bytecode & shell syntax checks
 python3 -m compileall -q telegram_bridge bin tests scripts
-bash -n bin/ensure-listener.sh hooks/telegram-inbox.sh .githooks/pre-commit
+bash -n bin/ensure-listener.sh hooks/telegram-inbox.sh hooks/heartbeat-probe.sh .githooks/pre-commit
 
 # Full unit & regression suite + standalone facade suite
 pytest -v

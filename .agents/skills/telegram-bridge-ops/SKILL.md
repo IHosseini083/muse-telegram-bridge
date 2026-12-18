@@ -19,7 +19,7 @@ cd ~/workspace/custom-connectors/custom.telegram-bot
 ruff check telegram_bridge bin tests
 mypy --strict telegram_bridge bin
 python3 -m compileall -q telegram_bridge bin tests
-bash -n bin/ensure-listener.sh hooks/telegram-inbox.sh
+bash -n bin/ensure-listener.sh hooks/telegram-inbox.sh hooks/heartbeat-probe.sh .githooks/pre-commit
 pytest -v
 python3 tests/test_listener.py
 ```
