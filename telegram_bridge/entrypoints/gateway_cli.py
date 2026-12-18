@@ -224,6 +224,10 @@ def build_arg_parser(default_owner_id: int) -> argparse.ArgumentParser:
     hp.add_argument("--check-only", action="store_true")
     hp.add_argument("--drain", action="store_true")
     sub.add_parser("heartbeat-status")
+    dll = sub.add_parser("dead-letter-list")
+    dll.add_argument("--include-replayed", action="store_true")
+    dlr = sub.add_parser("dead-letter-replay")
+    dlr.add_argument("--update-id", type=int, required=True)
     return parser
 
 
@@ -407,8 +411,8 @@ def dispatch_cli(gateway: TelegramGateway, args: argparse.Namespace) -> ApiRespo
                 [
                     {"text": t("approval.btn.once", ui_lang), "data": f"appr:once:{aid}"},
                     {"text": t("approval.btn.session", ui_lang), "data": f"appr:session:{aid}"},
-                    {"text": t("approval.btn.deny", ui_lang), "data": f"appr:deny:{aid}"},
-                ]
+                ],
+                [{"text": t("approval.btn.deny", ui_lang), "data": f"appr:deny:{aid}"}],
             ],
         )
 
@@ -616,6 +620,22 @@ def dispatch_cli(gateway: TelegramGateway, args: argparse.Namespace) -> ApiRespo
             metrics=gateway.metrics,
         )
         return {"ok": True, "heartbeat": hb.status_snapshot()}
+
+    if cmd == "dead-letter-list":
+        entries = gateway.store.list_dead_letters(
+            include_replayed=bool(getattr(args, "include_replayed", False))
+        )
+        return {"ok": True, "count": len(entries), "items": entries}
+
+    if cmd == "dead-letter-replay":
+        from telegram_bridge.entrypoints.daemon import ListenerDaemon
+
+        daemon = ListenerDaemon(
+            gateway.config,
+            store=gateway.store,
+            transport=gateway.transport,
+        )
+        return daemon.replay_dead_letter(int(args.update_id))
 
     return {"ok": False, "description": "unknown command"}
 

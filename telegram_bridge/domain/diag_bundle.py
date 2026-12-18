@@ -59,6 +59,7 @@ def build_redacted_diag_bundle(
             "quiet_to",
             "timezone",
             "auto_topic",
+            "max_dispatch_attempts",
             "voice_lock",
             "wake_notice",
             "heartbeat_enabled",
@@ -104,6 +105,7 @@ def build_redacted_diag_bundle(
         "owner_timezone_error": tz_err,
         "owner_local_time": format_local_time(now, zone, "%Y-%m-%d %H:%M:%S"),
         "inbox_overflow_count": store.overflow_count(),
+        "dead_letter_count": store.dead_letter_count(),
         "config": {
             "owner_id_masked": _mask_id(config.owner_id),
             "bot_id_masked": _mask_id(config.bot_id),

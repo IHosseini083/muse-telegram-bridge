@@ -25,6 +25,9 @@ DEFAULT_CREDENTIAL_ID: str = "custom.telegram-bot"
 DEFAULT_STATE_DIR: str = "~/hooks/state/telegram"
 DEFAULT_LOCAL_CONFIG_FILENAME: str = "config.local.json"
 DEFAULT_CONNECTOR_BIN_DIR: str = "/opt/muse/skills/custom-connector-setup/bin"
+DEFAULT_MAX_DISPATCH_ATTEMPTS: int = 5
+MIN_DISPATCH_ATTEMPTS: int = 1
+MAX_DISPATCH_ATTEMPTS_BOUND: int = 20
 
 ALLOWED_UPDATES: tuple[str, ...] = (
     "message",
@@ -65,6 +68,7 @@ ROTATION_CAPS: dict[str, int] = {
     "progress.jsonl": 400,
     "dropped.log": 2000,
     "threads.jsonl": 6000,
+    "topics.jsonl": 500,
     "sent_files.jsonl": 500,
 }
 
@@ -100,6 +104,7 @@ class TelegramLimits:
     pending_max_items: int = 100
     processed_updates_max: int = 2000
     sent_idempotency_max: int = 500
+    topic_name_max: int = 128
     log_max_bytes: int = 2 * 1024 * 1024
     log_backup_count: int = 3
 
@@ -305,6 +310,14 @@ class BridgePaths:
         return self.state_dir / "processed_updates.json"
 
     @property
+    def dispatch_attempts(self) -> Path:
+        return self.state_dir / "dispatch_attempts.json"
+
+    @property
+    def dead_letter(self) -> Path:
+        return self.state_dir / "dead_letter.json"
+
+    @property
     def sent_idempotency(self) -> Path:
         return self.state_dir / "sent_idempotency.json"
 
@@ -405,6 +418,7 @@ class BridgeConfig:
             "quiet_to": "07:30",
             "timezone": self.timezone,
             "auto_topic": False,
+            "max_dispatch_attempts": DEFAULT_MAX_DISPATCH_ATTEMPTS,
             "voice_lock": True,
             "wake_notice": False,
             "heartbeat_enabled": False,
@@ -574,3 +588,20 @@ def is_ephemeral_enabled(settings: Mapping[str, Any]) -> bool:
     if is_ephemeral_env_disabled():
         return False
     return bool(settings.get("ephemeral", True))
+
+
+def resolve_max_dispatch_attempts(settings: Mapping[str, Any]) -> int:
+    """Return the validated, bounded retry cap for failing owner update dispatches."""
+    raw = settings.get("max_dispatch_attempts", DEFAULT_MAX_DISPATCH_ATTEMPTS)
+    if isinstance(raw, bool):
+        return DEFAULT_MAX_DISPATCH_ATTEMPTS
+    if isinstance(raw, int):
+        val = raw
+    elif isinstance(raw, str) and raw.strip():
+        try:
+            val = int(raw.strip())
+        except ValueError:
+            return DEFAULT_MAX_DISPATCH_ATTEMPTS
+    else:
+        return DEFAULT_MAX_DISPATCH_ATTEMPTS
+    return max(MIN_DISPATCH_ATTEMPTS, min(MAX_DISPATCH_ATTEMPTS_BOUND, val))

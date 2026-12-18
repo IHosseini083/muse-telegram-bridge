@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 from collections.abc import Mapping
 from typing import Any
 
@@ -47,16 +48,23 @@ class ReminderCommands:
             self.ctx.send_local(chat_id, t("reminder.empty", lang))
             return []
         settings = self.ctx.store.get_settings()
+        lines: list[str] = []
         rows = []
-        for rec in pending:
+        for idx, rec in enumerate(pending, start=1):
             when = bidi_ltr(
                 format_clock(float(rec["ts"]), settings, self.ctx.config.timezone, "%m/%d %H:%M")
             )
+            full_text = str(rec.get("text") or "")
+            short_clock = format_clock(
+                float(rec["ts"]), settings, self.ctx.config.timezone, "%H:%M"
+            )
+            lines.append(f"{idx}. ⏰ {when} — {html.escape(full_text[:80])}")
             rows.append(
                 [
-                    {"text": f"⏰ {when} {str(rec.get('text') or '')[:30]}", "data": "noop"},
+                    {"text": f"⏰ {idx}. {bidi_ltr(short_clock)}", "data": "noop"},
                     {"text": "❌", "data": f"rem:del:{rec['id']}"},
                 ]
             )
-        self.ctx.send_local(chat_id, t("reminder.title", lang), buttons=rows)
+        body = t("reminder.title", lang) + "\n" + "\n".join(lines)
+        self.ctx.send_local(chat_id, body, buttons=rows)
         return []

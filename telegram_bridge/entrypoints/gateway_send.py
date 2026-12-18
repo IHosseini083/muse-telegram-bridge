@@ -51,6 +51,17 @@ from telegram_bridge.transport.protocol import ApiResponse, TelegramTransport
 _LOGGER = get_logger("telegram_bridge.gateway")
 
 
+def _shorten_button_label(text: str, max_chars: int = 32) -> str:
+    """Shorten a button label cleanly at a word boundary without truncating mid-word."""
+    cleaned = " ".join(text.split())
+    if len(cleaned) <= max_chars:
+        return cleaned
+    clipped = cleaned[: max(1, max_chars - 1)]
+    if " " in clipped:
+        clipped = clipped.rsplit(" ", 1)[0]
+    return clipped.rstrip(" ,;:—-") + "…"
+
+
 class GatewaySender:
     """Delivers text, rich messages, typewriter drafts, file fallbacks, and edits."""
 
@@ -171,7 +182,7 @@ class GatewaySender:
 
             extra_rows: list[list[dict[str, Any]]] = []
             if actions and reply_to is not None and user_settings.get("actions"):
-                action_row: list[dict[str, Any]] = [
+                action_buttons: list[dict[str, Any]] = [
                     {"text": t("action.regen", ui_lang), "data": f"act:regen:{reply_to}"},
                     {"text": t("action.short", ui_lang), "data": f"act:short:{reply_to}"},
                     {"text": t("action.long", ui_lang), "data": f"act:long:{reply_to}"},
@@ -180,24 +191,25 @@ class GatewaySender:
                 ]
                 answer_lang = detect_language(strip_html(raw_body), ignore_commands=False)
                 if answer_lang is not None and answer_lang != ui_lang:
-                    action_row.append(
+                    action_buttons.append(
                         {"text": t("action.translate", ui_lang), "data": f"act:tr:{reply_to}"}
                     )
-                extra_rows.append(action_row)
+                for idx in range(0, len(action_buttons), 2):
+                    extra_rows.append(action_buttons[idx : idx + 2])
             if suggest and user_settings.get("suggest"):
-                row: list[dict[str, Any]] = []
                 new_entries: dict[str, dict[str, Any]] = {}
                 now = self._clock()
                 for q in list(suggest)[:3]:
                     sid = uuid.uuid4().hex[:8]
                     new_entries[sid] = {"q": q, "ts": now}
-                    row.append({"text": q[:40], "data": f"sug:{sid}"})
+                    extra_rows.append(
+                        [{"text": _shorten_button_label(q, 32), "data": f"sug:{sid}"}]
+                    )
                 if new_entries:
                     self.store.update_dict(
                         self.store.paths.suggestions,
                         lambda cur: {**cur, **new_entries},
                     )
-                    extra_rows.append(row)
 
             # Bot API 10.5 Rich Messages: selectively used for structured/long rich answers.
             if (

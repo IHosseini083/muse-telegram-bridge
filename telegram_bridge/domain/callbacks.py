@@ -184,6 +184,7 @@ class CallbackHandler:
                 "message_id": msg_id,
                 "message_thread_id": ctx.thread_id,
                 "text": "/" + name,
+                "_from_callback": True,
             }
             return self.commands.handle(fake_msg, "/" + name)
         if data == "mode:cancel":

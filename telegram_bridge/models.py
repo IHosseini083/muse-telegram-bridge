@@ -155,6 +155,7 @@ class UserSettings(TypedDict, total=False):
     quiet_to: str
     timezone: str
     auto_topic: bool
+    max_dispatch_attempts: int
     voice_lock: bool
     wake_notice: bool
     heartbeat_enabled: bool
@@ -180,6 +181,7 @@ class ApiResult(TypedDict, total=False):
     parameters: dict[str, Any]
     error_class: str
     fallback_plain: bool
+    thread_fallback: bool
     cancelled: bool
     deduplicated: bool
     rate_limited: bool
