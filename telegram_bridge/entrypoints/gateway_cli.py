@@ -13,6 +13,10 @@ from typing import TYPE_CHECKING, Any
 
 from telegram_bridge.config import BridgeConfig
 from telegram_bridge.domain.bot_settings import BotFullInfo, sync_bot_settings
+from telegram_bridge.domain.diag_bundle import (
+    build_redacted_diag_bundle,
+    export_redacted_diag_bundle,
+)
 from telegram_bridge.domain.probe105 import run_probe_105
 from telegram_bridge.domain.reminders import parse_when
 from telegram_bridge.domain.security import sanitize_code_lang, validate_https_url
@@ -214,6 +218,7 @@ def build_arg_parser(default_owner_id: int) -> argparse.ArgumentParser:
 
     pr = sub.add_parser("probe-105")
     pr.add_argument("--keep", action="store_true")
+    sub.add_parser("export-diag")
     return parser
 
 
@@ -559,6 +564,19 @@ def dispatch_cli(gateway: TelegramGateway, args: argparse.Namespace) -> ApiRespo
 
     if cmd == "probe-105":
         return run_probe_105(gateway.config, gateway.transport, keep_messages=bool(args.keep))
+
+    if cmd == "export-diag":
+        out_path = export_redacted_diag_bundle(
+            gateway.config,
+            gateway.store,
+            gateway.metrics,
+        )
+        bundle = build_redacted_diag_bundle(
+            gateway.config,
+            gateway.store,
+            gateway.metrics,
+        )
+        return {"ok": True, "path": str(out_path), "bundle": bundle}
 
     return {"ok": False, "description": "unknown command"}
 

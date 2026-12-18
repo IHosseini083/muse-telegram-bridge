@@ -7,9 +7,11 @@ import os
 import threading
 import time
 from collections.abc import Callable, Mapping
+from pathlib import Path
 from typing import Any
 
 from telegram_bridge.domain.commands_registry import CommandContext, CommandRegistry
+from telegram_bridge.domain.diag_bundle import export_redacted_diag_bundle
 from telegram_bridge.errors import ErrorClass, ValidationError
 from telegram_bridge.logging_utils import scrub_secrets
 from telegram_bridge.presentation.html_render import html_split, visible_len
@@ -103,8 +105,9 @@ class StatusCommands:
             buttons=[
                 [
                     {"text": t("diag.btn.refresh", lang), "data": "cmd:diag"},
-                    {"text": t("panel.btn.back", lang), "data": "panel:main"},
-                ]
+                    {"text": t("diag.btn.bundle", lang), "data": "diag:bundle"},
+                ],
+                [{"text": t("panel.btn.back", lang), "data": "panel:main"}],
             ],
         )
         return []
@@ -331,6 +334,19 @@ class StatusCommands:
             for ok, label, fix in self.doctor_checks()
         ]
         return t("doctor.title", lang, lines="\n".join(lines))
+
+    def export_diag_bundle(self) -> Path:
+        """Write a redacted diagnostic bundle JSON file and return its path."""
+        from telegram_bridge.state.metrics import MetricsStore
+
+        metrics = self.ctx.metrics or MetricsStore(self.ctx.store)
+        return export_redacted_diag_bundle(
+            self.ctx.config,
+            self.ctx.store,
+            metrics,
+            self.ctx.heartbeat,
+            last_error=self.ctx.get_last_error(),
+        )
 
     def run_self_test(self, chat_id: int | str) -> list[tuple[str, bool]]:
         """Execute live self-test strictly on owner chat and delete all temporary messages."""

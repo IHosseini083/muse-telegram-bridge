@@ -183,6 +183,8 @@ class CallbackHandler:
             return self._handle_settings(chat_id, msg_id, data[4:])
         if data.startswith("panel:"):
             return self._handle_panel(chat_id, msg_id, data[6:])
+        if data == "diag:bundle":
+            return self._handle_diag_bundle(chat_id)
         if data.startswith("lang:"):
             return self._handle_language_pick(chat_id, msg_id, data[5:])
         if data.startswith("stop:"):
@@ -240,6 +242,24 @@ class CallbackHandler:
             ]
 
         self.commands.send_local(chat_id, t("callback.stale", lang))
+        return []
+
+    def _handle_diag_bundle(self, chat_id: int | str) -> list[dict[str, Any]]:
+        lang = self._lang()
+        bundle_path = self.commands.status_cmds.export_diag_bundle()
+        caption = t("diag.bundle.sent", lang)
+        send_media = self.commands.ctx.send_media_fn
+        if send_media is not None:
+            send_media(chat_id, "document", str(bundle_path), caption=caption, no_log=True)
+        else:
+            self.transport.upload_file(
+                "sendDocument",
+                chat_id,
+                "document",
+                bundle_path,
+                {"caption": caption, "parse_mode": "HTML"},
+                no_log=True,
+            )
         return []
 
     def _edit_or_send(
@@ -358,8 +378,9 @@ class CallbackHandler:
                 [
                     [
                         {"text": t("diag.btn.refresh", lang), "data": "panel:diag"},
-                        {"text": t("panel.btn.back", lang), "data": "panel:main"},
-                    ]
+                        {"text": t("diag.btn.bundle", lang), "data": "diag:bundle"},
+                    ],
+                    [{"text": t("panel.btn.back", lang), "data": "panel:main"}],
                 ],
             )
             return []
