@@ -1,0 +1,794 @@
+"""High-level HTML/rich text send, edit, typewriter streaming, and idempotent chunk delivery."""
+
+from __future__ import annotations
+
+import html
+import logging
+import os
+import tempfile
+import time
+import uuid
+from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+from telegram_bridge.config import (
+    MESSAGE_EFFECTS,
+    BridgeConfig,
+    is_rich_enabled,
+    task_key,
+)
+from telegram_bridge.domain.language import LanguageService, detect_language
+from telegram_bridge.domain.security import sanitize_temp_filename
+from telegram_bridge.domain.streaming import derive_draft_id
+from telegram_bridge.domain.thinking import ThinkingManager
+from telegram_bridge.errors import ValidationError
+from telegram_bridge.logging_utils import correlation_scope, get_logger, log_event
+from telegram_bridge.presentation.html_render import (
+    build_typewriter_frames,
+    detect_code_extension,
+    html_split,
+    is_primarily_code_block,
+    rich_to_basic,
+    strip_html,
+    visible_len,
+)
+from telegram_bridge.presentation.i18n import bidi_ltr, t
+from telegram_bridge.presentation.keyboards import build_keyboard
+from telegram_bridge.presentation.rich_render import (
+    build_input_rich_message,
+    build_rich_typewriter_frames,
+    rich_to_plain_text,
+    should_use_rich,
+    split_rich_html,
+)
+from telegram_bridge.state.locking import set_private_mode
+from telegram_bridge.state.metrics import MetricsStore
+from telegram_bridge.state.store import StateStore
+from telegram_bridge.transport.client import is_quiet_time
+from telegram_bridge.transport.protocol import ApiResponse, TelegramTransport
+
+_LOGGER = get_logger("telegram_bridge.gateway")
+
+
+class GatewaySender:
+    """Delivers text, rich messages, typewriter drafts, file fallbacks, and edits."""
+
+    def __init__(
+        self,
+        config: BridgeConfig,
+        store: StateStore,
+        transport: TelegramTransport,
+        thinking: ThinkingManager,
+        language: LanguageService,
+        *,
+        send_media_fn: Callable[..., ApiResponse],
+        sleep_fn: Callable[[float], None] = time.sleep,
+        clock_fn: Callable[[], float] = time.time,
+        metrics: MetricsStore | None = None,
+    ) -> None:
+        self.config = config
+        self.store = store
+        self.transport = transport
+        self.thinking = thinking
+        self.language = language
+        self._send_media_fn = send_media_fn
+        self._sleep = sleep_fn
+        self._clock = clock_fn
+        self.metrics = metrics
+
+    def resolve_thread(
+        self,
+        chat_id: int | str,
+        explicit_thread: int | str | None,
+        reply_to: int | str | None,
+    ) -> int | None:
+        """Resolve private-chat topic thread; `--thread 0` forces main chat."""
+        if str(chat_id) != str(self.config.owner_id):
+            return None
+        if explicit_thread is not None and str(explicit_thread) != "":
+            try:
+                val = int(explicit_thread)
+                return None if val <= 0 else val
+            except ValueError:
+                return None
+        env_thread = os.environ.get("TG_THREAD")
+        if env_thread:
+            try:
+                val = int(env_thread)
+                return None if val <= 0 else val
+            except ValueError:
+                pass
+        return self.store.lookup_thread(reply_to)
+
+    def send_text(
+        self,
+        chat_id: int | str,
+        text: str,
+        *,
+        reply_to: int | str | None = None,
+        buttons: Sequence[Sequence[Mapping[str, Any]]] | None = None,
+        quote: str | None = None,
+        silent: bool = False,
+        preview: Mapping[str, Any] | None = None,
+        effect: str | None = None,
+        thread: int | str | None = None,
+        task: int | str | None = None,
+        no_thinking: bool = False,
+        no_timer: bool = False,
+        keep_typing: bool = False,
+        no_log: bool = False,
+        long_mode: str = "auto",
+        title: str | None = None,
+        file_name: str | None = None,
+        summary: str | None = None,
+        actions: bool = False,
+        suggest: Sequence[str] | None = None,
+        rich: bool = False,
+        idempotency_key: str | None = None,
+    ) -> ApiResponse:
+        """Deliver an HTML message with auto-splitting, thinking cleanup, and idempotency."""
+        task_id = task if task is not None else reply_to
+        with correlation_scope(chat_id, task_id):
+            if self.store.is_cancelled(chat_id, task_id):
+                return {"ok": False, "cancelled": True}
+
+            idem_state = (
+                self.store.get_sent_idempotency(idempotency_key, now=self._clock())
+                if idempotency_key
+                else None
+            )
+            if idem_state is not None and idem_state.get("completed"):
+                cached = dict(idem_state.get("last_result") or {"ok": True})
+                cached["deduplicated"] = True
+                return cached
+
+            user_settings = self.store.get_settings()
+            raw_body = text
+
+            bubble_id: int | None = None
+            start_ts: float | None = None
+            active_draft_id: int | None = None
+            if not no_thinking:
+                th_state = self.thinking.consume_state(chat_id, task_id)
+                bubble_id = th_state.bubble_id
+                start_ts = th_state.start_ts
+                active_draft_id = th_state.draft_id
+            elif task_id is not None:
+                pending = self.store.read_pending()
+                start_ts = pending.get(task_key(chat_id, task_id))
+
+            ui_lang = self.language.resolve()
+            if user_settings.get("timer") and not no_timer and start_ts is not None:
+                elapsed = time.time() - start_ts
+                if elapsed >= self.config.timing.timer_threshold_s:
+                    dur = int(elapsed)
+                    raw_body += t(
+                        "timer.footer", ui_lang, duration=bidi_ltr(f"{dur // 60}:{dur % 60:02d}")
+                    )
+
+            resolved_thread = self.resolve_thread(chat_id, thread, reply_to)
+
+            extra_rows: list[list[dict[str, Any]]] = []
+            if actions and reply_to is not None and user_settings.get("actions"):
+                action_row: list[dict[str, Any]] = [
+                    {"text": t("action.regen", ui_lang), "data": f"act:regen:{reply_to}"},
+                    {"text": t("action.short", ui_lang), "data": f"act:short:{reply_to}"},
+                    {"text": t("action.long", ui_lang), "data": f"act:long:{reply_to}"},
+                    {"text": t("action.file", ui_lang), "data": f"act:file:{reply_to}"},
+                    {"text": t("action.save", ui_lang), "data": "save:0"},
+                ]
+                answer_lang = detect_language(strip_html(raw_body), ignore_commands=False)
+                if answer_lang is not None and answer_lang != ui_lang:
+                    action_row.append(
+                        {"text": t("action.translate", ui_lang), "data": f"act:tr:{reply_to}"}
+                    )
+                extra_rows.append(action_row)
+            if suggest and user_settings.get("suggest"):
+                row: list[dict[str, Any]] = []
+                new_entries: dict[str, dict[str, Any]] = {}
+                now = self._clock()
+                for q in list(suggest)[:3]:
+                    sid = uuid.uuid4().hex[:8]
+                    new_entries[sid] = {"q": q, "ts": now}
+                    row.append({"text": q[:40], "data": f"sug:{sid}"})
+                if new_entries:
+                    self.store.update_dict(
+                        self.store.paths.suggestions,
+                        lambda cur: {**cur, **new_entries},
+                    )
+                    extra_rows.append(row)
+
+            # Bot API 10.5 Rich Messages: selectively used for structured/long rich answers.
+            if (
+                long_mode != "file"
+                and is_rich_enabled(user_settings)
+                and should_use_rich(raw_body, explicit=rich, limits=self.config.limits)
+                and not self.thinking.streamer.secret_guard.contains_secret(
+                    rich_to_plain_text({"html": raw_body})
+                )
+            ):
+                rich_res = self._try_send_rich(
+                    chat_id=chat_id,
+                    task_id=task_id,
+                    html_text=raw_body,
+                    ui_lang=ui_lang,
+                    reply_to=reply_to,
+                    quote=quote,
+                    buttons=buttons,
+                    extra_rows=extra_rows,
+                    silent=silent,
+                    effect=effect,
+                    resolved_thread=resolved_thread,
+                    bubble_id=bubble_id,
+                    active_draft_id=active_draft_id,
+                    user_settings=user_settings,
+                    no_log=no_log,
+                )
+                if rich_res is not None:
+                    if keep_typing and task_id is not None:
+                        self.store.record_pending([task_key(chat_id, task_id)])
+                    if idempotency_key and rich_res.get("ok"):
+                        self.store.record_sent_idempotency(
+                            idempotency_key,
+                            chunks_sent=1,
+                            total_chunks=1,
+                            last_result=rich_res,
+                            now=self._clock(),
+                        )
+                    self._record_final_sent("rich", 1, rich_res, start_ts)
+                    return rich_res
+
+            body = rich_to_basic(raw_body) if rich else raw_body
+
+            chunks = html_split(body, limit=self.config.limits.text_limit)
+            auto_file = long_mode == "auto" and (
+                len(chunks) > self.config.limits.max_auto_chunks or is_primarily_code_block(body)
+            )
+
+            if long_mode == "file" or auto_file:
+                self.thinking.cleanup_bubble(chat_id, bubble_id)
+                file_res = self._send_as_file(
+                    chat_id=chat_id,
+                    text=body,
+                    reply_to=reply_to,
+                    title=title,
+                    file_name=file_name,
+                    summary=summary,
+                    thread=resolved_thread,
+                    no_log=no_log,
+                )
+                if idempotency_key and file_res.get("ok"):
+                    self.store.record_sent_idempotency(
+                        idempotency_key,
+                        chunks_sent=1,
+                        total_chunks=1,
+                        last_result=file_res,
+                        now=self._clock(),
+                    )
+                self._record_final_sent("file", 1, file_res, start_ts)
+                return file_res
+
+            # Multi-chunk answers cannot reuse the single thinking bubble; clean it up immediately.
+            if bubble_id is not None and len(chunks) > 1:
+                self.thinking.cleanup_bubble(chat_id, bubble_id)
+                bubble_id = None
+
+            skip_chunks = 0
+            if idem_state is not None:
+                prev_sent = int(idem_state.get("chunks_sent") or 0)
+                if 0 < prev_sent < len(chunks):
+                    skip_chunks = prev_sent
+
+            # Private-chat typewriter reveal (display-only; final sendMessage unchanged).
+            if len(chunks) == 1 and bubble_id is None and not rich and skip_chunks == 0:
+                cancelled = self._maybe_typewriter_reveal(
+                    chat_id=chat_id,
+                    task_id=task_id,
+                    chunk=chunks[0],
+                    draft_id=active_draft_id,
+                    thread_id=resolved_thread,
+                    silent=silent,
+                    user_settings=user_settings,
+                    start_ts=start_ts,
+                )
+                if cancelled:
+                    return {"ok": False, "cancelled": True}
+
+            last: ApiResponse | None = None
+            for idx, chunk in enumerate(chunks):
+                if idx < skip_chunks:
+                    continue
+                payload: dict[str, Any] = {
+                    "chat_id": chat_id,
+                    "text": chunk,
+                    "parse_mode": "HTML",
+                }
+                if idx == 0 and reply_to is not None:
+                    rp: dict[str, Any] = {
+                        "message_id": int(reply_to),
+                        "allow_sending_without_reply": True,
+                    }
+                    if quote:
+                        rp["quote"] = quote[: self.config.limits.quote_limit]
+                    payload["reply_parameters"] = rp
+                if resolved_thread is not None:
+                    payload["message_thread_id"] = resolved_thread
+                if silent:
+                    payload["disable_notification"] = True
+                if preview is not None:
+                    payload["link_preview_options"] = dict(preview)
+                if (
+                    effect
+                    and user_settings.get("effects")
+                    and str(chat_id) == str(self.config.owner_id)
+                    and idx == 0
+                ):
+                    payload["message_effect_id"] = MESSAGE_EFFECTS.get(effect, effect)
+                if idx == len(chunks) - 1:
+                    combined_rows = [list(r) for r in (buttons or [])] + extra_rows
+                    if combined_rows:
+                        payload["reply_markup"] = build_keyboard(
+                            combined_rows, limits=self.config.limits
+                        )
+
+                # Edit the fallback thinking bubble in place for single-chunk replies.
+                if idx == 0 and bubble_id is not None and len(chunks) == 1:
+                    edit_payload: dict[str, Any] = {
+                        "chat_id": chat_id,
+                        "message_id": bubble_id,
+                        "text": chunk,
+                        "parse_mode": "HTML",
+                        "reply_markup": payload.get("reply_markup", build_keyboard([])),
+                    }
+                    res = self.transport.call("editMessageText", edit_payload, no_log=no_log)
+                    if res.get("ok"):
+                        last = res
+                        if idempotency_key:
+                            self.store.record_sent_idempotency(
+                                idempotency_key,
+                                chunks_sent=idx + 1,
+                                total_chunks=len(chunks),
+                                last_result=res,
+                                now=self._clock(),
+                            )
+                        continue
+                    self.thinking.cleanup_bubble(chat_id, bubble_id)
+
+                res = self.transport.call("sendMessage", payload, no_log=no_log)
+                if not res.get("ok") and "can't parse entities" in str(
+                    res.get("description") or ""
+                ):
+                    payload.pop("parse_mode", None)
+                    payload["text"] = strip_html(chunk)
+                    res = self.transport.call("sendMessage", payload, no_log=no_log)
+                    res["fallback_plain"] = True
+                if not res.get("ok") and "message_effect_id" in payload:
+                    payload.pop("message_effect_id", None)
+                    res = self.transport.call("sendMessage", payload, no_log=no_log)
+                if (
+                    not res.get("ok")
+                    and "message_thread_id" in payload
+                    and "message thread not found" in str(res.get("description") or "").lower()
+                ):
+                    payload.pop("message_thread_id", None)
+                    res = self.transport.call("sendMessage", payload, no_log=no_log)
+                last = res
+                if not res.get("ok"):
+                    break
+                if idempotency_key:
+                    self.store.record_sent_idempotency(
+                        idempotency_key,
+                        chunks_sent=idx + 1,
+                        total_chunks=len(chunks),
+                        last_result=res,
+                        now=self._clock(),
+                    )
+
+            if keep_typing and task_id is not None:
+                self.store.record_pending([task_key(chat_id, task_id)])
+
+            final = last or {"ok": False, "description": "no chunks"}
+            self._record_final_sent("text", len(chunks), final, start_ts)
+            return final
+
+    def _record_final_sent(
+        self,
+        mode: str,
+        chunks: int,
+        res: ApiResponse,
+        start_ts: float | None,
+    ) -> None:
+        log_event(
+            _LOGGER,
+            logging.INFO if res.get("ok") else logging.WARNING,
+            "final_sent",
+            mode=mode,
+            chunks=chunks,
+            ok=bool(res.get("ok")),
+            error_class=res.get("error_class"),
+        )
+        if res.get("ok") and start_ts is not None and self.metrics is not None:
+            self.metrics.observe("total_task_ms", max(0.0, (self._clock() - start_ts) * 1000.0))
+
+    def _try_send_rich(
+        self,
+        *,
+        chat_id: int | str,
+        task_id: int | str | None,
+        html_text: str,
+        ui_lang: str,
+        reply_to: int | str | None,
+        quote: str | None,
+        buttons: Sequence[Sequence[Mapping[str, Any]]] | None,
+        extra_rows: list[list[dict[str, Any]]],
+        silent: bool,
+        effect: str | None,
+        resolved_thread: int | None,
+        bubble_id: int | None,
+        active_draft_id: int | None,
+        user_settings: Mapping[str, Any],
+        no_log: bool,
+    ) -> ApiResponse | None:
+        """Attempt Bot API 10.5 `sendRichMessage` (with optional rich draft reveal)."""
+        rich_chunks = split_rich_html(html_text, limits=self.config.limits)
+        if not rich_chunks:
+            return None
+
+        rich_payloads: list[dict[str, Any]] = []
+        for chunk in rich_chunks:
+            try:
+                rich_payloads.append(
+                    build_input_rich_message(chunk, ui_lang=ui_lang, limits=self.config.limits)
+                )
+            except ValidationError:
+                return None
+
+        if len(rich_payloads) == 1 and bubble_id is None:
+            cancelled = self._maybe_rich_typewriter_reveal(
+                chat_id=chat_id,
+                task_id=task_id,
+                html_chunk=rich_chunks[0],
+                ui_lang=ui_lang,
+                draft_id=active_draft_id,
+                thread_id=resolved_thread,
+                silent=silent,
+                user_settings=user_settings,
+            )
+            if cancelled:
+                return {"ok": False, "cancelled": True}
+
+        last: ApiResponse | None = None
+        for idx, rich_msg in enumerate(rich_payloads):
+            if self.store.is_cancelled(chat_id, task_id):
+                return {"ok": False, "cancelled": True}
+            payload: dict[str, Any] = {
+                "chat_id": chat_id,
+                "rich_message": rich_msg,
+            }
+            if idx == 0 and reply_to is not None:
+                rp: dict[str, Any] = {
+                    "message_id": int(reply_to),
+                    "allow_sending_without_reply": True,
+                }
+                if quote:
+                    rp["quote"] = quote[: self.config.limits.quote_limit]
+                payload["reply_parameters"] = rp
+            if resolved_thread is not None:
+                payload["message_thread_id"] = resolved_thread
+            if silent:
+                payload["disable_notification"] = True
+            if (
+                effect
+                and user_settings.get("effects")
+                and str(chat_id) == str(self.config.owner_id)
+                and idx == 0
+            ):
+                payload["message_effect_id"] = MESSAGE_EFFECTS.get(effect, effect)
+            if idx == len(rich_payloads) - 1:
+                combined_rows = [list(r) for r in (buttons or [])] + extra_rows
+                if combined_rows:
+                    payload["reply_markup"] = build_keyboard(
+                        combined_rows, limits=self.config.limits
+                    )
+
+            res = self.transport.call("sendRichMessage", payload, no_log=no_log)
+            if not res.get("ok") and "message_effect_id" in payload:
+                payload.pop("message_effect_id", None)
+                res = self.transport.call("sendRichMessage", payload, no_log=no_log)
+            if (
+                not res.get("ok")
+                and "message_thread_id" in payload
+                and "message thread not found" in str(res.get("description") or "").lower()
+            ):
+                payload.pop("message_thread_id", None)
+                res = self.transport.call("sendRichMessage", payload, no_log=no_log)
+
+            if not res.get("ok"):
+                if idx == 0:
+                    return None
+                return res
+
+            if idx == 0 and bubble_id is not None:
+                self.thinking.cleanup_bubble(chat_id, bubble_id)
+                bubble_id = None
+            last = res
+
+        return last
+
+    def _maybe_rich_typewriter_reveal(
+        self,
+        *,
+        chat_id: int | str,
+        task_id: int | str | None,
+        html_chunk: str,
+        ui_lang: str,
+        draft_id: int | None,
+        thread_id: int | None,
+        silent: bool,
+        user_settings: Mapping[str, Any],
+    ) -> bool:
+        """Stream up to 3 rich draft frames via `sendRichMessageDraft` before `sendRichMessage`."""
+        streamer = self.thinking.streamer
+        if not streamer.is_private_owner_chat(chat_id) or not streamer.is_rich_enabled():
+            return False
+
+        vis = visible_len(html_chunk)
+        if not (
+            self.config.limits.typewriter_min_chars <= vis <= self.config.limits.rich_max_chars
+        ):
+            return False
+
+        if streamer.secret_guard.contains_secret(rich_to_plain_text({"html": html_chunk})):
+            return False
+        if silent or is_quiet_time(user_settings, default_tz=self.config.timezone):
+            return False
+
+        frames = build_rich_typewriter_frames(
+            html_chunk,
+            fractions=self.config.timing.typewriter_fractions,
+            ui_lang=ui_lang,
+            limits=self.config.limits,
+        )
+        if not frames:
+            return False
+
+        eff_draft_id = (
+            draft_id
+            if isinstance(draft_id, int) and draft_id > 0
+            else derive_draft_id(
+                chat_id,
+                task_id if task_id is not None else int(self._clock()),
+            )
+        )
+        reveal_start = self._clock()
+        spacing = self.config.timing.typewriter_frame_interval_s
+        max_total = self.config.timing.typewriter_max_total_s
+
+        for idx, rich_frame in enumerate(frames):
+            if self.store.is_cancelled(chat_id, task_id):
+                return True
+            if idx > 0:
+                elapsed = self._clock() - reveal_start
+                if elapsed + spacing > max_total:
+                    break
+                self._sleep(spacing)
+                if self.store.is_cancelled(chat_id, task_id):
+                    return True
+            elif (self._clock() - reveal_start) >= max_total:
+                break
+
+            ok, res = streamer.send_rich_draft(
+                chat_id,
+                eff_draft_id,
+                rich_frame,
+                thread_id=thread_id,
+                can_stop=True,
+                now=self._clock(),
+            )
+            if ok and idx == 0:
+                log_event(_LOGGER, logging.INFO, "first_draft", mode="rich", draft_id=eff_draft_id)
+            if not ok and not res.get("rate_limited"):
+                break
+
+        return self.store.is_cancelled(chat_id, task_id)
+
+    def _maybe_typewriter_reveal(
+        self,
+        *,
+        chat_id: int | str,
+        task_id: int | str | None,
+        chunk: str,
+        draft_id: int | None,
+        thread_id: int | None,
+        silent: bool,
+        user_settings: Mapping[str, Any],
+        start_ts: float | None = None,
+    ) -> bool:
+        """Stream 3 tag-balanced typewriter draft frames before the final sendMessage."""
+        streamer = self.thinking.streamer
+        if not streamer.is_private_owner_chat(chat_id) or not streamer.is_enabled():
+            return False
+
+        vis = visible_len(chunk)
+        if not (
+            self.config.limits.typewriter_min_chars
+            <= vis
+            <= self.config.limits.typewriter_max_chars
+        ):
+            return False
+
+        if streamer.secret_guard.contains_secret(strip_html(chunk)):
+            return False
+        if silent or is_quiet_time(user_settings, default_tz=self.config.timezone):
+            return False
+
+        frames = build_typewriter_frames(
+            chunk,
+            fractions=self.config.timing.typewriter_fractions,
+        )
+        if not frames:
+            return False
+
+        eff_draft_id = (
+            draft_id
+            if isinstance(draft_id, int) and draft_id > 0
+            else derive_draft_id(
+                chat_id,
+                task_id if task_id is not None else int(self._clock()),
+            )
+        )
+        reveal_start = self._clock()
+        spacing = self.config.timing.typewriter_frame_interval_s
+        max_total = self.config.timing.typewriter_max_total_s
+
+        for idx, frame in enumerate(frames):
+            if self.store.is_cancelled(chat_id, task_id):
+                return True
+            if idx > 0:
+                elapsed = self._clock() - reveal_start
+                if elapsed + spacing > max_total:
+                    break
+                self._sleep(spacing)
+                if self.store.is_cancelled(chat_id, task_id):
+                    return True
+            elif (self._clock() - reveal_start) >= max_total:
+                break
+
+            ok, res = streamer.send_draft(
+                chat_id,
+                eff_draft_id,
+                frame,
+                thread_id=thread_id,
+                can_stop=True,
+                now=self._clock(),
+            )
+            if ok and idx == 0:
+                log_event(_LOGGER, logging.INFO, "first_draft", mode="text", draft_id=eff_draft_id)
+                if start_ts is not None and self.metrics is not None:
+                    self.metrics.observe(
+                        "wake_to_first_draft_ms", max(0.0, (self._clock() - start_ts) * 1000.0)
+                    )
+            if not ok and not res.get("rate_limited"):
+                break
+
+        return self.store.is_cancelled(chat_id, task_id)
+
+    def _send_as_file(
+        self,
+        *,
+        chat_id: int | str,
+        text: str,
+        reply_to: int | str | None,
+        title: str | None,
+        file_name: str | None,
+        summary: str | None,
+        thread: int | None,
+        no_log: bool,
+    ) -> ApiResponse:
+        plain = strip_html(text)
+        default_ext = detect_code_extension(text)
+        safe_name = sanitize_temp_filename(
+            file_name or (title or "answer"),
+            default_stem="answer",
+            default_ext=default_ext,
+        )
+        tmp_path = (
+            Path(tempfile.gettempdir())
+            / f"tg_{int(self._clock())}_{uuid.uuid4().hex[:6]}_{safe_name}"
+        )
+        tmp_path.write_text(plain, encoding="utf-8")
+        set_private_mode(tmp_path, 0o600)
+        ui_lang = self.language.resolve()
+        caption = summary or t(
+            "file.summary_caption",
+            ui_lang,
+            title=html.escape(title or t("file.default_title", ui_lang)),
+        )
+        return self._send_media_fn(
+            chat_id,
+            "document",
+            tmp_path,
+            caption=caption,
+            reply_to=reply_to,
+            thread=thread,
+            no_log=no_log,
+            no_thinking=True,
+        )
+
+    def edit_text(
+        self,
+        text: str,
+        *,
+        chat_id: int | str | None = None,
+        message_id: int | str | None = None,
+        inline_message_id: str | None = None,
+        buttons: Sequence[Sequence[Mapping[str, Any]]] | None = None,
+        no_log: bool = False,
+        task: int | str | None = None,
+        rich: bool = False,
+    ) -> ApiResponse:
+        """Edit an existing message or inline message safely (supports Bot API 10.5 rich edit)."""
+        user_settings = self.store.get_settings()
+        ui_lang = self.language.resolve()
+        with correlation_scope(chat_id, task or message_id):
+            if not inline_message_id:
+                if chat_id is None or message_id is None:
+                    return {"ok": False, "description": "edit requires --chat and --message-id"}
+                if self.store.is_cancelled(chat_id, task):
+                    return {"ok": False, "cancelled": True}
+                self.thinking.consume(chat_id, task)
+
+            if (
+                is_rich_enabled(user_settings)
+                and should_use_rich(text, explicit=rich, limits=self.config.limits)
+                and not self.thinking.streamer.secret_guard.contains_secret(
+                    rich_to_plain_text({"html": text})
+                )
+            ):
+                try:
+                    rich_msg = build_input_rich_message(
+                        text, ui_lang=ui_lang, limits=self.config.limits
+                    )
+                except ValidationError:
+                    rich_msg = None
+                if rich_msg is not None:
+                    rich_payload: dict[str, Any] = {"rich_message": rich_msg}
+                    if inline_message_id:
+                        rich_payload["inline_message_id"] = inline_message_id
+                    else:
+                        rich_payload["chat_id"] = chat_id
+                        rich_payload["message_id"] = int(message_id)  # type: ignore[arg-type]  # checked non-None above
+                    if buttons is not None:
+                        rich_payload["reply_markup"] = build_keyboard(
+                            buttons, limits=self.config.limits
+                        )
+                    rich_res = self.transport.call("editMessageText", rich_payload, no_log=no_log)
+                    if rich_res.get("ok"):
+                        return rich_res
+
+            plain_body = rich_to_basic(text) if rich else text
+            chunks = html_split(plain_body, limit=self.config.limits.text_limit)
+            first_chunk = chunks[0] if chunks else ""
+            if inline_message_id:
+                payload: dict[str, Any] = {
+                    "inline_message_id": inline_message_id,
+                    "text": first_chunk,
+                    "parse_mode": "HTML",
+                }
+            else:
+                payload = {
+                    "chat_id": chat_id,
+                    "message_id": int(message_id),  # type: ignore[arg-type]  # checked non-None above
+                    "text": first_chunk,
+                    "parse_mode": "HTML",
+                }
+            if buttons is not None:
+                payload["reply_markup"] = build_keyboard(buttons, limits=self.config.limits)
+            res = self.transport.call("editMessageText", payload, no_log=no_log)
+            if not res.get("ok") and "can't parse entities" in str(res.get("description") or ""):
+                payload.pop("parse_mode", None)
+                payload["text"] = strip_html(first_chunk)
+                res = self.transport.call("editMessageText", payload, no_log=no_log)
+                res["fallback_plain"] = True
+            return res

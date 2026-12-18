@@ -1,0 +1,147 @@
+"""Command registry, shared context, and message-to-inbox normalization."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+from telegram_bridge.config import BridgeConfig
+from telegram_bridge.domain.approvals import ApprovalService
+from telegram_bridge.domain.language import LanguageService
+from telegram_bridge.domain.reminders import ReminderService
+from telegram_bridge.domain.thinking import ThinkingManager
+from telegram_bridge.models import InboxItem
+from telegram_bridge.state.metrics import MetricsStore
+from telegram_bridge.state.store import StateStore
+from telegram_bridge.transport.protocol import ApiResponse, TelegramTransport
+from telegram_bridge.tz import format_local_time, resolve_owner_timezone
+
+
+def normalize_persian(text: str | None) -> str:
+    """Normalize Arabic/Persian letter variants (ي->ی, ك->ک) for history search."""
+    return (text or "").replace("ي", "ی").replace("ك", "ک").lower()
+
+
+def _as_map(value: Any) -> Mapping[str, Any]:
+    return value if isinstance(value, Mapping) else {}
+
+
+def format_clock(
+    ts: float,
+    settings: Mapping[str, Any],
+    default_tz: str,
+    fmt: str = "%H:%M",
+) -> str:
+    """Format a UTC timestamp in the owner's configured IANA timezone."""
+    _, tz_name, _ = resolve_owner_timezone(settings, default_tz)
+    return format_local_time(ts, tz_name, fmt)
+
+
+def message_to_item(message: Mapping[str, Any], typ: str | None = None) -> dict[str, Any]:
+    """Convert a Telegram Message object into a normalized inbox work item."""
+    chat = _as_map(message.get("chat"))
+    item: InboxItem = {
+        "type": typ,
+        "message_id": message.get("message_id"),
+        "chat_id": chat.get("id", 0),
+        "text": str(message.get("text") or message.get("caption") or ""),
+        "message_thread_id": message.get("message_thread_id"),
+        "thinking": "bubble",
+    }
+    if chat.get("type") in ("group", "supergroup"):
+        item["type"] = "group"
+        item["group_title"] = chat.get("title")
+    photos = message.get("photo")
+    if isinstance(photos, list) and photos and isinstance(photos[-1], Mapping):
+        item["photo_file_id"] = photos[-1].get("file_id")
+    doc = message.get("document")
+    if isinstance(doc, Mapping) and doc.get("file_id"):
+        item["document"] = {
+            "file_id": str(doc["file_id"]),
+            "file_name": doc.get("file_name"),
+            "mime_type": doc.get("mime_type"),
+        }
+    vid = message.get("video")
+    if isinstance(vid, Mapping) and vid.get("file_id"):
+        item["video"] = {"file_id": str(vid["file_id"])}
+    anim = message.get("animation")
+    if isinstance(anim, Mapping) and anim.get("file_id"):
+        item["animation_file_id"] = anim["file_id"]
+    sticker = message.get("sticker")
+    if isinstance(sticker, Mapping):
+        item["sticker_emoji"] = sticker.get("emoji")
+    for field in ("location", "venue", "contact", "poll"):
+        if message.get(field):
+            item[field] = message[field]
+    reply_to = message.get("reply_to_message")
+    if isinstance(reply_to, Mapping):
+        item["reply_to_text"] = str(reply_to.get("text") or reply_to.get("caption") or "")
+        item["reply_to_message_id"] = reply_to.get("message_id")
+        rt_photos = reply_to.get("photo")
+        if isinstance(rt_photos, list) and rt_photos and isinstance(rt_photos[-1], Mapping):
+            item["reply_photo_file_id"] = rt_photos[-1].get("file_id")
+        rt_doc = reply_to.get("document")
+        if isinstance(rt_doc, Mapping) and rt_doc.get("file_id"):
+            item["reply_document"] = {
+                "file_id": str(rt_doc["file_id"]),
+                "file_name": rt_doc.get("file_name"),
+            }
+    quote = message.get("quote")
+    if isinstance(quote, Mapping) and quote.get("text"):
+        item["quoted_part"] = str(quote.get("text"))
+    if message.get("forward_origin"):
+        item["forwarded_from"] = str(message["forward_origin"])[:200]
+    if message.get("media_group_id"):
+        item["media_group_id"] = str(message["media_group_id"])
+    return dict(item)
+
+
+@dataclass(slots=True)
+class CommandContext:
+    """Shared dependencies passed to command-group handlers."""
+
+    config: BridgeConfig
+    store: StateStore
+    transport: TelegramTransport
+    reminders: ReminderService
+    approvals: ApprovalService
+    thinking: ThinkingManager
+    language: LanguageService
+    start_ts: float
+    get_last_error: Callable[[], str]
+    send_media_fn: Callable[..., ApiResponse] | None
+    send_local: Callable[..., ApiResponse]
+    metrics: MetricsStore | None = None
+    heartbeat: Any = None
+
+
+CommandFn = Callable[[Mapping[str, Any], int | str, str, str], list[dict[str, Any]]]
+
+
+@dataclass(frozen=True, slots=True)
+class CommandSpec:
+    """Single registered command route."""
+
+    name: str
+    group: str
+    handler: CommandFn
+
+
+class CommandRegistry:
+    """Registry mapping slash command names (e.g. `/status`) to group handlers."""
+
+    def __init__(self) -> None:
+        self._routes: dict[str, CommandSpec] = {}
+
+    def register(self, names: Sequence[str], *, group: str, handler: CommandFn) -> None:
+        for name in names:
+            self._routes[name.lower()] = CommandSpec(
+                name=name.lower(), group=group, handler=handler
+            )
+
+    def get(self, cmd: str) -> CommandSpec | None:
+        return self._routes.get(cmd.lower())
+
+    def names(self) -> tuple[str, ...]:
+        return tuple(sorted(self._routes))

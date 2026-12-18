@@ -21,8 +21,16 @@ from telegram_bridge.domain.router import AlbumCollector, UpdateRouter
 from telegram_bridge.domain.security import OwnerFirewall, SecretGuard
 from telegram_bridge.domain.thinking import ThinkingManager
 from telegram_bridge.entrypoints.gateway import TelegramGateway
-from telegram_bridge.logging_utils import get_logger, log_event, scrub_secrets
+from telegram_bridge.errors import classify_exception
+from telegram_bridge.logging_utils import (
+    PollSuppressionTracker,
+    configure_logging,
+    get_logger,
+    log_event,
+    scrub_secrets,
+)
 from telegram_bridge.presentation.i18n import t
+from telegram_bridge.state.metrics import MetricsStore
 from telegram_bridge.state.store import StateStore
 from telegram_bridge.transport.client import TelegramClient
 from telegram_bridge.transport.protocol import TelegramTransport
@@ -60,13 +68,18 @@ class ListenerDaemon:
     ) -> None:
         self.config = config
         self.store = store or StateStore(config)
-        self.transport: TelegramTransport = transport or TelegramClient(config, self.store)
+        self.metrics = MetricsStore(self.store)
+        self.transport: TelegramTransport = transport or TelegramClient(
+            config, self.store, metrics=self.metrics
+        )
         self._sleep = sleep_fn
         self.start_ts = time.time()
         self._last_error = ""
+        self._last_error_class = ""
         self._stop_event = threading.Event()
         self._last_rotate_ts = 0.0
         self._last_typing_ts = 0.0
+        self._poll_tracker = PollSuppressionTracker()
 
         self.firewall = OwnerFirewall(config)
         self.secret_guard = SecretGuard()
@@ -82,6 +95,7 @@ class ListenerDaemon:
             approvals=self.approvals,
             reminders=self.reminders,
             language=self.language,
+            metrics=self.metrics,
         )
         self.commands = CommandHandler(
             config,
@@ -94,6 +108,7 @@ class ListenerDaemon:
             start_ts=self.start_ts,
             last_error_getter=lambda: self._last_error,
             send_media_fn=self.gateway.send_media,
+            metrics=self.metrics,
         )
         self.callbacks = CallbackHandler(
             config,
@@ -104,7 +119,7 @@ class ListenerDaemon:
             self.approvals,
             self.language,
         )
-        self.albums = AlbumCollector(config.timing.album_buffer_s)
+        self.albums = AlbumCollector(config.timing.album_buffer_s, store=self.store)
         self.router = UpdateRouter(
             config,
             self.store,
@@ -118,14 +133,17 @@ class ListenerDaemon:
             self.callbacks,
             self.albums,
             self.language,
+            metrics=self.metrics,
         )
 
     @property
     def last_error(self) -> str:
         return self._last_error
 
-    def set_last_error(self, message: str) -> None:
+    def set_last_error(self, message: str, *, error_class: str = "") -> None:
         self._last_error = scrub_secrets(message)[:200]
+        if error_class:
+            self._last_error_class = error_class
 
     def wake_check(self, now: float | None = None) -> bool:
         """Detect VM sleep/wake via loop.heartbeat mtime (NOT listener.heartbeat).
@@ -225,8 +243,16 @@ class ListenerDaemon:
             try:
                 self.health_tick()
             except Exception as exc:
-                self.set_last_error(f"health: {exc}")
-                log_event(_LOGGER, logging.ERROR, "health_tick_error", error=str(exc))
+                err_class = classify_exception(exc).value
+                self.set_last_error(f"health: {exc}", error_class=err_class)
+                log_event(
+                    _LOGGER,
+                    logging.ERROR,
+                    "health_tick_error",
+                    error_class=err_class,
+                    error=str(exc),
+                    exc_info=True,
+                )
             self._stop_event.wait(self.config.timing.health_tick_s)
 
     def _thinker_loop(self) -> None:
@@ -234,8 +260,16 @@ class ListenerDaemon:
             try:
                 self.thinking.tick(fallback_send_fn=self.commands.send_local)
             except Exception as exc:
-                self.set_last_error(f"thinker: {exc}")
-                log_event(_LOGGER, logging.ERROR, "thinker_tick_error", error=str(exc))
+                err_class = classify_exception(exc).value
+                self.set_last_error(f"thinker: {exc}", error_class=err_class)
+                log_event(
+                    _LOGGER,
+                    logging.ERROR,
+                    "thinker_tick_error",
+                    error_class=err_class,
+                    error=str(exc),
+                    exc_info=True,
+                )
             self._stop_event.wait(self.config.timing.thinking_tick_s)
 
     def poll_once(self, *, notice_due: bool = False) -> tuple[bool, float | None]:
@@ -264,12 +298,27 @@ class ListenerDaemon:
         if not resp.get("ok"):
             desc = str(resp.get("description") or "getUpdates failed")
             code = resp.get("error_code")
-            self.set_last_error(f"getUpdates ({code}): {desc}")
+            err_class = str(resp.get("error_class") or "")
+            self.set_last_error(f"getUpdates ({code}): {desc}", error_class=err_class)
             if code == 401:
-                log_event(_LOGGER, logging.ERROR, "telegram_auth_401")
+                log_event(
+                    _LOGGER,
+                    logging.ERROR,
+                    "api_error",
+                    method="getUpdates",
+                    error_class="auth",
+                    error_code=401,
+                )
                 return notice_due, self.config.timing.auth_error_sleep_s
             if code == 409:
-                log_event(_LOGGER, logging.ERROR, "telegram_conflict_409_duplicate_consumer")
+                log_event(
+                    _LOGGER,
+                    logging.ERROR,
+                    "api_error",
+                    method="getUpdates",
+                    error_class="conflict",
+                    error_code=409,
+                )
                 return notice_due, self.config.timing.conflict_error_sleep_s
             params = resp.get("parameters")
             if code == 429 and isinstance(params, dict) and params.get("retry_after") is not None:
@@ -278,11 +327,23 @@ class ListenerDaemon:
                     min(float(params["retry_after"]), self.config.timing.backoff_max_s),
                 )
                 return notice_due, delay
-            log_event(_LOGGER, logging.WARNING, "getupdates_error", code=code, description=desc)
+            log_event(
+                _LOGGER,
+                logging.WARNING,
+                "api_error",
+                method="getUpdates",
+                error_class=err_class or "unknown",
+                error_code=code,
+                description=desc,
+            )
             return notice_due, None
 
         raw_updates = resp.get("result")
         updates = raw_updates if isinstance(raw_updates, list) else []
+        if not updates:
+            suppressed = self._poll_tracker.record_empty_poll()
+            if suppressed is not None:
+                log_event(_LOGGER, logging.DEBUG, "poll_suppressed", empty_polls=suppressed)
 
         next_notice_due = notice_due
         if notice_due:
@@ -299,6 +360,7 @@ class ListenerDaemon:
                 )
 
         items: list[dict[str, Any]] = []
+        processed_uids: list[int] = []
         max_uid: int | None = None
         for upd in updates:
             if not isinstance(upd, dict):
@@ -309,20 +371,30 @@ class ListenerDaemon:
                     continue
                 if max_uid is None or uid > max_uid:
                     max_uid = uid
+                if self.store.is_update_processed(uid):
+                    log_event(_LOGGER, logging.INFO, "update_deduplicated", update_id=uid)
+                    continue
+                processed_uids.append(uid)
             try:
                 items.extend(self.router.dispatch(upd))
             except Exception as exc:
-                self.set_last_error(f"dispatch: {exc}")
+                err_class = classify_exception(exc).value
+                self.set_last_error(f"dispatch: {exc}", error_class=err_class)
                 log_event(
                     _LOGGER,
                     logging.ERROR,
                     "dispatch_error",
                     update_id=uid,
+                    error_class=err_class,
                     error=str(exc),
+                    exc_info=True,
                 )
 
         collected = self.albums.collect(items, time.time())
         self.router.queue_items(collected)
+
+        for uid in processed_uids:
+            self.store.mark_update_processed(uid)
 
         if max_uid is not None:
             self.store.write_offset(max_uid + 1)
@@ -337,6 +409,11 @@ class ListenerDaemon:
         """Start background maintenance threads and run the sole getUpdates loop."""
         self.config.validate_runtime()
         self.store.ensure_dir()
+        configure_logging(
+            log_file=self.store.paths.bridge_log,
+            max_bytes=self.config.limits.log_max_bytes,
+            backup_count=self.config.limits.log_backup_count,
+        )
         notice_due = self.wake_check()
         self.store.touch_heartbeat(self.store.paths.loop_heartbeat)
 
