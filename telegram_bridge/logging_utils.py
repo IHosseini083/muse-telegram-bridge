@@ -1,25 +1,115 @@
-"""Structured logging utilities with mandatory secret and URL surrogate scrubbing."""
+"""Structured logging utilities with mandatory secret scrubbing, correlation IDs, and rotation."""
 
 from __future__ import annotations
 
+import contextvars
 import json
 import logging
+import os
 import re
 import sys
+import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
 from typing import Any
 
-# Matches Telegram bot token paths (including credential surrogates) and common API keys.
+# Canonical structured event taxonomy across gateway, transport, router, commands, and daemon.
+EVENT_TAXONOMY: frozenset[str] = frozenset(
+    {
+        "update_received",
+        "update_dropped",
+        "update_deduplicated",
+        "queued",
+        "inbox_backpressure_drop",
+        "pending_cap_evicted",
+        "worker_woken",
+        "first_draft",
+        "final_sent",
+        "command_handled",
+        "callback_handled",
+        "api_error",
+        "api_retry",
+        "circuit_open",
+        "circuit_closed",
+        "state_quarantined",
+        "state_migrated",
+        "state_read_failed",
+        "rotate_failed",
+        "dispatch_error",
+        "health_tick_error",
+        "thinker_tick_error",
+        "timezone_invalid",
+        "timezone_updated",
+        "i18n_missing_key",
+        "poll_suppressed",
+        "heartbeat_state_changed",
+        "heartbeat_probe_skipped",
+        "heartbeat_probe_ran",
+        "heartbeat_wake_recorded",
+        "heartbeat_dormant",
+        "heartbeat_rearmed",
+        "heartbeat_kill_switch",
+        "heartbeat_task_degraded",
+    }
+)
+
+# Matches Telegram bot token paths, credential surrogates, and API/private keys.
 _SCRUB_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(/file)?/bot[^/\s\"'<>]+/"), r"\1/bot[REDACTED]/"),
     (re.compile(r"\bbot\d{6,15}:[A-Za-z0-9_-]{20,}"), "bot[REDACTED]"),
-    (re.compile(r"\b\d{6,15}:[A-Za-z0-9_-]{30,}(?![A-Za-z0-9_-])"), "[REDACTED_TOKEN]"),
-    (re.compile(r"\bsk-[A-Za-z0-9_-]{20,}"), "[REDACTED_KEY]"),
+    (
+        re.compile(r"(?<![A-Za-z0-9_-])\d{6,15}:[A-Za-z0-9_-]{30,}(?![A-Za-z0-9_-])"),
+        "[REDACTED_TOKEN]",
+    ),
+    (re.compile(r"\b(?:sk|rk)-(?:proj-|ant-|live_|test_)?[A-Za-z0-9_-]{20,}"), "[REDACTED_KEY]"),
+    (re.compile(r"\b(?:sk|rk)_live_[A-Za-z0-9]{16,}"), "[REDACTED_KEY]"),
     (re.compile(r"\bgh[pousr]_[A-Za-z0-9]{30,}"), "[REDACTED_KEY]"),
     (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{30,}"), "[REDACTED_KEY]"),
-    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "[REDACTED_KEY]"),
-    (re.compile(r"\bASIA[0-9A-Z]{16}\b"), "[REDACTED_KEY]"),
+    (re.compile(r"\bglpat-[A-Za-z0-9_-]{20,}"), "[REDACTED_KEY]"),
+    (re.compile(r"\bhf_[A-Za-z0-9]{20,}"), "[REDACTED_KEY]"),
+    (re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"), "[REDACTED_KEY]"),
+    (re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{10,}"), "[REDACTED_KEY]"),
+    (re.compile(r"\bAIza[A-Za-z0-9_-]{30,}"), "[REDACTED_KEY]"),
+    (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"), "[REDACTED_KEY]"),
 )
+
+_CORRELATION_VAR: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "telegram_bridge_cid", default=None
+)
+
+
+def correlation_id(chat_id: int | str | None, message_id: int | str | None) -> str:
+    """Derive a content-free correlation ID strictly from chat and message IDs."""
+    c = "-" if chat_id is None else str(chat_id)
+    m = "-" if message_id is None else str(message_id)
+    return f"{c}:{m}"
+
+
+def current_correlation_id() -> str | None:
+    """Return the active correlation ID for the current context, if any."""
+    return _CORRELATION_VAR.get()
+
+
+def set_correlation_id(cid: str | None) -> contextvars.Token[str | None]:
+    """Bind a correlation ID into the current context."""
+    return _CORRELATION_VAR.set(cid)
+
+
+@contextmanager
+def correlation_scope(
+    chat_id: int | str | None,
+    message_id: int | str | None,
+) -> Iterator[str]:
+    """Temporarily bind a `chat_id:message_id` correlation ID for structured logs."""
+    cid = correlation_id(chat_id, message_id)
+    token = _CORRELATION_VAR.set(cid)
+    try:
+        yield cid
+    finally:
+        _CORRELATION_VAR.reset(token)
 
 
 def scrub_secrets(text: str) -> str:
@@ -30,8 +120,18 @@ def scrub_secrets(text: str) -> str:
     return cleaned
 
 
+def _scrub_value(value: Any) -> Any:
+    if isinstance(value, str):
+        return scrub_secrets(value)
+    if isinstance(value, dict):
+        return {k: _scrub_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_scrub_value(item) for item in value]
+    return value
+
+
 class _SecretScrubbingFormatter(logging.Formatter):
-    """Emit compact single-line JSON log records with secrets scrubbed."""
+    """Emit compact single-line JSON log records with secrets and tracebacks scrubbed."""
 
     def format(self, record: logging.LogRecord) -> str:
         payload: dict[str, Any] = {
@@ -40,25 +140,106 @@ class _SecretScrubbingFormatter(logging.Formatter):
             "logger": record.name,
             "msg": scrub_secrets(record.getMessage()),
         }
+        cid = getattr(record, "bridge_cid", None) or current_correlation_id()
+        if cid:
+            payload["cid"] = scrub_secrets(str(cid))
         extra = getattr(record, "bridge_fields", None)
         if isinstance(extra, dict):
             for key, value in extra.items():
-                if isinstance(value, str):
-                    payload[key] = scrub_secrets(value)
-                else:
-                    payload[key] = value
+                payload[key] = _scrub_value(value)
+        if record.exc_info:
+            payload["exc"] = scrub_secrets(self.formatException(record.exc_info))
         return json.dumps(payload, ensure_ascii=False, default=str)
 
 
+class _PrivateRotatingFileHandler(RotatingFileHandler):
+    """RotatingFileHandler enforcing 0600 permissions on POSIX log files."""
+
+    def doRollover(self) -> None:  # noqa: N802 - stdlib RotatingFileHandler method name
+        super().doRollover()
+        if os.name == "posix":
+            with suppress(OSError):
+                os.chmod(self.baseFilename, 0o600)
+
+
+class PollSuppressionTracker:
+    """Suppresses repetitive empty poll log lines while emitting periodic summaries."""
+
+    def __init__(self, summary_interval_s: float = 300.0) -> None:
+        self._summary_interval_s = max(10.0, float(summary_interval_s))
+        self._lock = threading.Lock()
+        self._suppressed = 0
+        self._last_flush = 0.0
+
+    def record_empty_poll(self, now: float | None = None) -> int | None:
+        """Record an empty poll; return suppressed count when a summary emission is due."""
+        current = time.monotonic() if now is None else float(now)
+        with self._lock:
+            self._suppressed += 1
+            if self._last_flush == 0.0:
+                self._last_flush = current
+                return None
+            if current - self._last_flush >= self._summary_interval_s:
+                count = self._suppressed
+                self._suppressed = 0
+                self._last_flush = current
+                return count
+            return None
+
+
+def _parse_log_level(level: str | int | None) -> int:
+    if isinstance(level, int):
+        return level
+    raw = (level or os.environ.get("TG_LOG_LEVEL", "INFO")).strip().upper()
+    return getattr(logging, raw, logging.INFO)
+
+
+def configure_logging(
+    *,
+    level: str | int | None = None,
+    log_file: Path | None = None,
+    max_bytes: int = 2 * 1024 * 1024,
+    backup_count: int = 3,
+) -> logging.Logger:
+    """Configure the root `telegram_bridge` logger with optional bounded file rotation."""
+    root = get_logger("telegram_bridge")
+    root.setLevel(_parse_log_level(level))
+    if log_file is not None:
+        target = str(log_file)
+        has_file = any(
+            isinstance(h, RotatingFileHandler) and getattr(h, "baseFilename", "") == target
+            for h in root.handlers
+        )
+        if not has_file:
+            log_file.parent.mkdir(parents=True, exist_ok=True)
+            fhandler = _PrivateRotatingFileHandler(
+                target,
+                maxBytes=max_bytes,
+                backupCount=backup_count,
+                encoding="utf-8",
+            )
+            fhandler.setFormatter(_SecretScrubbingFormatter())
+            root.addHandler(fhandler)
+            if os.name == "posix":
+                with suppress(OSError):
+                    os.chmod(target, 0o600)
+    return root
+
+
 def get_logger(name: str = "telegram_bridge") -> logging.Logger:
-    """Return a structured stderr logger that never leaks URLs or secrets."""
+    """Return a structured stderr logger that never leaks URLs, content, or secrets."""
     logger = logging.getLogger(name)
-    if not logger.handlers:
-        handler = logging.StreamHandler(sys.stderr)
-        handler.setFormatter(_SecretScrubbingFormatter())
-        logger.addHandler(handler)
-        logger.setLevel(logging.INFO)
-        logger.propagate = False
+    if name == "telegram_bridge" or not name.startswith("telegram_bridge."):
+        if not logger.handlers:
+            handler = logging.StreamHandler(sys.stderr)
+            handler.setFormatter(_SecretScrubbingFormatter())
+            logger.addHandler(handler)
+            logger.setLevel(_parse_log_level(None))
+            logger.propagate = False
+    else:
+        # Ensure parent root logger is initialized so child events propagate to one handler set.
+        get_logger("telegram_bridge")
+        logger.propagate = True
     return logger
 
 
@@ -66,7 +247,13 @@ def log_event(
     logger: logging.Logger,
     level: int,
     event: str,
+    *,
+    exc_info: bool = False,
+    cid: str | None = None,
     **fields: Any,
 ) -> None:
-    """Log a structured event without ever logging raw user content or secrets."""
-    logger.log(level, event, extra={"bridge_fields": fields})
+    """Log a canonical structured event without raw user content or secrets."""
+    extra: dict[str, Any] = {"bridge_fields": fields}
+    if cid is not None:
+        extra["bridge_cid"] = cid
+    logger.log(level, event, extra=extra, exc_info=exc_info)
