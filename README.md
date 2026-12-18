@@ -9,9 +9,9 @@ Private, owner-only Telegram bridge for Muse. Relays owner Telegram messages int
 > **خلاصه فارسی:** این یک پل **غیررسمی و ساخته‌شده توسط جامعه کاربری** است و هیچ وابستگی یا پشتیبانی از طرف Meta/Muse یا تلگرام ندارد. وقتی Muse خوابیده یا غیرفعال است ربات تا بیدار شدن آن پاسخ نمی‌دهد (پیام‌ها حدود ۲۴ ساعت در تلگرام می‌مانند و بعد از بیداری پردازش می‌شوند)، پیام‌هایی که ایجنت را بیدار کنند از سهمیه Muse شما کم می‌کنند، کارت‌های تأیید/پرداخت/ورود فقط داخل اپ Muse قابل تأیید هستند، و اجرای این کد روی ماشین شخصی شما با مسئولیت خودتان است.
 
 - **Not official:** Meta/Muse does not currently offer an official Telegram connector or channel. This is an **unofficial, community-built bridge** that relays Telegram Bot API updates into Muse worker runs on your own Muse machine. It is not built, endorsed, or supported by Meta/Muse or Telegram, and platform or Bot API changes may break it at any time. WhatsApp is currently the natively supported messaging surface for Muse (check current Muse documentation in case official channels change).
-- **Availability (no 24/7 guarantee):** The bridge's availability depends on Muse being awake and active: when Muse is asleep or inactive, the bot does not reply until Muse wakes up. Telegram retains undelivered updates for roughly **24 hours**, and the listener processes them after wake.
-- **Muse quota:** Every message that wakes a Muse worker consumes your Muse quota. Zero-token commands handled locally by `bin/listener.py` do **not** wake a worker or consume quota: `/start`, `/menu`, `/help`, `/status`, `/panel`, `/diag`, `/test`, `/new`, `/settings`, `/language`, `/files`, `/history`, `/find`, `/saved`, `/bookmark`, `/save`, `/prompts`, `/undo`, `/export`, `/later`, `/remind`, `/reminders`, `/topic`, `/cancel`, the photo quick-menu, and `👎` offers.
-- **App-only approvals:** Muse's native permission, payment, and login cards can **only** be approved inside the Muse app — never from Telegram.
+- **Availability (no 24/7 guarantee):** The bridge's availability depends on Muse being awake and active: when Muse is asleep or inactive, the bot does not reply until Muse wakes up. Telegram retains undelivered updates for roughly **24 hours**, and the listener processes them silently on wake (`wake_notice: false` by default).
+- **Muse quota:** Every message that wakes a Muse worker consumes your Muse quota. Zero-token commands handled locally by `bin/listener.py` do **not** wake a worker or consume quota: `/start`, `/menu`, `/help`, `/status`, `/panel`, `/diag`, `/doctor`, `/heartbeat`, `/awake`, `/timezone`, `/test`, `/new`, `/settings`, `/language`, `/files`, `/history`, `/find`, `/saved`, `/bookmark`, `/save`, `/prompts`, `/undo`, `/export`, `/later`, `/remind`, `/reminders`, `/topic`, `/cancel`, the photo quick-menu, and `👎` offers.
+- **App-only approvals & 2-hour session grants:** Muse's native permission, payment, and login cards can **only** be approved inside the Muse app — never from Telegram. Bridge session approval grants are capped at **2 hours** (`7200` s) and are listed and revocable in `/panel` or via `/new`.
 - **Security model & risk:** Owner-only and fail-closed by design — until configured locally, the bridge refuses to run; once configured, only your numeric Telegram user ID is served (strangers and channel posts receive zero API calls and zero replies, with IDs-only records in `dropped.log`). Your bot token lives exclusively in Muse's secure credential store (`custom.telegram-bot` via `dynamic_credentials`) and must **never** be pasted in chat; if a token ever leaks, revoke it immediately in `@BotFather` (`/revoke`). You run this code on your own machine at your own risk — review the code before installing.
 - **Feature limits:**
   - **Voice locked by default:** Voice notes, audio, and video notes are blocked locally (`voice_lock: true`) due to STT/TTS reliability (especially in Persian) until you explicitly unlock them.
@@ -191,8 +191,10 @@ Precedence: **environment variables** > **`TG_CONFIG`** > **`./config.local.json
 
 ### Telegram Zero-Token Commands (handled locally by `listener.py`)
 - `/start`, `/menu`, `/help` — interactive localized mode menu and help (`fa` / `en`)
-- `/status`, `/panel`, `/diag`, `/test` — live status, diagnostics, and owner-only self-test
-- `/new` — new conversation marker + revokes session approval grants (max 2h, listed and revocable in `/panel`)
+- `/panel` — unified hub for status, settings, 2h session grants, heartbeat, diagnostics, and doctor
+- `/status`, `/diag`, `/doctor`, `/test` — plain-language verdicts & fault distinction (`vm_sleep` / `listener_crash` / `telegram_outage` / `hook_stall`), zero-spam doctor checks, redacted `diag:bundle`, and live self-test
+- `/heartbeat [on|off]`, `/awake [2h|off]`, `/timezone [IANA]` — explicit heartbeat status/kill switch, clamped awake lease, and strict owner IANA timezone control
+- `/new` — new conversation marker + revokes session approval grants (max 2h, listed and revocable in `/panel` or `/status`)
 - `/image`, `/video`, `/code`, `/search` — specialized modes (with 10-min auto-closing prompt if no args)
 - `/settings` — inline toggle panel (language, length, actions, suggestions, effects, timer, stream, quiet hours, anim, auto-topic)
 - `/language [auto|fa|en]` — interactive language picker (or direct mode switch)
@@ -270,7 +272,23 @@ Implemented in [telegram_bridge/domain/language.py](telegram_bridge/domain/langu
 | `offset` | `offset.lock` | `listener.py` only |
 | `loop.heartbeat`, `listener.heartbeat` | atomic replace | `listener.py`, `ensure-listener.sh` |
 | `last_send` | atomic replace | `tg.py` CLI only |
-| `drain.lock` | `flock -n` | `telegram-inbox.sh` single-runner lock |
+| `heartbeat.json`, `metrics.json`, `processed_updates.json`, `sent_idempotency.json`, `albums_pending.json` | `<file>.lock` | Schema-versioned (`v1`) heartbeat state, local metrics, update/send idempotency, and crash-safe album buffer |
+| `bridge.log` | `RotatingFileHandler` | Scrubbed structured JSON logs with correlation IDs (`0600`, bounded size) |
+| `drain.lock` | `flock -n` | `telegram-inbox.sh` single-runner mutex |
+
+---
+
+## Silent Heartbeat & Adaptive Sleep Policy
+
+Everything inside the Muse VM pauses when Muse sleeps — **code inside the VM cannot wake a sleeping VM**. The bridge models presence explicitly (`AWAKE`, `LEASE_ACTIVE`, `IDLE`, `SLEEP_ALLOWED`, `DEGRADED`, `DORMANT_MANUAL_WAKE`) in the **owner's IANA timezone**:
+
+- **Full-rate lease window (default 2 h, 15 min probes):** Accepted owner Telegram interactions extend the lease. Lease expiry alone steps down to `IDLE` (progressive backoff: `15 → 30 → 60` min) rather than stopping probing.
+- **Adaptive `SLEEP_ALLOWED` (no active-hours cutoff):** Quiet hours (`00:00`–`07:00` owner timezone) select the **90 min** night idle threshold; daytime uses **4 hours** (`240` min). Crossing into `00:00` with silence already ≥ 90 min triggers `SLEEP_ALLOWED`. Active progressing tasks, queued inbox items, unexpired approvals, imminent reminders (< 1 h), or `/awake` leases block `SLEEP_ALLOWED` (with hysteresis and no-progress `DEGRADED` detection after 15 min).
+- **12-hour hard inactivity cutoff (`DORMANT_MANUAL_WAKE`):** After 12 hours with no accepted owner Telegram interaction, heartbeat disarms completely and stops all wake attempts until the owner manually wakes Muse and interacts in Telegram (or sends `/awake`, clamped to the remaining 12 h budget). Probes, worker replies, reminders, and strangers never reset this clock.
+- **Silent wake & scheduled probe (NOT YET VERIFIED LIVE):** `wake_notice` defaults to `false` (no unsolicited `"I'm awake"` spam). `hooks/heartbeat-probe.sh` / `bin/tg.py heartbeat-probe` ships **disabled by default**. Live probe verification procedure:
+  1. Enable `heartbeat_enabled: true` and schedule `hooks/heartbeat-probe.sh` at 15 min cadence via Muse cron.
+  2. Let Muse go idle/asleep inside a lease window, send an owner message, and observe whether the scheduled cron fires, drains `inbox.jsonl`, and delivers a reply without opening the Muse app, and measure empty-run cost.
+  3. Disable immediately anytime with `/heartbeat off`. **Probe status:** not yet verified live.
 
 ---
 
