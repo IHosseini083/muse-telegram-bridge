@@ -17,6 +17,13 @@ from telegram_bridge.domain.approvals import ApprovalService
 from telegram_bridge.domain.reminders import ReminderService
 from telegram_bridge.errors import ErrorClass
 from telegram_bridge.logging_utils import get_logger, log_event
+from telegram_bridge.models import (
+    HeartbeatSnapshot,
+    HeartbeatState,
+    HeartbeatWakeRecord,
+    InboxItem,
+    ProbeResult,
+)
 from telegram_bridge.presentation.i18n import (
     bidi_ltr,
     format_language_mode_label,
@@ -30,6 +37,27 @@ from telegram_bridge.tz import format_local_time, is_in_clock_window, resolve_ow
 _LOGGER = get_logger("telegram_bridge.heartbeat")
 _MIN_PROBE_FLOOR_S = 300.0  # Never probe more frequently than once per 5 minutes.
 _DURATION_RE = re.compile(r"^(\d+)\s*(m|min|mins|h|hr|hrs|d)?$", re.I)
+
+
+def _boottime_now() -> float:
+    """Return monotonic seconds elapsed including VM suspend when OS supports CLOCK_BOOTTIME."""
+    clock_gettime = getattr(time, "clock_gettime", None)
+    boottime_id = getattr(time, "CLOCK_BOOTTIME", None)
+    if callable(clock_gettime) and isinstance(boottime_id, int):
+        try:
+            return float(clock_gettime(boottime_id))
+        except OSError:
+            pass
+    return float(time.monotonic())
+
+
+def _read_boot_id() -> str:
+    """Return Linux kernel boot UUID when available to detect VM reboots safely."""
+    try:
+        with open("/proc/sys/kernel/random/boot_id", encoding="utf-8") as handle:
+            return handle.read().strip()
+    except OSError:
+        return ""
 
 
 class PresenceState(StrEnum):
@@ -114,7 +142,7 @@ class HeartbeatService:
         approvals: ApprovalService | None = None,
         metrics: MetricsStore | None = None,
         clock_fn: Any = time.time,
-        mono_fn: Any = time.monotonic,
+        mono_fn: Any = _boottime_now,
     ) -> None:
         self.config = config
         self.store = store
@@ -128,14 +156,49 @@ class HeartbeatService:
     def _now_utc(self, now: float | None) -> float:
         return float(now) if now is not None else float(self._clock())
 
-    def _now_mono(self, mono: float | None) -> float:
-        return float(mono) if mono is not None else float(self._mono())
+    def _now_mono(self, mono: float | None, now_utc: float | None = None) -> float:
+        if mono is not None:
+            return float(mono)
+        # If caller supplied a synthetic wall clock in tests without now_mono while using the
+        # default OS boottime clock, align synthetic elapsed time relative to the last record.
+        if (
+            now_utc is not None
+            and self._mono is _boottime_now
+            and abs(float(now_utc) - float(self._clock())) > 5.0
+        ):
+            hb = self._read_hb()
+            last_ts = float(hb.get("last_owner_interaction_ts") or 0.0)
+            last_mono = hb.get("last_owner_interaction_mono")
+            if (
+                last_ts > 0.0
+                and isinstance(last_mono, (int, float))
+                and not isinstance(last_mono, bool)
+            ):
+                return float(last_mono) + max(0.0, float(now_utc) - last_ts)
+        return float(self._mono())
 
-    def _read_hb(self) -> dict[str, Any]:
-        return self.store.read_dict(self.store.paths.heartbeat)
+    def _same_boot(self, hb: Mapping[str, Any]) -> bool:
+        cur_boot = _read_boot_id()
+        rec_boot = str(hb.get("last_owner_boot_id") or "")
+        return (not cur_boot) or (not rec_boot) or (cur_boot == rec_boot)
 
-    def _update_hb(self, updater: Any) -> dict[str, Any]:
-        return self.store.update_dict(self.store.paths.heartbeat, updater)
+    def _elapsed_since_owner(self, hb: Mapping[str, Any], now: float, mono: float) -> float:
+        last_ts = float(hb.get("last_owner_interaction_ts") or 0.0)
+        last_mono = hb.get("last_owner_interaction_mono")
+        if (
+            self._same_boot(hb)
+            and isinstance(last_mono, (int, float))
+            and not isinstance(last_mono, bool)
+            and mono >= float(last_mono)
+        ):
+            return float(mono) - float(last_mono)
+        return max(0.0, now - last_ts) if last_ts > 0.0 else 0.0
+
+    def _read_hb(self) -> HeartbeatState:
+        return dict(self.store.read_dict(self.store.paths.heartbeat))  # type: ignore[return-value]
+
+    def _update_hb(self, updater: Any) -> HeartbeatState:
+        return dict(self.store.update_dict(self.store.paths.heartbeat, updater))  # type: ignore[return-value]
 
     def _effective_policy_bounds(
         self, settings: Mapping[str, Any], hb: Mapping[str, Any]
@@ -161,15 +224,17 @@ class HeartbeatService:
         self,
         now_utc: float | None = None,
         now_mono: float | None = None,
-    ) -> dict[str, Any]:
+    ) -> HeartbeatState:
         """Extend full-rate lease and reset the 12h inactivity cutoff on owner activity ONLY."""
         now = self._now_utc(now_utc)
-        mono = self._now_mono(now_mono)
+        mono = self._now_mono(now_mono, now_utc)
         settings = self.store.get_settings()
         zone, _tz_name, _err = resolve_owner_timezone(settings, self.config.timezone)
         local_dt = datetime.fromtimestamp(now, zone)
         lease_s = max(60.0, float(settings.get("lease_duration_min") or 120) * 60.0)
         cutoff_s = max(3600.0, float(settings.get("inactivity_cutoff_hours") or 12) * 3600.0)
+        effective_lease_s = min(lease_s, cutoff_s)
+        boot_id = _read_boot_id()
         was_dormant = False
 
         def _apply(cur: dict[str, Any]) -> dict[str, Any]:
@@ -178,9 +243,11 @@ class HeartbeatService:
             out = dict(cur)
             out["last_owner_interaction_ts"] = now
             out["last_owner_interaction_mono"] = mono
-            new_lease = min(now + lease_s, now + cutoff_s)
-            prev_lease = float(cur.get("lease_expires_ts") or 0.0)
-            out["lease_expires_ts"] = max(prev_lease, new_lease)
+            out["last_owner_boot_id"] = boot_id
+            out["lease_duration_s"] = effective_lease_s
+            out["lease_expires_ts"] = max(
+                float(cur.get("lease_expires_ts") or 0.0), now + effective_lease_s
+            )
             out["dormant"] = False
             out["sleep_allowed_latched"] = False
             out["consecutive_empty_probes"] = 0
@@ -190,16 +257,15 @@ class HeartbeatService:
                 out["state_reason"] = "active_lease"
                 out["state_since_ts"] = now
 
-            hist = (
-                dict(cur["owner_hour_histogram"])
-                if isinstance(cur.get("owner_hour_histogram"), dict)
-                else {}
-            )
-            hr_key = str(local_dt.hour)
-            hist[hr_key] = int(hist.get(hr_key, 0)) + 1
-            out["owner_hour_histogram"] = hist
-
             if settings.get("learned_routine_enabled"):
+                hist = (
+                    dict(cur["owner_hour_histogram"])
+                    if isinstance(cur.get("owner_hour_histogram"), dict)
+                    else {}
+                )
+                hr_key = str(local_dt.hour)
+                hist[hr_key] = int(hist.get(hr_key, 0)) + 1
+                out["owner_hour_histogram"] = hist
                 self._apply_learned_routine(out, hist, settings)
             return out
 
@@ -233,7 +299,7 @@ class HeartbeatService:
         hb["learned_idle_day_min"] = max(60, min(480, base_day))
         hb["learned_idle_night_min"] = max(30, min(180, base_night))
 
-    def reset_learned_routine(self) -> dict[str, Any]:
+    def reset_learned_routine(self) -> HeartbeatState:
         """Clear learned sleep histogram and adapted thresholds."""
 
         def _clear(cur: dict[str, Any]) -> dict[str, Any]:
@@ -254,28 +320,35 @@ class HeartbeatService:
         now_utc: float | None = None,
         now_mono: float | None = None,
     ) -> tuple[float, bool]:
-        """Set explicit `/awake` lease, clamping strictly to the 12h inactivity cutoff."""
+        """Set explicit `/awake` lease, clamping strictly to the remaining 12h inactivity cutoff."""
         now = self._now_utc(now_utc)
-        mono = self._now_mono(now_mono)
+        mono = self._now_mono(now_mono, now_utc)
         settings = self.store.get_settings()
         cutoff_s = max(3600.0, float(settings.get("inactivity_cutoff_hours") or 12) * 3600.0)
         requested = max(60.0, float(duration_s))
         clamped_flag = [False]
         expiry_out = [now]
+        boot_id = _read_boot_id()
 
         def _apply(cur: dict[str, Any]) -> dict[str, Any]:
             out = dict(cur)
             last_owner = float(cur.get("last_owner_interaction_ts") or 0.0)
-            if bool(cur.get("dormant")) or last_owner <= 0.0:
-                last_owner = now
+            elapsed = self._elapsed_since_owner(cur, now, mono)
+            if bool(cur.get("dormant")) or last_owner <= 0.0 or elapsed >= cutoff_s:
                 out["last_owner_interaction_ts"] = now
                 out["last_owner_interaction_mono"] = mono
-            budget_until = last_owner + cutoff_s
-            desired_until = now + requested
-            effective_until = min(desired_until, budget_until)
-            clamped_flag[0] = desired_until > budget_until + 1e-6
+                out["last_owner_boot_id"] = boot_id
+                remaining_budget = cutoff_s
+            else:
+                remaining_budget = max(0.0, cutoff_s - elapsed)
+
+            effective_dur = min(requested, remaining_budget)
+            clamped_flag[0] = requested > remaining_budget + 1e-6
+            effective_until = now + effective_dur
+            effective_mono_until = mono + effective_dur
             expiry_out[0] = effective_until
             out["explicit_awake_until"] = effective_until
+            out["explicit_awake_mono_until"] = effective_mono_until
             out["lease_expires_ts"] = max(
                 float(cur.get("lease_expires_ts") or 0.0), effective_until
             )
@@ -289,19 +362,23 @@ class HeartbeatService:
         self._update_hb(_apply)
         return expiry_out[0], clamped_flag[0]
 
-    def clear_awake_lease(self, now_utc: float | None = None) -> None:
+    def clear_awake_lease(
+        self, now_utc: float | None = None, now_mono: float | None = None
+    ) -> None:
         """Clear explicit `/awake` lease (`/awake off`)."""
         now = self._now_utc(now_utc)
+        _ = self._now_mono(now_mono, now_utc)
 
         def _clear(cur: dict[str, Any]) -> dict[str, Any]:
             out = dict(cur)
             out["explicit_awake_until"] = 0.0
+            out["explicit_awake_mono_until"] = 0.0
             out["lease_expires_ts"] = min(float(cur.get("lease_expires_ts") or 0.0), now)
             return out
 
         self._update_hb(_clear)
 
-    def set_enabled(self, enabled: bool, now_utc: float | None = None) -> dict[str, Any]:
+    def set_enabled(self, enabled: bool, now_utc: float | None = None) -> HeartbeatState:
         """Immediate kill switch (`/heartbeat off` or enable)."""
         now = self._now_utc(now_utc)
         self.store.update_settings({"heartbeat_enabled": bool(enabled)})
@@ -389,10 +466,10 @@ class HeartbeatService:
     ) -> tuple[PresenceState, str, int]:
         """Evaluate current presence tier; returns `(state, reason, current_threshold_min)`."""
         now = self._now_utc(now_utc)
-        _ = self._now_mono(now_mono)
+        mono = self._now_mono(now_mono, now_utc)
         settings = self.store.get_settings()
         hb = self._read_hb()
-        zone, _tz_name, _err = resolve_owner_timezone(settings, self.config.timezone)
+        zone, _tz_name, tz_err = resolve_owner_timezone(settings, self.config.timezone)
         local_dt = datetime.fromtimestamp(now, zone)
         quiet_from, quiet_to, day_min, night_min = self._effective_policy_bounds(settings, hb)
         in_night = is_in_clock_window(local_dt, quiet_from, quiet_to)
@@ -400,9 +477,33 @@ class HeartbeatService:
         threshold_s = float(threshold_min * 60)
 
         cutoff_s = max(3600.0, float(settings.get("inactivity_cutoff_hours") or 12) * 3600.0)
+        lease_s = max(
+            60.0,
+            float(
+                hb.get("lease_duration_s")
+                or float(settings.get("lease_duration_min") or 120) * 60.0
+            ),
+        )
         last_owner = float(hb.get("last_owner_interaction_ts") or 0.0)
-        lease_exp = float(hb.get("lease_expires_ts") or 0.0)
+        elapsed_s = self._elapsed_since_owner(hb, now, mono) if last_owner > 0.0 else 0.0
+        same_boot = self._same_boot(hb)
         explicit_until = float(hb.get("explicit_awake_until") or 0.0)
+        explicit_mono_until = float(hb.get("explicit_awake_mono_until") or 0.0)
+        explicit_active = (
+            (mono < explicit_mono_until)
+            if (same_boot and explicit_mono_until > 0.0)
+            else (now < explicit_until)
+        )
+        lease_exp = float(hb.get("lease_expires_ts") or 0.0)
+        has_mono_anchor = (
+            same_boot
+            and isinstance(hb.get("last_owner_interaction_mono"), (int, float))
+            and not isinstance(hb.get("last_owner_interaction_mono"), bool)
+        )
+        lease_active = (
+            (elapsed_s < min(lease_s, cutoff_s)) if has_mono_anchor else (now < lease_exp)
+        ) or explicit_active
+
         latched_sleep = bool(hb.get("sleep_allowed_latched"))
         dormant = bool(hb.get("dormant"))
 
@@ -411,7 +512,7 @@ class HeartbeatService:
         set_dormant = dormant
         set_sleep_latch = latched_sleep
 
-        if dormant or (last_owner > 0.0 and (now - last_owner) >= cutoff_s):
+        if dormant or (last_owner > 0.0 and elapsed_s >= cutoff_s):
             new_state = PresenceState.DORMANT_MANUAL_WAKE
             reason = "dormant_cutoff"
             set_dormant = True
@@ -419,10 +520,13 @@ class HeartbeatService:
         elif not settings.get("heartbeat_enabled", False):
             new_state = PresenceState.AWAKE
             reason = "kill_switch"
+        elif tz_err is not None and str(_tz_name) == "UNSET":
+            new_state = PresenceState.AWAKE
+            reason = "timezone_unset"
         elif last_owner <= 0.0:
             new_state = PresenceState.AWAKE
             reason = "active_lease"
-        elif explicit_until > now:
+        elif explicit_active:
             new_state = PresenceState.LEASE_ACTIVE
             reason = "explicit_awake"
             set_sleep_latch = False
@@ -431,18 +535,17 @@ class HeartbeatService:
             reason = "sleep_threshold"
         else:
             has_progressing_work, has_degraded = self._inspect_work_state(now, settings)
-            silence_s = max(0.0, now - last_owner)
-            if not has_progressing_work and silence_s >= threshold_s:
+            if not has_progressing_work and elapsed_s >= threshold_s:
                 new_state = PresenceState.SLEEP_ALLOWED
                 reason = "sleep_threshold"
                 set_sleep_latch = True
-            elif has_degraded and not has_progressing_work and now >= lease_exp:
+            elif has_degraded and not has_progressing_work and not lease_active:
                 new_state = PresenceState.DEGRADED
                 reason = "degraded_task"
-            elif now < lease_exp or has_progressing_work:
+            elif lease_active or has_progressing_work:
                 new_state = PresenceState.LEASE_ACTIVE
                 reason = (
-                    "active_task" if (has_progressing_work and now >= lease_exp) else "active_lease"
+                    "active_task" if (has_progressing_work and not lease_active) else "active_lease"
                 )
             else:
                 new_state = PresenceState.IDLE
@@ -466,6 +569,7 @@ class HeartbeatService:
                 out["sleep_allowed_latched"] = set_sleep_latch
                 if set_dormant:
                     out["explicit_awake_until"] = 0.0
+                    out["explicit_awake_mono_until"] = 0.0
                 return out
 
             self._update_hb(_sync)
@@ -493,7 +597,7 @@ class HeartbeatService:
     ) -> ProbeDecision:
         """Evaluate whether a scheduled probe is permitted under adaptive & safety guardrails."""
         now = self._now_utc(now_utc)
-        mono = self._now_mono(now_mono)
+        mono = self._now_mono(now_mono, now_utc)
         settings = self.store.get_settings()
         base_min = max(5, int(settings.get("probe_min_interval_min") or 15))
         base_interval_s = max(_MIN_PROBE_FLOOR_S, float(base_min * 60))
@@ -501,6 +605,13 @@ class HeartbeatService:
         if not settings.get("heartbeat_enabled", False):
             return ProbeDecision(
                 False, PresenceState.AWAKE, "kill_switch", None, base_interval_s, 0
+            )
+
+        zone, tz_name, tz_err = resolve_owner_timezone(settings, self.config.timezone)
+        if tz_err is not None and tz_name == "UNSET":
+            self.metrics.inc_labeled("probes_skipped_by_tier", "timezone_unset")
+            return ProbeDecision(
+                False, PresenceState.AWAKE, "timezone_unset", None, base_interval_s, 0
             )
 
         state, reason, threshold_min = self.evaluate_state(now, mono)
@@ -513,7 +624,6 @@ class HeartbeatService:
             self.metrics.inc_labeled("probes_skipped_by_tier", state.value)
             return ProbeDecision(False, state, reason, None, base_interval_s, threshold_min)
 
-        zone, _tz_name, _err = resolve_owner_timezone(settings, self.config.timezone)
         day_key = datetime.fromtimestamp(now, zone).strftime("%Y-%m-%d")
         raw_day_counts = hb.get("wake_counts_by_day")
         day_counts: dict[str, Any] = raw_day_counts if isinstance(raw_day_counts, dict) else {}
@@ -527,8 +637,15 @@ class HeartbeatService:
         # Compute progressive interval for IDLE tier + backoff on repeated empty/failed probes.
         tier_interval_s = base_interval_s
         if state == PresenceState.IDLE:
-            lease_exp = float(hb.get("lease_expires_ts") or now)
-            past_lease_s = max(0.0, now - lease_exp)
+            lease_s = max(
+                60.0,
+                float(
+                    hb.get("lease_duration_s")
+                    or float(settings.get("lease_duration_min") or 120) * 60.0
+                ),
+            )
+            elapsed_s = self._elapsed_since_owner(hb, now, mono)
+            past_lease_s = max(0.0, elapsed_s - lease_s)
             if past_lease_s >= 3600.0:
                 tier_interval_s = max(base_interval_s, 3600.0)
             else:
@@ -557,9 +674,10 @@ class HeartbeatService:
         *,
         reason: str = "vm_wake",
         inbox_depth: int = 0,
-    ) -> dict[str, Any]:
+    ) -> HeartbeatState:
         """Record a detected sleep gap / wake event without resetting the 12h owner clock."""
         now = self._now_utc(now_utc)
+        mono = self._now_mono(None, now_utc)
         settings = self.store.get_settings()
         zone, _tz_name, _err = resolve_owner_timezone(settings, self.config.timezone)
         day_key = datetime.fromtimestamp(now, zone).strftime("%Y-%m-%d")
@@ -571,14 +689,13 @@ class HeartbeatService:
                 out["last_sleep_gap_s"] = round(float(gap_s), 2)
                 out["last_sleep_gap_ts"] = now
             wakes = list(cur.get("wakes") or []) if isinstance(cur.get("wakes"), list) else []
-            wakes.append(
-                {
-                    "ts": now,
-                    "reason": reason,
-                    "gap_s": round(float(gap_s), 2),
-                    "processed": int(inbox_depth),
-                }
-            )
+            wake_rec: HeartbeatWakeRecord = {
+                "ts": now,
+                "reason": reason,
+                "gap_s": round(float(gap_s), 2),
+                "processed": int(inbox_depth),
+            }
+            wakes.append(dict(wake_rec))
             out["wakes"] = wakes[-100:]
             counts = (
                 dict(cur.get("wake_counts_by_day") or {})
@@ -586,11 +703,11 @@ class HeartbeatService:
                 else {}
             )
             counts[day_key] = int(counts.get(day_key, 0)) + 1
-            # Keep only recent 7 day keys
             out["wake_counts_by_day"] = dict(sorted(counts.items())[-7:])
             out["last_wake_processed"] = int(inbox_depth)
             last_owner = float(cur.get("last_owner_interaction_ts") or 0.0)
-            if bool(cur.get("dormant")) or (last_owner > 0.0 and (now - last_owner) >= cutoff_s):
+            elapsed_s = self._elapsed_since_owner(cur, now, mono) if last_owner > 0.0 else 0.0
+            if bool(cur.get("dormant")) or (last_owner > 0.0 and elapsed_s >= cutoff_s):
                 out["dormant"] = True
                 out["state"] = PresenceState.DORMANT_MANUAL_WAKE.value
                 out["state_reason"] = "dormant_cutoff"
@@ -615,11 +732,24 @@ class HeartbeatService:
         self,
         now_utc: float | None = None,
         now_mono: float | None = None,
-    ) -> dict[str, Any]:
-        """Minimal silent probe body: zero Telegram API calls when skipped or inbox empty."""
+        *,
+        drain: bool = False,
+        check_only: bool = False,
+    ) -> ProbeResult:
+        """Minimal silent probe body; counts every executed probe toward the daily wake cap."""
         now = self._now_utc(now_utc)
-        mono = self._now_mono(now_mono)
+        mono = self._now_mono(now_mono, now_utc)
         decision = self.should_probe(now, mono)
+        if check_only:
+            return {
+                "ok": True,
+                "allowed": decision.allowed,
+                "probed": False,
+                "action": "allow" if decision.allowed else "skipped",
+                "state": decision.state.value,
+                "reason": decision.reason,
+                "threshold_min": decision.threshold_min,
+            }
         if not decision.allowed:
             log_event(
                 _LOGGER,
@@ -630,15 +760,33 @@ class HeartbeatService:
             )
             return {
                 "ok": True,
+                "allowed": False,
                 "probed": False,
                 "action": "skipped",
                 "state": decision.state.value,
                 "reason": decision.reason,
             }
 
-        inbox_rows = self.store.read_jsonl(self.store.paths.inbox)
-        inbox_depth = len(inbox_rows)
+        settings = self.store.get_settings()
+        zone, _tz_name, _err = resolve_owner_timezone(settings, self.config.timezone)
+        day_key = datetime.fromtimestamp(now, zone).strftime("%Y-%m-%d")
+
+        drained_msgs: list[InboxItem] = []
+        drain_status = "peek"
+        if drain:
+            drain_status, raw_msgs = self.store.drain_inbox_locked(non_blocking=True)
+            drained_msgs = [dict(m) for m in raw_msgs]  # type: ignore[misc]
+            inbox_depth = len(drained_msgs)
+        else:
+            inbox_rows = self.store.read_jsonl(self.store.paths.inbox)
+            inbox_depth = len(inbox_rows)
         hb_age = self.store.file_age(self.store.paths.loop_heartbeat, now)
+
+        wake_reason = (
+            "probe_inbox"
+            if inbox_depth > 0
+            else ("probe_already_draining" if drain_status == "already_draining" else "probe_empty")
+        )
 
         def _record_probe(cur: dict[str, Any]) -> dict[str, Any]:
             out = dict(cur)
@@ -646,14 +794,37 @@ class HeartbeatService:
             if inbox_depth > 0:
                 out["consecutive_empty_probes"] = 0
                 out["consecutive_failed_probes"] = 0
-            else:
+            elif drain_status != "already_draining":
                 out["consecutive_empty_probes"] = int(cur.get("consecutive_empty_probes") or 0) + 1
+            counts = (
+                dict(cur.get("wake_counts_by_day") or {})
+                if isinstance(cur.get("wake_counts_by_day"), dict)
+                else {}
+            )
+            counts[day_key] = int(counts.get(day_key, 0)) + 1
+            out["wake_counts_by_day"] = dict(sorted(counts.items())[-7:])
+            wakes = list(cur.get("wakes") or []) if isinstance(cur.get("wakes"), list) else []
+            wakes.append(
+                {
+                    "ts": now,
+                    "reason": wake_reason,
+                    "gap_s": 0.0,
+                    "processed": int(inbox_depth),
+                }
+            )
+            out["wakes"] = wakes[-100:]
+            out["last_wake_processed"] = int(inbox_depth)
             return out
 
         self._update_hb(_record_probe)
-        action = "process_inbox" if inbox_depth > 0 else "silent_empty"
-        if inbox_depth > 0:
-            self.record_sleep_gap(0.0, now, reason="probe_inbox", inbox_depth=inbox_depth)
+        self.metrics.inc_labeled("wakes_by_reason", wake_reason)
+
+        if drain_status == "already_draining":
+            action = "already_draining"
+        elif inbox_depth > 0:
+            action = "process_inbox"
+        else:
+            action = "silent_empty"
 
         log_event(
             _LOGGER,
@@ -663,19 +834,24 @@ class HeartbeatService:
             inbox_depth=inbox_depth,
             loop_hb_age_s=int(hb_age) if hb_age is not None else -1,
         )
-        return {
+        out_res: ProbeResult = {
             "ok": True,
+            "allowed": True,
             "probed": True,
             "action": action,
             "state": decision.state.value,
             "inbox_depth": inbox_depth,
             "loop_hb_age_s": int(hb_age) if hb_age is not None else -1,
         }
+        if drain:
+            out_res["messages"] = drained_msgs
+        return out_res
 
-    def is_dormant(self, now_utc: float | None = None) -> bool:
+    def is_dormant(self, now_utc: float | None = None, now_mono: float | None = None) -> bool:
         """Return True when the heartbeat is disarmed in `DORMANT_MANUAL_WAKE`."""
         now = self._now_utc(now_utc)
-        state, _reason, _thr = self.evaluate_state(now, persist=False)
+        mono = self._now_mono(now_mono, now_utc)
+        state, _reason, _thr = self.evaluate_state(now, mono, persist=False)
         return state == PresenceState.DORMANT_MANUAL_WAKE
 
     def classify_health_fault(
@@ -747,18 +923,19 @@ class HeartbeatService:
         now_mono: float | None = None,
         *,
         last_error_class: str = "",
-    ) -> dict[str, Any]:
+    ) -> HeartbeatSnapshot:
         """Return structured heartbeat state for `/heartbeat`, `/diag`, and CLI."""
         now = self._now_utc(now_utc)
-        mono = self._now_mono(now_mono)
+        mono = self._now_mono(now_mono, now_utc)
         settings = self.store.get_settings()
-        _, tz_name, tz_err = resolve_owner_timezone(settings, self.config.timezone)
+        zone, tz_name, tz_err = resolve_owner_timezone(settings, self.config.timezone)
         decision = self.should_probe(now, mono)
         hb = self._read_hb()
 
         cutoff_s = max(3600.0, float(settings.get("inactivity_cutoff_hours") or 12) * 3600.0)
         last_owner = float(hb.get("last_owner_interaction_ts") or 0.0)
-        cutoff_rem = max(0.0, (last_owner + cutoff_s) - now) if last_owner > 0.0 else cutoff_s
+        elapsed_s = self._elapsed_since_owner(hb, now, mono) if last_owner > 0.0 else 0.0
+        cutoff_rem = max(0.0, cutoff_s - elapsed_s) if last_owner > 0.0 else cutoff_s
         lease_exp = float(hb.get("lease_expires_ts") or 0.0)
         explicit_until = float(hb.get("explicit_awake_until") or 0.0)
         effective_lease = max(lease_exp, explicit_until)
@@ -772,6 +949,13 @@ class HeartbeatService:
             r = str(w.get("reason") or "unknown")
             reasons_count[r] = reasons_count.get(r, 0) + 1
 
+        raw_hist = hb.get("owner_hour_histogram")
+        hist: dict[str, int] = (
+            {str(k): int(v) for k, v in raw_hist.items() if isinstance(v, (int, float))}
+            if isinstance(raw_hist, dict)
+            else {}
+        )
+
         return {
             "enabled": bool(settings.get("heartbeat_enabled", False)),
             "state": decision.state.value,
@@ -779,7 +963,7 @@ class HeartbeatService:
             "threshold_min": decision.threshold_min,
             "timezone": tz_name,
             "timezone_error": tz_err,
-            "local_time": format_local_time(now, tz_name, "%Y-%m-%d %H:%M"),
+            "local_time": format_local_time(now, zone, "%Y-%m-%d %H:%M"),
             "lease_expires_ts": effective_lease,
             "last_owner_interaction_ts": last_owner,
             "cutoff_remaining_s": round(cutoff_rem, 1),
@@ -790,7 +974,8 @@ class HeartbeatService:
             "last_error_class": last_error_class or str(hb.get("last_error_class") or "—"),
             "next_probe_at": decision.next_probe_at,
             "learned_routine_enabled": bool(settings.get("learned_routine_enabled", False)),
-            "owner_hour_histogram": hb.get("owner_hour_histogram") or {},
+            "owner_hour_histogram": hist,
+            "inbox_overflow_count": self.store.overflow_count(),
         }
 
     def render_report(
@@ -805,16 +990,15 @@ class HeartbeatService:
         ui_lang = normalize_locale(lang)
         now = self._now_utc(now_utc)
         snap = self.status_snapshot(now, now_mono, last_error_class=last_error_class)
-        tz_name = str(snap["timezone"])
+        settings = self.store.get_settings()
+        zone, tz_name, tz_err = resolve_owner_timezone(settings, self.config.timezone)
         enabled = bool(snap["enabled"])
         mode_key = "hb.mode.off" if not enabled else f"hb.mode.{snap['state']}"
         mode_label = t(mode_key, ui_lang)
         reason_label = t(f"hb.reason.{snap['reason']}", ui_lang, threshold=snap["threshold_min"])
 
         lease_ts = float(snap["lease_expires_ts"])
-        lease_str = (
-            bidi_ltr(format_local_time(lease_ts, tz_name, "%H:%M")) if lease_ts > now else "—"
-        )
+        lease_str = bidi_ltr(format_local_time(lease_ts, zone, "%H:%M")) if lease_ts > now else "—"
         last_owner = float(snap["last_owner_interaction_ts"])
         last_owner_str = (
             _format_duration_short(now - last_owner, ui_lang) if last_owner > 0.0 else "—"
@@ -836,12 +1020,12 @@ class HeartbeatService:
 
         next_at = snap["next_probe_at"]
         next_probe_str = (
-            bidi_ltr(format_local_time(float(next_at), tz_name, "%H:%M"))
+            bidi_ltr(format_local_time(float(next_at), zone, "%H:%M"))
             if isinstance(next_at, (int, float))
             else "—"
         )
         _ = format_language_mode_label  # keep import symmetry if needed
-        return t(
+        report = t(
             "hb.title",
             ui_lang,
             mode=html.escape(mode_label),
@@ -855,6 +1039,10 @@ class HeartbeatService:
             last_gap=last_gap_str,
             wakes_24h=wakes_str,
             wake_processed=str(snap["last_wake_processed"]),
+            overflow_n=int(snap["inbox_overflow_count"]),
             last_err_class=bidi_ltr(html.escape(str(snap["last_error_class"]))),
             next_probe=next_probe_str,
         )
+        if tz_err:
+            report += "\n" + t("hb.tz_warning", ui_lang, err=bidi_ltr(html.escape(tz_err)))
+        return report

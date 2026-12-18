@@ -37,7 +37,7 @@ def build_redacted_diag_bundle(
     """Assemble a safe diagnostic snapshot with secrets and user message content excluded."""
     now = time.time() if now_utc is None else float(now_utc)
     settings = store.get_settings()
-    _, tz_name, tz_err = resolve_owner_timezone(settings, config.timezone)
+    zone, tz_name, tz_err = resolve_owner_timezone(settings, config.timezone)
 
     redacted_settings = {
         k: v
@@ -102,7 +102,8 @@ def build_redacted_diag_bundle(
         "generated_at_utc": now,
         "owner_timezone": tz_name,
         "owner_timezone_error": tz_err,
-        "owner_local_time": format_local_time(now, tz_name, "%Y-%m-%d %H:%M:%S"),
+        "owner_local_time": format_local_time(now, zone, "%Y-%m-%d %H:%M:%S"),
+        "inbox_overflow_count": store.overflow_count(),
         "config": {
             "owner_id_masked": _mask_id(config.owner_id),
             "bot_id_masked": _mask_id(config.bot_id),

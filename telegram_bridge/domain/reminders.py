@@ -8,7 +8,7 @@ import time
 import uuid
 from collections.abc import Callable
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Any, cast
 
 from telegram_bridge.config import DEFAULT_TIMEZONE, BridgeConfig
 from telegram_bridge.models import ReminderRecord
@@ -128,7 +128,7 @@ class ReminderService:
         reply_to: int | None = None,
         *,
         created_tz: str | None = None,
-    ) -> dict[str, Any]:
+    ) -> ReminderRecord:
         """Persist a new reminder with a collision-free ID and creator timezone."""
         rid = uuid.uuid4().hex[:10]
         if created_tz:
@@ -146,7 +146,7 @@ class ReminderService:
         }
         out = dict(rec)
         self.store.update_dict(self.store.paths.reminders, lambda cur: {**cur, rid: out})
-        return out
+        return rec
 
     def has_imminent(self, now: float | None = None, within_s: float = 3600.0) -> bool:
         """Return True if any active reminder is due within `within_s` seconds."""
@@ -158,20 +158,22 @@ class ReminderService:
                 return True
         return False
 
-    def list_pending(self) -> list[dict[str, Any]]:
+    def list_pending(self) -> list[ReminderRecord]:
         """Return active (not done) reminders sorted by scheduled timestamp."""
         rems = self.store.read_dict(self.store.paths.reminders)
-        pending = [
-            r for r in rems.values() if isinstance(r, dict) and not r.get("done") and "ts" in r
+        pending: list[ReminderRecord] = [
+            cast(ReminderRecord, r)
+            for r in rems.values()
+            if isinstance(r, dict) and not r.get("done") and "ts" in r
         ]
-        return sorted(pending, key=lambda item: float(item["ts"]))
+        return sorted(pending, key=lambda item: float(item.get("ts", 0.0)))
 
     def apply_action(
         self, action: str, rid: str, now: float | None = None
-    ) -> dict[str, Any] | None:
+    ) -> ReminderRecord | None:
         """Atomically update or delete a single reminder (`done`, `snz`, `del`, `close`)."""
         current_ts = now if now is not None else time.time()
-        affected: list[dict[str, Any] | None] = [None]
+        affected: list[ReminderRecord | None] = [None]
 
         def _update(cur: dict[str, Any]) -> dict[str, Any]:
             rec = cur.get(rid)
@@ -182,16 +184,16 @@ class ReminderService:
                 updated = dict(rec)
                 updated["done"] = True
                 out[rid] = updated
-                affected[0] = updated
+                affected[0] = cast(ReminderRecord, updated)
             elif action == "snz":
                 updated = dict(rec)
                 updated["ts"] = current_ts + self.config.timing.reminder_snooze_s
                 updated["done"] = False
                 updated.pop("delivered", None)
                 out[rid] = updated
-                affected[0] = updated
+                affected[0] = cast(ReminderRecord, updated)
             elif action == "del":
-                affected[0] = dict(rec)
+                affected[0] = cast(ReminderRecord, dict(rec))
                 out.pop(rid, None)
             return out
 

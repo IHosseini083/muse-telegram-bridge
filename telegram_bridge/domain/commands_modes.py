@@ -11,6 +11,7 @@ from telegram_bridge.domain.commands_registry import (
     CommandRegistry,
     message_to_item,
 )
+from telegram_bridge.models import InboxItem
 from telegram_bridge.presentation.i18n import t
 from telegram_bridge.presentation.keyboards import build_keyboard
 
@@ -33,7 +34,7 @@ class ModeCommands:
 
     def _cmd_mode(
         self, msg: Mapping[str, Any], chat_id: int | str, args: str, lang: str
-    ) -> list[dict[str, Any]]:
+    ) -> list[InboxItem]:
         raw_text = str(msg.get("text") or "")
         cmd = raw_text.split(None, 1)[0].split("@")[0].lower()
         mode = cmd[1:]
@@ -46,7 +47,7 @@ class ModeCommands:
 
     def _cmd_summary(
         self, msg: Mapping[str, Any], _chat_id: int | str, args: str, _lang: str
-    ) -> list[dict[str, Any]]:
+    ) -> list[InboxItem]:
         raw_text = str(msg.get("text") or "")
         cmd = raw_text.split(None, 1)[0].split("@")[0].lower()
         item = message_to_item(msg)
@@ -56,13 +57,13 @@ class ModeCommands:
 
     def _cmd_cancel(
         self, _msg: Mapping[str, Any], chat_id: int | str, _args: str, _lang: str
-    ) -> list[dict[str, Any]]:
+    ) -> list[InboxItem]:
         self.stop_flow(chat_id, None)
         return []
 
     def _cmd_retry(
         self, _msg: Mapping[str, Any], chat_id: int | str, _args: str, lang: str
-    ) -> list[dict[str, Any]]:
+    ) -> list[InboxItem]:
         hist = self.ctx.store.read_jsonl(self.ctx.store.paths.history)
         last_user = next((r for r in reversed(hist) if r.get("role") == "user"), None)
         if last_user is not None:
@@ -78,7 +79,7 @@ class ModeCommands:
         self.ctx.send_local(chat_id, t("cmd.retry.empty", lang))
         return []
 
-    def mode_prompt(self, chat_id: int | str, mode: str, label: str) -> list[dict[str, Any]]:
+    def mode_prompt(self, chat_id: int | str, mode: str, label: str) -> list[InboxItem]:
         """Display a cancellable mode prompt (never ForceReply) with 10-minute expiry."""
         lang = self.ctx.language.resolve()
         res = self.ctx.send_local(

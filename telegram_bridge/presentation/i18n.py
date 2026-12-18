@@ -147,7 +147,8 @@ FA_CATALOG: dict[str, str] = {
         "منطقه زمانی: {tz} ({local_time})\n"
         "آپتایم شنونده: {uptime} دقیقه · {pid}\n"
         "ضربان حلقه: {loop_age} ثانیه پیش · ضربان شنونده: {hb_age} ثانیه پیش\n"
-        "صف ورودی: {inbox_n} · کارهای فعال: {pending_n} · قرنطینه: {quarantine_n}\n"
+        "صف ورودی: {inbox_n} · سرریز صف: {overflow_n}\n"
+        "کارهای فعال: {pending_n} · قرنطینه: {quarantine_n}\n"
         "غریبه‌های ردشده (۲۴ ساعت): {dropped_n}\n"
         "آمار محلی: {metrics_summary}\n"
         "آخرین خطا: {last_error}"
@@ -174,7 +175,7 @@ FA_CATALOG: dict[str, str] = {
     "doctor.fix.consumer": f"یک پروسه {LRI}listener.py{PDI} فعال بدون خطای {LRI}409{PDI} اجرا کن.",
     "doctor.chk.settings": "تنظیمات و بازه ساعات",
     "doctor.fix.settings": "ساعات سکوت و آستانه‌های تنظیمات را بررسی کن.",
-    "doctor.chk.state": "سلامت فایل‌های وضعیت ({quarantine_n} قرنطینه)",
+    "doctor.chk.state": "سلامت فایل‌های وضعیت ({quarantine_n} قرنطینه، {overflow_n} سرریز صف)",
     "doctor.fix.state": "فایل‌های خراب قرنطینه‌شده را بررسی و پاک‌سازی کن.",
     "tz.current": "🕒 منطقه زمانی فعلی: {tz}\nساعت محلی: {local_time}",
     "tz.updated": "✅ منطقه زمانی به {tz} تغییر کرد (ساعت محلی: {local_time}).",
@@ -214,7 +215,7 @@ FA_CATALOG: dict[str, str] = {
         "آخرین ضربان حلقه: {last_hb}\n"
         "آخرین وقفه خواب: {last_gap}\n"
         "بیداری ۲۴ ساعت اخیر: {wakes_24h}\n"
-        "صف پردازش‌شده در بیداری: {wake_processed}\n"
+        "صف پردازش‌شده در بیداری: {wake_processed} · سرریز صف: {overflow_n}\n"
         "آخرین خطا: {last_err_class}\n"
         "بررسی بعدی: {next_probe}"
     ),
@@ -235,6 +236,19 @@ FA_CATALOG: dict[str, str] = {
     "hb.reason.idle_backoff": "اجاره کامل تمام شده؛ پایش با فاصله تدریجی تا آستانه خواب",
     "hb.reason.sleep_threshold": "سکوت از آستانه بیداری ({threshold} دقیقه) گذشت و کاری فعال نیست",
     "hb.reason.degraded_task": "کار فعال بیش از حد بدون پیشرفت مانده است",
+    "hb.reason.timezone_unset": (
+        f"منطقه زمانی مالک تنظیم نشده است ({LRI}TG_TIMEZONE{PDI} یا {LRI}/timezone{PDI})"
+    ),
+    "hb.reason.daily_wake_cap": "سقف روزانه بررسی‌های ضربان پر شده است",
+    "hb.reason.interval_backoff": "در انتظار رسیدن فاصله بررسی بعدی",
+    "hb.tz_warning": "⚠️ <b>هشدار منطقه زمانی:</b> {err}",
+    "inbox.overflow_alert": (
+        "⚠️ <b>ظرفیت صف ورودی پر شد:</b> {count} پیام قدیمی‌تر به صف سرریز منتقل شد "
+        "(کل سرریز در انتظار: {total}). با پنل یا عیب‌یابی بررسی کن."
+    ),
+    "hb.awake.disabled": (
+        f"🛑 ضربان غیرفعال است — ابتدا از {LRI}/heartbeat{PDI} روشنش کن تا اجاره بیداری فعال شود."
+    ),
     "hb.btn.enable": "▶️ روشن کردن ضربان",
     "hb.btn.disable": "⏹ خاموش کردن ضربان",
     "hb.btn.refresh": "🔄 تازه‌سازی",
@@ -497,7 +511,8 @@ EN_CATALOG: dict[str, str] = {
         "Timezone: {tz} ({local_time})\n"
         "Listener uptime: {uptime} min · {pid}\n"
         "Loop heartbeat: {loop_age}s ago · Listener heartbeat: {hb_age}s ago\n"
-        "Inbox queue: {inbox_n} · Active tasks: {pending_n} · Quarantined: {quarantine_n}\n"
+        "Inbox queue: {inbox_n} · Overflow: {overflow_n}\n"
+        "Active tasks: {pending_n} · Quarantined: {quarantine_n}\n"
         "Strangers dropped (24h): {dropped_n}\n"
         "Local metrics: {metrics_summary}\n"
         "Last error: {last_error}"
@@ -524,7 +539,7 @@ EN_CATALOG: dict[str, str] = {
     "doctor.fix.consumer": "Ensure a single listener.py process is running with no 409 conflicts.",
     "doctor.chk.settings": "Settings & clock windows",
     "doctor.fix.settings": "Verify quiet hours and adaptive sleep thresholds.",
-    "doctor.chk.state": "State health ({quarantine_n} quarantined)",
+    "doctor.chk.state": "State health ({quarantine_n} quarantined, {overflow_n} inbox overflow)",
     "doctor.fix.state": "Inspect and clean up quarantined *.corrupt.* state files.",
     "tz.current": "🕒 Current timezone: {tz}\nLocal time: {local_time}",
     "tz.updated": "✅ Timezone updated to {tz} (local time: {local_time}).",
@@ -564,7 +579,7 @@ EN_CATALOG: dict[str, str] = {
         "Last loop heartbeat: {last_hb}\n"
         "Last detected sleep gap: {last_gap}\n"
         "Wakes in last 24h: {wakes_24h}\n"
-        "Queued items processed on wake: {wake_processed}\n"
+        "Queued items processed on wake: {wake_processed} · Inbox overflow: {overflow_n}\n"
         "Last error class: {last_err_class}\n"
         "Next scheduled probe: {next_probe}"
     ),
@@ -589,6 +604,19 @@ EN_CATALOG: dict[str, str] = {
     ),
     "hb.reason.sleep_threshold": "Silence exceeded {threshold} min threshold with no active task",
     "hb.reason.degraded_task": "Active task exceeded no-progress threshold",
+    "hb.reason.timezone_unset": (
+        "Owner timezone is not configured (set TG_TIMEZONE or /timezone <IANA>)"
+    ),
+    "hb.reason.daily_wake_cap": "Daily heartbeat probe cap reached",
+    "hb.reason.interval_backoff": "Waiting for next adaptive probe interval",
+    "hb.tz_warning": "⚠️ <b>Timezone warning:</b> {err}",
+    "inbox.overflow_alert": (
+        "⚠️ <b>Inbox capacity reached:</b> {count} older message(s) moved to overflow queue "
+        "(total pending overflow: {total}). Check /diag."
+    ),
+    "hb.awake.disabled": (
+        "🛑 Heartbeat is disabled — enable it via /heartbeat first before setting an /awake lease."
+    ),
     "hb.btn.enable": "▶️ Enable heartbeat",
     "hb.btn.disable": "⏹ Disable heartbeat",
     "hb.btn.refresh": "🔄 Refresh",

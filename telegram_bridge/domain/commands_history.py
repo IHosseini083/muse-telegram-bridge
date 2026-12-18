@@ -13,6 +13,9 @@ from telegram_bridge.domain.commands_registry import (
     CommandRegistry,
     normalize_persian,
 )
+from telegram_bridge.errors import classify_api_error
+from telegram_bridge.models import InboxItem
+from telegram_bridge.presentation.error_ui import format_user_error
 from telegram_bridge.presentation.html_render import render_export_html
 from telegram_bridge.presentation.i18n import t
 from telegram_bridge.state.locking import ensure_private_dir, set_private_mode
@@ -38,7 +41,7 @@ class HistoryCommands:
 
     def _cmd_new(
         self, msg: Mapping[str, Any], chat_id: int | str, _args: str, lang: str
-    ) -> list[dict[str, Any]]:
+    ) -> list[InboxItem]:
         self.ctx.store.append_jsonl_locked(
             self.ctx.store.paths.history,
             [
@@ -57,7 +60,7 @@ class HistoryCommands:
 
     def _cmd_files(
         self, _msg: Mapping[str, Any], chat_id: int | str, _args: str, lang: str
-    ) -> list[dict[str, Any]]:
+    ) -> list[InboxItem]:
         files = self.ctx.store.read_jsonl(self.ctx.store.paths.sent_files, limit=10)
         if not files:
             self.ctx.send_local(chat_id, t("files.empty", lang))
@@ -72,7 +75,7 @@ class HistoryCommands:
 
     def _cmd_history(
         self, msg: Mapping[str, Any], chat_id: int | str, _args: str, lang: str
-    ) -> list[dict[str, Any]]:
+    ) -> list[InboxItem]:
         thread_id = msg.get("message_thread_id")
         rows_raw = self.ctx.store.read_jsonl(self.ctx.store.paths.history, limit=40)
         hist = [
@@ -93,17 +96,17 @@ class HistoryCommands:
 
     def _cmd_find(
         self, _msg: Mapping[str, Any], chat_id: int | str, args: str, _lang: str
-    ) -> list[dict[str, Any]]:
+    ) -> list[InboxItem]:
         self.find_history(chat_id, args)
         return []
 
     def _cmd_export(
         self, msg: Mapping[str, Any], chat_id: int | str, _args: str, lang: str
-    ) -> list[dict[str, Any]]:
+    ) -> list[InboxItem]:
         export_path = self.export_history(msg.get("message_thread_id"))
         caption = t("export.caption", lang)
         if self.ctx.send_media_fn is not None:
-            self.ctx.send_media_fn(
+            res = self.ctx.send_media_fn(
                 chat_id,
                 "document",
                 str(export_path),
@@ -111,7 +114,7 @@ class HistoryCommands:
                 no_log=True,
             )
         else:
-            self.ctx.transport.upload_file(
+            res = self.ctx.transport.upload_file(
                 "sendDocument",
                 chat_id,
                 "document",
@@ -119,11 +122,17 @@ class HistoryCommands:
                 {"caption": caption, "parse_mode": "HTML"},
                 no_log=True,
             )
+        if not res.get("ok"):
+            err_cls = str(res.get("error_class") or classify_api_error(res).value)
+            body, btns = format_user_error(
+                err_cls, lang, message_safe=True, retry_data="cmd:export"
+            )
+            self.ctx.send_local(chat_id, body, buttons=btns)
         return []
 
     def _cmd_saved(
         self, _msg: Mapping[str, Any], chat_id: int | str, _args: str, lang: str
-    ) -> list[dict[str, Any]]:
+    ) -> list[InboxItem]:
         saved = self.ctx.store.read_list(self.ctx.store.paths.saved)
         if not saved:
             self.ctx.send_local(chat_id, t("saved.empty", lang))
@@ -146,7 +155,7 @@ class HistoryCommands:
 
     def _cmd_save_prompt(
         self, _msg: Mapping[str, Any], chat_id: int | str, args: str, lang: str
-    ) -> list[dict[str, Any]]:
+    ) -> list[InboxItem]:
         if "|" in args:
             name, body = (part.strip() for part in args.split("|", 1))
             if not name or not body:
@@ -163,7 +172,7 @@ class HistoryCommands:
 
     def _cmd_prompts(
         self, _msg: Mapping[str, Any], chat_id: int | str, _args: str, lang: str
-    ) -> list[dict[str, Any]]:
+    ) -> list[InboxItem]:
         prompts = self.ctx.store.read_list(self.ctx.store.paths.prompts)
         if not prompts:
             self.ctx.send_local(chat_id, t("prompts.empty", lang))
@@ -181,7 +190,7 @@ class HistoryCommands:
 
     def _cmd_undo(
         self, _msg: Mapping[str, Any], chat_id: int | str, _args: str, lang: str
-    ) -> list[dict[str, Any]]:
+    ) -> list[InboxItem]:
         hist = self.ctx.store.read_jsonl(self.ctx.store.paths.history)
         last = next(
             (r for r in reversed(hist) if r.get("role") == "assistant" and r.get("message_id")),
@@ -204,7 +213,7 @@ class HistoryCommands:
 
     def _cmd_topic(
         self, _msg: Mapping[str, Any], chat_id: int | str, args: str, lang: str
-    ) -> list[dict[str, Any]]:
+    ) -> list[InboxItem]:
         name = args.strip() or t("topic.default_name", lang)
         res = self.ctx.transport.call("createForumTopic", {"chat_id": chat_id, "name": name})
         if res.get("ok"):

@@ -26,7 +26,15 @@ from telegram_bridge.domain.heartbeat import HeartbeatService
 from telegram_bridge.domain.language import LanguageService
 from telegram_bridge.domain.reminders import ReminderService
 from telegram_bridge.domain.thinking import ThinkingManager
+from telegram_bridge.errors import (
+    FutureSchemaError,
+    StateError,
+    ValidationError,
+    classify_exception,
+)
 from telegram_bridge.logging_utils import correlation_scope, get_logger, log_event
+from telegram_bridge.models import InboxItem
+from telegram_bridge.presentation.error_ui import format_user_error
 from telegram_bridge.presentation.html_render import strip_html
 from telegram_bridge.presentation.i18n import t
 from telegram_bridge.presentation.keyboards import build_keyboard
@@ -147,7 +155,7 @@ class CommandHandler:
             res["fallback_plain"] = True
         return res
 
-    def mode_prompt(self, chat_id: int | str, mode: str, label: str) -> list[dict[str, Any]]:
+    def mode_prompt(self, chat_id: int | str, mode: str, label: str) -> list[InboxItem]:
         return self.mode_cmds.mode_prompt(chat_id, mode, label)
 
     def expire_mode_prompts(self, now: float | None = None) -> int:
@@ -180,7 +188,7 @@ class CommandHandler:
     def run_self_test(self, chat_id: int | str) -> list[tuple[str, bool]]:
         return self.status_cmds.run_self_test(chat_id)
 
-    def handle(self, message: Mapping[str, Any], text: str) -> list[dict[str, Any]]:
+    def handle(self, message: Mapping[str, Any], text: str) -> list[InboxItem]:
         """Dispatch a slash command through the registry."""
         chat = _as_map(message.get("chat"))
         chat_id = chat.get("id", self.config.owner_id)
@@ -194,7 +202,23 @@ class CommandHandler:
             spec = self.registry.get(cmd)
             if spec is not None:
                 log_event(_LOGGER, logging.INFO, "command_handled", command=cmd, group=spec.group)
-                return spec.handler(message, chat_id, args, lang)
+                try:
+                    return spec.handler(message, chat_id, args, lang)
+                except FutureSchemaError:
+                    raise
+                except (ValidationError, StateError) as exc:
+                    err_cls = classify_exception(exc)
+                    log_event(
+                        _LOGGER,
+                        logging.WARNING,
+                        "api_error",
+                        method=cmd,
+                        error_class=err_cls.value,
+                        error=str(exc),
+                    )
+                    body, btns = format_user_error(err_cls, lang, message_safe=True)
+                    self.send_local(chat_id, body, buttons=btns)
+                    return []
 
             log_event(_LOGGER, logging.INFO, "command_handled", command=cmd, group="unknown")
             self.send_local(chat_id, t("cmd.unknown", lang))

@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import time
 import uuid
-from typing import Any
+from typing import Any, cast
 
 from telegram_bridge.config import BridgeConfig
+from telegram_bridge.models import ApprovalRecord
 from telegram_bridge.state.store import StateStore
 
 
@@ -77,14 +78,14 @@ class ApprovalService:
         risk: str,
         ttl: int | None = None,
         now: float | None = None,
-    ) -> dict[str, Any]:
+    ) -> ApprovalRecord:
         """Store a new pending approval record atomically."""
         current_ts = now if now is not None else time.time()
         effective_ttl = max(
             1, ttl if ttl is not None else self.config.timing.approval_default_ttl_s
         )
         aid = uuid.uuid4().hex[:10]
-        rec: dict[str, Any] = {
+        rec: ApprovalRecord = {
             "id": aid,
             "title": title,
             "details": details,
@@ -95,7 +96,7 @@ class ApprovalService:
             "reply_to": reply_to,
             "chat_id": chat_id,
         }
-        self.store.update_dict(self.store.paths.approvals, lambda cur: {**cur, aid: rec})
+        self.store.update_dict(self.store.paths.approvals, lambda cur: {**cur, aid: dict(rec)})
         return rec
 
     def consume(
@@ -103,7 +104,7 @@ class ApprovalService:
         aid: str,
         decision: str,
         now: float | None = None,
-    ) -> dict[str, Any] | None:
+    ) -> ApprovalRecord | None:
         """Atomically pop a pending approval (preventing double-approval races).
 
         Returns the record if valid and unexpired, or None otherwise.
@@ -111,7 +112,7 @@ class ApprovalService:
         for its category. Grants are listed and revocable via /panel.
         """
         current_ts = now if now is not None else time.time()
-        popped: list[dict[str, Any] | None] = [None]
+        popped: list[ApprovalRecord | None] = [None]
 
         def _pop(cur: dict[str, Any]) -> dict[str, Any]:
             rec = cur.get(aid)
@@ -120,7 +121,7 @@ class ApprovalService:
             out = {k: v for k, v in cur.items() if k != aid}
             expires = rec.get("expires")
             if isinstance(expires, (int, float)) and float(expires) >= current_ts:
-                popped[0] = rec
+                popped[0] = cast(ApprovalRecord, rec)
             return out
 
         self.store.update_dict(self.store.paths.approvals, _pop)

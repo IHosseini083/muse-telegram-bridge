@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Any
-
 from telegram_bridge.errors import ErrorClass
+from telegram_bridge.models import ButtonRows
 from telegram_bridge.presentation.i18n import normalize_locale, t
 
 
@@ -14,7 +13,7 @@ def format_user_error(
     *,
     message_safe: bool = True,
     retry_data: str | None = None,
-) -> tuple[str, list[list[dict[str, Any]]] | None]:
+) -> tuple[str, ButtonRows | None]:
     """Render a localized 3-part error message without raw exceptions or bare error codes.
 
     Structure:
@@ -39,7 +38,7 @@ def format_user_error(
         next_act = t("err.unknown.next", ui_lang)
 
     body = t("err.contract", ui_lang, what=what, safety=safety, next=next_act)
-    buttons: list[list[dict[str, Any]]] | None = None
+    buttons: ButtonRows | None = None
     if retry_data:
         buttons = [[{"text": t("err.btn.retry", ui_lang), "data": retry_data}]]
     return body, buttons

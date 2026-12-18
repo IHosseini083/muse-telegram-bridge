@@ -11,6 +11,7 @@ from typing import Any
 from telegram_bridge.domain.commands_registry import CommandContext, CommandRegistry
 from telegram_bridge.errors import ValidationError
 from telegram_bridge.logging_utils import get_logger, log_event
+from telegram_bridge.models import InboxItem
 from telegram_bridge.presentation.i18n import (
     LANGUAGE_MODES,
     bidi_ltr,
@@ -36,7 +37,7 @@ class SettingsCommands:
 
     def _cmd_settings(
         self, _msg: Mapping[str, Any], chat_id: int | str, _args: str, lang: str
-    ) -> list[dict[str, Any]]:
+    ) -> list[InboxItem]:
         cur_settings = self.ctx.store.get_settings()
         self.ctx.send_local(
             chat_id,
@@ -51,7 +52,7 @@ class SettingsCommands:
 
     def _cmd_language(
         self, _msg: Mapping[str, Any], chat_id: int | str, args: str, lang: str
-    ) -> list[dict[str, Any]]:
+    ) -> list[InboxItem]:
         arg_val = args.strip().lower()
         if arg_val:
             if arg_val in LANGUAGE_MODES:
@@ -72,10 +73,10 @@ class SettingsCommands:
 
     def _cmd_timezone(
         self, _msg: Mapping[str, Any], chat_id: int | str, args: str, lang: str
-    ) -> list[dict[str, Any]]:
+    ) -> list[InboxItem]:
         now = time.time()
         settings = self.ctx.store.get_settings()
-        _, cur_tz, _ = resolve_owner_timezone(settings, self.ctx.config.timezone)
+        zone, cur_tz, _ = resolve_owner_timezone(settings, self.ctx.config.timezone)
         candidate = args.strip()
         if not candidate:
             self.ctx.send_local(
@@ -84,7 +85,7 @@ class SettingsCommands:
                     "tz.current",
                     lang,
                     tz=bidi_ltr(html.escape(cur_tz)),
-                    local_time=bidi_ltr(format_local_time(now, cur_tz, "%Y-%m-%d %H:%M")),
+                    local_time=bidi_ltr(format_local_time(now, zone, "%Y-%m-%d %H:%M")),
                 )
                 + "\n\n"
                 + t("tz.usage", lang),

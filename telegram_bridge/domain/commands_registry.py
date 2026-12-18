@@ -34,11 +34,11 @@ def format_clock(
     fmt: str = "%H:%M",
 ) -> str:
     """Format a UTC timestamp in the owner's configured IANA timezone."""
-    _, tz_name, _ = resolve_owner_timezone(settings, default_tz)
-    return format_local_time(ts, tz_name, fmt)
+    zone, _tz_name, _ = resolve_owner_timezone(settings, default_tz)
+    return format_local_time(ts, zone, fmt)
 
 
-def message_to_item(message: Mapping[str, Any], typ: str | None = None) -> dict[str, Any]:
+def message_to_item(message: Mapping[str, Any], typ: str | None = None) -> InboxItem:
     """Convert a Telegram Message object into a normalized inbox work item."""
     chat = _as_map(message.get("chat"))
     item: InboxItem = {
@@ -94,7 +94,7 @@ def message_to_item(message: Mapping[str, Any], typ: str | None = None) -> dict[
         item["forwarded_from"] = str(message["forward_origin"])[:200]
     if message.get("media_group_id"):
         item["media_group_id"] = str(message["media_group_id"])
-    return dict(item)
+    return item
 
 
 @dataclass(slots=True)
@@ -116,7 +116,7 @@ class CommandContext:
     heartbeat: Any = None
 
 
-CommandFn = Callable[[Mapping[str, Any], int | str, str, str], list[dict[str, Any]]]
+CommandFn = Callable[[Mapping[str, Any], int | str, str, str], list[InboxItem]]
 
 
 @dataclass(frozen=True, slots=True)

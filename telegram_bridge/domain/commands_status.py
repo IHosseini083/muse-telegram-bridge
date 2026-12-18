@@ -15,6 +15,7 @@ from telegram_bridge.domain.diag_bundle import export_redacted_diag_bundle
 from telegram_bridge.domain.heartbeat import HeartbeatService, parse_awake_duration
 from telegram_bridge.errors import ErrorClass, ValidationError
 from telegram_bridge.logging_utils import scrub_secrets
+from telegram_bridge.models import ButtonRows, InboxItem
 from telegram_bridge.presentation.html_render import html_split, visible_len
 from telegram_bridge.presentation.i18n import (
     bidi_ltr,
@@ -54,7 +55,7 @@ class StatusCommands:
 
     def _cmd_menu(
         self, _msg: Mapping[str, Any], chat_id: int | str, _args: str, lang: str
-    ) -> list[dict[str, Any]]:
+    ) -> list[InboxItem]:
         self.ctx.send_local(
             chat_id,
             t("menu.greeting", lang),
@@ -64,13 +65,13 @@ class StatusCommands:
 
     def _cmd_help(
         self, _msg: Mapping[str, Any], chat_id: int | str, _args: str, lang: str
-    ) -> list[dict[str, Any]]:
+    ) -> list[InboxItem]:
         self.ctx.send_local(chat_id, t("help.body", lang))
         return []
 
     def _cmd_panel(
         self, _msg: Mapping[str, Any], chat_id: int | str, _args: str, lang: str
-    ) -> list[dict[str, Any]]:
+    ) -> list[InboxItem]:
         self.ctx.send_local(
             chat_id,
             self.panel_text(),
@@ -80,8 +81,8 @@ class StatusCommands:
 
     def _cmd_status(
         self, _msg: Mapping[str, Any], chat_id: int | str, _args: str, lang: str
-    ) -> list[dict[str, Any]]:
-        rows = [
+    ) -> list[InboxItem]:
+        rows: ButtonRows = [
             [
                 {"text": t("status.btn.refresh", lang), "data": "cmd:status"},
                 {"text": t("status.btn.diag", lang), "data": "cmd:diag"},
@@ -102,7 +103,7 @@ class StatusCommands:
 
     def _cmd_diag(
         self, _msg: Mapping[str, Any], chat_id: int | str, _args: str, lang: str
-    ) -> list[dict[str, Any]]:
+    ) -> list[InboxItem]:
         self.ctx.send_local(
             chat_id,
             self.diag_text(),
@@ -118,7 +119,7 @@ class StatusCommands:
 
     def _cmd_doctor(
         self, _msg: Mapping[str, Any], chat_id: int | str, _args: str, lang: str
-    ) -> list[dict[str, Any]]:
+    ) -> list[InboxItem]:
         self.ctx.send_local(
             chat_id,
             self.doctor_text(),
@@ -141,7 +142,7 @@ class StatusCommands:
 
     def _cmd_heartbeat(
         self, _msg: Mapping[str, Any], chat_id: int | str, args: str, lang: str
-    ) -> list[dict[str, Any]]:
+    ) -> list[InboxItem]:
         hb = self._heartbeat_svc()
         arg = args.strip().lower()
         if arg == "off":
@@ -166,21 +167,24 @@ class StatusCommands:
 
     def _cmd_awake(
         self, _msg: Mapping[str, Any], chat_id: int | str, args: str, lang: str
-    ) -> list[dict[str, Any]]:
+    ) -> list[InboxItem]:
         hb = self._heartbeat_svc()
         raw = args.strip()
         if raw.lower() == "off":
             hb.clear_awake_lease()
             self.ctx.send_local(chat_id, t("hb.awake.off", lang))
             return []
+        settings = self.ctx.store.get_settings()
+        if not settings.get("heartbeat_enabled", False):
+            self.ctx.send_local(chat_id, t("hb.awake.disabled", lang))
+            return []
         duration_s = parse_awake_duration(raw or "2h")
         if duration_s is None:
             self.ctx.send_local(chat_id, t("hb.awake.usage", lang))
             return []
         expiry, clamped = hb.set_awake_lease(duration_s)
-        settings = self.ctx.store.get_settings()
-        _, tz_name, _ = resolve_owner_timezone(settings, self.ctx.config.timezone)
-        until_str = bidi_ltr(format_local_time(expiry, tz_name, "%H:%M"))
+        zone, tz_name, _ = resolve_owner_timezone(settings, self.ctx.config.timezone)
+        until_str = bidi_ltr(format_local_time(expiry, zone, "%H:%M"))
         tz_str = bidi_ltr(html.escape(tz_name))
         msg_key = "hb.awake.clamped" if clamped else "hb.awake.set"
         self.ctx.send_local(chat_id, t(msg_key, lang, until=until_str, tz=tz_str))
@@ -192,7 +196,7 @@ class StatusCommands:
 
     def _cmd_test(
         self, _msg: Mapping[str, Any], chat_id: int | str, _args: str, _lang: str
-    ) -> list[dict[str, Any]]:
+    ) -> list[InboxItem]:
         if self.ctx.config.sync_bg:
             self.run_self_test(chat_id)
         else:
@@ -233,7 +237,7 @@ class StatusCommands:
         lang = self.ctx.language.resolve()
         now = time.time()
         settings = self.ctx.store.get_settings()
-        _, tz_name, _ = resolve_owner_timezone(settings, self.ctx.config.timezone)
+        zone, tz_name, _ = resolve_owner_timezone(settings, self.ctx.config.timezone)
         verdict_key, _ = self._verdict_and_fault(now)
         pending = self.ctx.store.read_pending()
         grants = self.ctx.approvals.list_grants(now)
@@ -244,7 +248,7 @@ class StatusCommands:
             verdict=t(verdict_key, lang),
             bot=bot_handle,
             tz=bidi_ltr(html.escape(tz_name)),
-            local_time=bidi_ltr(format_local_time(now, tz_name, "%H:%M")),
+            local_time=bidi_ltr(format_local_time(now, zone, "%H:%M")),
             pending=len(pending),
             grants_n=len(grants),
         )
@@ -289,13 +293,14 @@ class StatusCommands:
         lang = self.ctx.language.resolve()
         now = time.time()
         settings = self.ctx.store.get_settings()
-        _, tz_name, _ = resolve_owner_timezone(settings, self.ctx.config.timezone)
+        zone, tz_name, _ = resolve_owner_timezone(settings, self.ctx.config.timezone)
         verdict_key, fault_key = self._verdict_and_fault(now)
         loop_age = self.ctx.store.file_age(self.ctx.store.paths.loop_heartbeat, now)
         hb_age = self.ctx.store.file_age(self.ctx.store.paths.listener_heartbeat, now)
         dropped = self.ctx.store.read_jsonl(self.ctx.store.paths.dropped)
         recent_dropped = sum(1 for d in dropped if now - float(d.get("ts", 0)) < 86400)
         inbox_n = len(self.ctx.store.read_jsonl(self.ctx.store.paths.inbox))
+        overflow_n = self.ctx.store.overflow_count()
         pending = self.ctx.store.read_pending()
         quarantine_n = len(self.ctx.store.list_quarantined_files())
         last_err = scrub_secrets(self.ctx.get_last_error() or "—")
@@ -303,8 +308,8 @@ class StatusCommands:
         metrics_summary = "—"
         if self.ctx.metrics is not None:
             snap = self.ctx.metrics.snapshot()
-            counters = snap.get("counters") or {}
-            errs = sum((snap.get("labeled") or {}).get("api_errors", {}).values())
+            counters = snap["counters"]
+            errs = sum(snap["labeled"].get("api_errors", {}).values())
             metrics_summary = bidi_ltr(
                 f"rx={counters.get('updates_received', 0)} "
                 f"q={counters.get('queued_items', 0)} err={errs}"
@@ -316,12 +321,13 @@ class StatusCommands:
             verdict=t(verdict_key, lang),
             fault=t(fault_key, lang),
             tz=bidi_ltr(html.escape(tz_name)),
-            local_time=bidi_ltr(format_local_time(now, tz_name, "%Y-%m-%d %H:%M")),
+            local_time=bidi_ltr(format_local_time(now, zone, "%Y-%m-%d %H:%M")),
             uptime=int(now - self.ctx.start_ts) // 60,
             pid=bidi_ltr(f"PID {os.getpid()}"),
             loop_age=int(loop_age) if loop_age is not None else -1,
             hb_age=int(hb_age) if hb_age is not None else -1,
             inbox_n=inbox_n,
+            overflow_n=overflow_n,
             pending_n=len(pending),
             quarantine_n=quarantine_n,
             dropped_n=recent_dropped,
@@ -340,12 +346,13 @@ class StatusCommands:
         checks.append((cfg_ok, t("doctor.chk.config", lang), t("doctor.fix.config", lang)))
 
         _, tz_name, tz_err = resolve_owner_timezone(settings, self.ctx.config.timezone)
-        tz_ok = tz_err is None
+        tz_ok = tz_err is None and tz_name != "UNSET"
         try:
-            if "timezone" in settings:
+            raw_tz = settings.get("timezone")
+            if isinstance(raw_tz, str) and raw_tz.strip():
                 from telegram_bridge.tz import validate_timezone
 
-                validate_timezone(str(settings["timezone"]))
+                validate_timezone(raw_tz)
         except ValidationError:
             tz_ok = False
         checks.append(
@@ -382,11 +389,12 @@ class StatusCommands:
         checks.append((settings_ok, t("doctor.chk.settings", lang), t("doctor.fix.settings", lang)))
 
         quarantined = self.ctx.store.list_quarantined_files()
-        state_ok = len(quarantined) == 0
+        overflow_n = self.ctx.store.overflow_count()
+        state_ok = len(quarantined) == 0 and overflow_n == 0
         checks.append(
             (
                 state_ok,
-                t("doctor.chk.state", lang, quarantine_n=len(quarantined)),
+                t("doctor.chk.state", lang, quarantine_n=len(quarantined), overflow_n=overflow_n),
                 t("doctor.fix.state", lang),
             )
         )
