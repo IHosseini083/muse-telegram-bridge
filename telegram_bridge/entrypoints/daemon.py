@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import signal
 import socket
 import threading
 import time
+from collections.abc import Sequence
 from contextlib import suppress
 from typing import Any
 
@@ -30,6 +32,7 @@ from telegram_bridge.logging_utils import (
     log_event,
     scrub_secrets,
 )
+from telegram_bridge.models import InboxItem
 from telegram_bridge.presentation.i18n import t
 from telegram_bridge.state.metrics import MetricsStore
 from telegram_bridge.state.store import StateStore
@@ -37,6 +40,13 @@ from telegram_bridge.transport.client import TelegramClient
 from telegram_bridge.transport.protocol import TelegramTransport
 
 _LOGGER = get_logger("telegram_bridge.daemon")
+_SENSITIVE_WORK_RE = re.compile(
+    r"\b(pay|payment|purchase|buy|transfer|wire|delete|remove|drop|rm|wipe|"
+    r"email|mail|send|login|sign\s*in|password|secret|token|credential|"
+    r"api[_\s-]?key|deploy|publish|revoke|refund)\b"
+    r"|پرداخت|خرید|حذف|پاک|ایمیل|ارسال\s*پیام|ورود|رمز|انتقال|دیپلوی|لغو",
+    re.I,
+)
 
 
 def sd_notify(msg: str) -> None:
@@ -155,11 +165,42 @@ class ListenerDaemon:
         if error_class:
             self._last_error_class = error_class
 
+    def _has_sensitive_unfinished_work(
+        self, pending_keys: Sequence[str], current_ts: float
+    ) -> bool:
+        """Return True if any interrupted pending task involves approvals or sensitive actions."""
+        if self.approvals.has_pending_unexpired(current_ts):
+            return True
+        pending_set = set(pending_keys)
+        approvals = self.store.read_dict(self.store.paths.approvals)
+        for rec in approvals.values():
+            if not isinstance(rec, dict):
+                continue
+            key = f"{rec.get('chat_id')}:{rec.get('reply_to')}"
+            if key in pending_set:
+                return True
+        for path in (self.store.paths.inbox_archive, self.store.paths.history):
+            for row in self.store.read_jsonl(path, limit=50):
+                cid = row.get("chat_id")
+                mid = row.get("message_id")
+                if f"{cid}:{mid}" not in pending_set:
+                    continue
+                if row.get("type") == "approval":
+                    return True
+                bdata = str(row.get("button_data") or "")
+                if bdata.startswith(("appr:", "cred_done:")):
+                    return True
+                text = str(row.get("text") or "")
+                if text and _SENSITIVE_WORK_RE.search(text):
+                    return True
+        return False
+
     def wake_check(self, now: float | None = None) -> bool:
         """Detect VM sleep/wake via loop.heartbeat mtime (NOT listener.heartbeat).
 
         Silent wake by default: returns True ONLY if opt-in `wake_notice` is True and
-        no inbox/resume items are pending. Never re-arms 12h dormancy without owner activity.
+        no inbox/resume items are pending. Never auto-resumes during dormancy or for
+        sensitive unfinished work without fresh owner confirmation.
         """
         current_ts = now if now is not None else time.time()
         gap = self.store.file_age(self.store.paths.loop_heartbeat, current_ts)
@@ -176,10 +217,37 @@ class ListenerDaemon:
 
         pending = self.store.read_pending()
         sleep_start = current_ts - gap
-        if any(
-            0 <= (sleep_start - start_ts) < self.config.timing.wake_resume_window_s
-            for start_ts in pending.values()
-        ):
+        interrupted_keys = [
+            key
+            for key, start_ts in pending.items()
+            if 0 <= (sleep_start - start_ts) < self.config.timing.wake_resume_window_s
+        ]
+        if interrupted_keys:
+            if self.heartbeat.is_dormant(current_ts):
+                log_event(
+                    _LOGGER,
+                    logging.INFO,
+                    "wake_resume_skipped",
+                    reason="dormant",
+                    count=len(interrupted_keys),
+                )
+                self.heartbeat.record_sleep_gap(
+                    gap, current_ts, reason="vm_wake_dormant_no_resume", inbox_depth=0
+                )
+                return False
+            if self._has_sensitive_unfinished_work(interrupted_keys, current_ts):
+                log_event(
+                    _LOGGER,
+                    logging.INFO,
+                    "wake_resume_skipped",
+                    reason="sensitive_work",
+                    count=len(interrupted_keys),
+                )
+                self.heartbeat.record_sleep_gap(
+                    gap, current_ts, reason="vm_wake_sensitive_no_resume", inbox_depth=0
+                )
+                return False
+
             self.heartbeat.record_sleep_gap(gap, current_ts, reason="vm_wake_resume", inbox_depth=1)
             resume_item: dict[str, Any] = {
                 "type": "resume",
@@ -187,9 +255,8 @@ class ListenerDaemon:
                 "message_id": None,
                 "text": "continue unfinished task",
                 "queued_at": current_ts,
+                "require_confirmation_for_sensitive": True,
             }
-            if self.heartbeat.is_dormant(current_ts):
-                resume_item["queued_during_dormancy"] = True
             self.store.append_inbox_locked([resume_item])
             return False
 
@@ -237,6 +304,7 @@ class ListenerDaemon:
         if current_ts - self._last_rotate_ts > self.config.timing.rotate_interval_s:
             self._last_rotate_ts = current_ts
             self.store.rotate_all(current_ts)
+        self.metrics.flush()
 
         fresh = [
             k
@@ -334,11 +402,7 @@ class ListenerDaemon:
                 return notice_due, self.config.timing.conflict_error_sleep_s
             params = resp.get("parameters")
             if code == 429 and isinstance(params, dict) and params.get("retry_after") is not None:
-                delay = max(
-                    1.0,
-                    min(float(params["retry_after"]), self.config.timing.backoff_max_s),
-                )
-                return notice_due, delay
+                return notice_due, max(1.0, float(params["retry_after"]))
             log_event(
                 _LOGGER,
                 logging.WARNING,
@@ -371,47 +435,77 @@ class ListenerDaemon:
                     self.config.owner_id, t("wake.notice", self.language.resolve())
                 )
 
-        items: list[dict[str, Any]] = []
-        processed_uids: list[int] = []
-        max_uid: int | None = None
+        items: list[InboxItem] = []
+        succeeded_uids: list[int] = []
+        contiguous_ok_uid: int | None = None
+        hit_failure = False
         for upd in updates:
             if not isinstance(upd, dict):
                 continue
-            uid = upd.get("update_id")
-            if isinstance(uid, int):
-                if current_offset > 0 and uid < current_offset:
-                    continue
-                if max_uid is None or uid > max_uid:
-                    max_uid = uid
-                if self.store.is_update_processed(uid):
-                    log_event(_LOGGER, logging.INFO, "update_deduplicated", update_id=uid)
-                    continue
-                processed_uids.append(uid)
+            raw_uid = upd.get("update_id")
+            valid_uid: int | None = (
+                raw_uid if isinstance(raw_uid, int) and not isinstance(raw_uid, bool) else None
+            )
+            if valid_uid is not None and current_offset > 0 and valid_uid < current_offset:
+                continue
+            if valid_uid is not None and self.store.is_update_processed(valid_uid):
+                log_event(_LOGGER, logging.INFO, "update_deduplicated", update_id=valid_uid)
+                if not hit_failure:
+                    contiguous_ok_uid = (
+                        valid_uid
+                        if contiguous_ok_uid is None
+                        else max(contiguous_ok_uid, valid_uid)
+                    )
+                continue
             try:
-                items.extend(self.router.dispatch(upd))
+                dispatched = self.router.dispatch(upd)
             except Exception as exc:
+                hit_failure = True
                 err_class = classify_exception(exc).value
                 self.set_last_error(f"dispatch: {exc}", error_class=err_class)
                 log_event(
                     _LOGGER,
                     logging.ERROR,
                     "dispatch_error",
-                    update_id=uid,
+                    update_id=raw_uid,
                     error_class=err_class,
                     error=str(exc),
                     exc_info=True,
                 )
+                continue
+            items.extend(dispatched)
+            if valid_uid is not None:
+                succeeded_uids.append(valid_uid)
+                if not hit_failure:
+                    contiguous_ok_uid = (
+                        valid_uid
+                        if contiguous_ok_uid is None
+                        else max(contiguous_ok_uid, valid_uid)
+                    )
 
-        collected = self.albums.collect(items, time.time())
-        self.router.queue_items(collected)
+        try:
+            collected = self.albums.collect(items, time.time())
+            self.router.queue_items(collected)
+        except Exception as exc:
+            err_class = classify_exception(exc).value
+            self.set_last_error(f"queue: {exc}", error_class=err_class)
+            log_event(
+                _LOGGER,
+                logging.ERROR,
+                "dispatch_error",
+                error_class=err_class,
+                error=str(exc),
+                exc_info=True,
+            )
+            return next_notice_due, None
 
-        for uid in processed_uids:
+        for uid in succeeded_uids:
             self.store.mark_update_processed(uid)
 
-        if max_uid is not None:
-            self.store.write_offset(max_uid + 1)
+        if contiguous_ok_uid is not None:
+            self.store.write_offset(contiguous_ok_uid + 1)
 
-        return next_notice_due, 0.0
+        return next_notice_due, None if hit_failure else 0.0
 
     def request_stop(self) -> None:
         """Signal the daemon loop and background threads to exit gracefully."""
@@ -421,6 +515,7 @@ class ListenerDaemon:
         """Start background maintenance threads and run the sole getUpdates loop."""
         self.config.validate_runtime()
         self.store.ensure_dir()
+        self.store.validate_state_schemas()
         configure_logging(
             log_file=self.store.paths.bridge_log,
             max_bytes=self.config.limits.log_max_bytes,
@@ -454,10 +549,11 @@ class ListenerDaemon:
                     self._sleep(backoff)
                     backoff = min(backoff * 2, self.config.timing.backoff_max_s)
         finally:
-            # Flush any buffered album items on graceful shutdown so nothing is lost.
+            # Flush any buffered album items and metrics on graceful shutdown so nothing is lost.
             flushed = self.albums.flush_all()
             if flushed:
                 self.router.queue_items(flushed)
+            self.metrics.flush()
 
 
 def run_daemon(config: BridgeConfig | None = None) -> None:

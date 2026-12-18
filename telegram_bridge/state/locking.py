@@ -71,3 +71,41 @@ def file_lock(lock_path: Path) -> Iterator[None]:
                 handle.seek(0)
                 with suppress(OSError):
                     msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+@contextmanager
+def try_file_lock(lock_path: Path) -> Iterator[bool]:
+    """Non-blocking exclusive lock; yields True if acquired or False if already held."""
+    ensure_private_dir(lock_path.parent)
+    tlock = _get_thread_lock(lock_path)
+    if not tlock.acquire(blocking=False):
+        yield False
+        return
+    try:
+        with open(lock_path, "a+", encoding="utf-8") as handle:
+            set_private_mode(lock_path, 0o600)
+            if sys.platform != "win32":
+                try:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError:
+                    yield False
+                    return
+                try:
+                    yield True
+                finally:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            else:
+                handle.seek(0)
+                try:
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                except OSError:
+                    yield False
+                    return
+                try:
+                    yield True
+                finally:
+                    handle.seek(0)
+                    with suppress(OSError):
+                        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+    finally:
+        tlock.release()

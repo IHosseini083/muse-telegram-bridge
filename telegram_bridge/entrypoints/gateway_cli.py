@@ -21,7 +21,7 @@ from telegram_bridge.domain.heartbeat import HeartbeatService
 from telegram_bridge.domain.probe105 import run_probe_105
 from telegram_bridge.domain.reminders import parse_when
 from telegram_bridge.domain.security import sanitize_code_lang, validate_https_url
-from telegram_bridge.errors import SecurityError, ValidationError
+from telegram_bridge.errors import SecurityError, StateError, ValidationError
 from telegram_bridge.presentation.i18n import t
 from telegram_bridge.state.store import StateStore
 from telegram_bridge.transport.client import TelegramClient
@@ -220,7 +220,9 @@ def build_arg_parser(default_owner_id: int) -> argparse.ArgumentParser:
     pr = sub.add_parser("probe-105")
     pr.add_argument("--keep", action="store_true")
     sub.add_parser("export-diag")
-    sub.add_parser("heartbeat-probe")
+    hp = sub.add_parser("heartbeat-probe")
+    hp.add_argument("--check-only", action="store_true")
+    hp.add_argument("--drain", action="store_true")
     sub.add_parser("heartbeat-status")
     return parser
 
@@ -470,8 +472,8 @@ def dispatch_cli(gateway: TelegramGateway, args: argparse.Namespace) -> ApiRespo
         if ts is None:
             return {"ok": False, "description": "could not parse --when"}
         reply_id = int(args.reply_to) if args.reply_to and str(args.reply_to).isdigit() else None
-        rec = gateway.reminders.add(ts, args.text, reply_id, created_tz=tz_name)
-        return {"ok": True, "id": rec["id"], "at": ts}
+        rem_rec = gateway.reminders.add(ts, args.text, reply_id, created_tz=tz_name)
+        return {"ok": True, "id": rem_rec["id"], "at": ts}
 
     if cmd == "reminders":
         return {"ok": True, "reminders": gateway.store.read_dict(gateway.store.paths.reminders)}
@@ -598,7 +600,12 @@ def dispatch_cli(gateway: TelegramGateway, args: argparse.Namespace) -> ApiRespo
             approvals=gateway.approvals,
             metrics=gateway.metrics,
         )
-        return hb.run_probe()
+        return dict(
+            hb.run_probe(
+                check_only=bool(getattr(args, "check_only", False)),
+                drain=bool(getattr(args, "drain", False)),
+            )
+        )
 
     if cmd == "heartbeat-status":
         hb = HeartbeatService(
@@ -628,10 +635,11 @@ def cli_main(
     try:
         cfg.validate_runtime()
         store = StateStore(cfg)
+        store.validate_state_schemas()
         client = transport or TelegramClient(cfg, store)
         gateway = TelegramGateway(cfg, store, client)
         out = dispatch_cli(gateway, parsed)
-    except (ValidationError, SecurityError, json.JSONDecodeError, ValueError) as exc:
+    except (ValidationError, SecurityError, StateError, json.JSONDecodeError, ValueError) as exc:
         out = {"ok": False, "description": str(exc)}
     print(json.dumps(out, ensure_ascii=False))
     return 0 if out.get("ok", True) else 1

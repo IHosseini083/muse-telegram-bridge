@@ -92,9 +92,9 @@ class DraftRateLimiter:
         *,
         now: float | None = None,
     ) -> float:
-        """Honor Telegram 429 `retry_after` by cooling down all drafts for `chat_id`."""
+        """Honor Telegram 429 `retry_after` in full by cooling down all drafts for `chat_id`."""
         current = float(now) if now is not None else self._clock()
-        delay = max(1.0, min(float(retry_after_s), self.store.config.timing.retry_429_cap_s))
+        delay = max(1.0, float(retry_after_s))
         until = current + delay
         chat_key = str(chat_id)
 

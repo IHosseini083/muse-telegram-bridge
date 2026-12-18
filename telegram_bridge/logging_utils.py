@@ -24,6 +24,8 @@ EVENT_TAXONOMY: frozenset[str] = frozenset(
         "update_deduplicated",
         "queued",
         "inbox_backpressure_drop",
+        "inbox_overflow_spilled",
+        "inbox_overflow_promoted",
         "pending_cap_evicted",
         "worker_woken",
         "first_draft",
@@ -37,6 +39,7 @@ EVENT_TAXONOMY: frozenset[str] = frozenset(
         "state_quarantined",
         "state_migrated",
         "state_read_failed",
+        "state_future_schema",
         "rotate_failed",
         "dispatch_error",
         "health_tick_error",
@@ -53,6 +56,7 @@ EVENT_TAXONOMY: frozenset[str] = frozenset(
         "heartbeat_rearmed",
         "heartbeat_kill_switch",
         "heartbeat_task_degraded",
+        "wake_resume_skipped",
     }
 )
 
@@ -253,6 +257,8 @@ def log_event(
     **fields: Any,
 ) -> None:
     """Log a canonical structured event without raw user content or secrets."""
+    if event not in EVENT_TAXONOMY:
+        raise ValueError(f"Unknown structured log event {event!r}; register in EVENT_TAXONOMY")
     extra: dict[str, Any] = {"bridge_fields": fields}
     if cid is not None:
         extra["bridge_cid"] = cid

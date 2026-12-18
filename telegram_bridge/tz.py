@@ -39,10 +39,10 @@ def resolve_owner_timezone(
     settings: Mapping[str, Any],
     default_tz: str,
 ) -> tuple[ZoneInfo, str, str | None]:
-    """Resolve owner timezone from settings, logging loudly on an invalid stored value.
+    """Resolve owner timezone from settings, failing loudly on invalid or unset values.
 
-    Falls back ONLY to a validated `default_tz` (never silently to VM timezone or raw UTC
-    unless `default_tz` itself is explicitly valid). Returns `(zone, tz_name, error_detail)`.
+    Never silently defaults to VM timezone or UTC when unset; returns `"UNSET"` with an
+    explicit `error_detail` (plus ZoneInfo('UTC') strictly for non-crashing formatting).
     """
     raw = settings.get("timezone")
     if isinstance(raw, str) and raw.strip():
@@ -55,26 +55,52 @@ def resolve_owner_timezone(
                 logging.ERROR,
                 "timezone_invalid",
                 timezone=candidate,
-                fallback=default_tz,
+                fallback=default_tz or "UNSET",
                 error=str(exc),
             )
-            default_zone = validate_timezone(default_tz)
-            return default_zone, default_tz.strip(), str(exc)
+            if isinstance(default_tz, str) and default_tz.strip():
+                try:
+                    return validate_timezone(default_tz), default_tz.strip(), str(exc)
+                except ValidationError:
+                    pass
+            return ZoneInfo("UTC"), "UNSET", f"{exc}; no valid fallback timezone configured"
 
-    default_zone = validate_timezone(default_tz)
-    return default_zone, default_tz.strip(), None
+    if isinstance(default_tz, str) and default_tz.strip():
+        try:
+            return validate_timezone(default_tz), default_tz.strip(), None
+        except ValidationError as exc:
+            log_event(
+                _LOGGER,
+                logging.ERROR,
+                "timezone_invalid",
+                timezone=default_tz,
+                fallback="UNSET",
+                error=str(exc),
+            )
+            return ZoneInfo("UTC"), "UNSET", str(exc)
+
+    msg = "owner timezone is not configured (set TG_TIMEZONE or /timezone <IANA>)"
+    log_event(
+        _LOGGER,
+        logging.ERROR,
+        "timezone_invalid",
+        timezone="",
+        fallback="UNSET",
+        error=msg,
+    )
+    return ZoneInfo("UTC"), "UNSET", msg
 
 
-def local_now(tz_name: str, now_ts: float | None = None) -> datetime:
+def local_now(tz: str | ZoneInfo, now_ts: float | None = None) -> datetime:
     """Convert UTC epoch `now_ts` (or current time) into the validated owner timezone."""
-    zone = validate_timezone(tz_name)
+    zone = tz if isinstance(tz, ZoneInfo) else validate_timezone(tz)
     ts = time.time() if now_ts is None else float(now_ts)
     return datetime.fromtimestamp(ts, zone)
 
 
-def format_local_time(ts: float, tz_name: str, fmt: str = "%Y-%m-%d %H:%M") -> str:
+def format_local_time(ts: float, tz: str | ZoneInfo, fmt: str = "%Y-%m-%d %H:%M") -> str:
     """Format a UTC epoch timestamp in the validated owner IANA timezone."""
-    return local_now(tz_name, ts).strftime(fmt)
+    return local_now(tz, ts).strftime(fmt)
 
 
 def parse_hhmm(value: str) -> tuple[int, int] | None:

@@ -44,6 +44,7 @@ class InboxItem(TypedDict, total=False):
     correlation_id: str
     queued_at: float
     queued_during_dormancy: bool
+    require_confirmation_for_sensitive: bool
     message_id: int | str | None
     chat_id: int | str
     text: str
@@ -219,3 +220,113 @@ class PendingEntry:
 
     task_key: str
     start_ts: float
+
+
+class InlineButton(TypedDict, total=False):
+    """Telegram inline keyboard button payload."""
+
+    text: str
+    data: str
+    url: str
+    style: str
+    icon_custom_emoji_id: str
+    copy_text: dict[str, str]
+
+
+ButtonRows = list[list[InlineButton]]
+
+
+class LatencyStats(TypedDict):
+    """Rolling percentile summary for a metric series."""
+
+    count: int
+    p50: float
+    p95: float
+    max: float
+
+
+class MetricsSnapshot(TypedDict):
+    """Aggregated local counters, labeled counters, and latencies."""
+
+    counters: dict[str, int]
+    labeled: dict[str, dict[str, int]]
+    latencies: dict[str, LatencyStats]
+
+
+class HeartbeatWakeRecord(TypedDict):
+    """Recorded wake or scheduled-probe outcome entry."""
+
+    ts: float
+    reason: str
+    gap_s: float
+    processed: int
+
+
+class HeartbeatState(TypedDict, total=False):
+    """Persisted state machine record stored in `heartbeat.json`."""
+
+    state: str
+    state_reason: str
+    state_since_ts: float
+    last_owner_interaction_ts: float
+    last_owner_interaction_mono: float
+    last_owner_boot_id: str
+    lease_duration_s: float
+    lease_expires_ts: float
+    explicit_awake_until: float
+    explicit_awake_mono_until: float
+    dormant: bool
+    sleep_allowed_latched: bool
+    last_probe_ts: float
+    consecutive_empty_probes: int
+    consecutive_failed_probes: int
+    last_sleep_gap_s: float
+    last_sleep_gap_ts: float
+    last_wake_processed: int
+    last_error_class: str
+    wakes: list[HeartbeatWakeRecord]
+    wake_counts_by_day: dict[str, int]
+    owner_hour_histogram: dict[str, int]
+    learned_quiet_from: str
+    learned_quiet_to: str
+    learned_idle_day_min: int
+    learned_idle_night_min: int
+
+
+class HeartbeatSnapshot(TypedDict):
+    """Structured heartbeat diagnostics snapshot for `/heartbeat`, `/diag`, and CLI."""
+
+    enabled: bool
+    state: str
+    reason: str
+    threshold_min: int
+    timezone: str
+    timezone_error: str | None
+    local_time: str
+    lease_expires_ts: float
+    last_owner_interaction_ts: float
+    cutoff_remaining_s: float
+    last_sleep_gap_s: float
+    wakes_24h: int
+    wakes_24h_reasons: dict[str, int]
+    last_wake_processed: int
+    last_error_class: str
+    next_probe_at: float | None
+    learned_routine_enabled: bool
+    owner_hour_histogram: dict[str, int]
+    inbox_overflow_count: int
+
+
+class ProbeResult(TypedDict, total=False):
+    """JSON output returned by `bin/tg.py heartbeat-probe`."""
+
+    ok: bool
+    allowed: bool
+    probed: bool
+    action: str
+    state: str
+    reason: str
+    threshold_min: int
+    inbox_depth: int
+    loop_hb_age_s: int
+    messages: list[InboxItem]

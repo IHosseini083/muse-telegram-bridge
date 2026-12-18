@@ -219,15 +219,18 @@ class TelegramClient:
         if self.metrics is not None:
             self.metrics.inc_labeled("api_errors", err_class.value)
         policy = ERROR_POLICIES[err_class]
-        if policy.circuit_break and method != "getUpdates" and self.breaker.record_failure():
-            log_event(
-                _LOGGER,
-                logging.WARNING,
-                "circuit_open",
-                method=method,
-                error_class=err_class.value,
-                cooldown_s=round(self.breaker.remaining_cooldown_s(), 1),
-            )
+        if policy.circuit_break and method != "getUpdates":
+            if self.breaker.record_failure():
+                log_event(
+                    _LOGGER,
+                    logging.WARNING,
+                    "circuit_open",
+                    method=method,
+                    error_class=err_class.value,
+                    cooldown_s=round(self.breaker.remaining_cooldown_s(), 1),
+                )
+        elif not policy.circuit_break and method != "getUpdates" and self.breaker.record_success():
+            log_event(_LOGGER, logging.INFO, "circuit_closed", method=method)
         log_event(
             _LOGGER,
             logging.WARNING,
@@ -363,6 +366,25 @@ class TelegramClient:
         if is_quiet_time(self.store.get_settings(), default_tz=self.config.timezone):
             payload["disable_notification"] = True
 
+    def _check_breaker_gate(self, method: str) -> ApiResponse | None:
+        if method == "getUpdates" or self.breaker.allow_request():
+            return None
+        rem = round(self.breaker.remaining_cooldown_s(), 1)
+        log_event(
+            _LOGGER,
+            logging.WARNING,
+            "api_error",
+            method=method,
+            error_class=ErrorClass.TELEGRAM_5XX.value,
+            circuit_open=True,
+            remaining_s=rem,
+        )
+        return {
+            "ok": False,
+            "error_class": ErrorClass.TELEGRAM_5XX.value,
+            "description": f"Telegram circuit breaker open ({rem}s remaining)",
+        }
+
     def call(
         self,
         method: str,
@@ -376,43 +398,36 @@ class TelegramClient:
         if guard_error is not None:
             return guard_error
 
-        if method != "getUpdates" and self.breaker.is_open():
-            rem = round(self.breaker.remaining_cooldown_s(), 1)
-            log_event(
-                _LOGGER,
-                logging.WARNING,
-                "api_error",
-                method=method,
-                error_class=ErrorClass.TELEGRAM_5XX.value,
-                circuit_open=True,
-                remaining_s=rem,
-            )
-            return {
-                "ok": False,
-                "error_class": ErrorClass.TELEGRAM_5XX.value,
-                "description": f"Telegram circuit breaker open ({rem}s remaining)",
-            }
+        gate_error = self._check_breaker_gate(method)
+        if gate_error is not None:
+            return gate_error
 
         self._apply_quiet_hours(method, body)
         effective_timeout = timeout if timeout is not None else self.config.timing.http_timeout_s
 
-        res = self._raw_json_call(method, body, effective_timeout)
-        res = self._maybe_retry_transient(
-            method, res, lambda: self._raw_json_call(method, body, effective_timeout)
-        )
-
-        # Graceful degradation for (may vary) inline button `style` / `icon_custom_emoji_id`.
-        if (
-            not res.get("ok")
-            and isinstance(body.get("reply_markup"), Mapping)
-            and _is_style_rejection(res)
-        ):
-            body["reply_markup"] = strip_keyboard_styles(body["reply_markup"])
+        recorded = False
+        try:
             res = self._raw_json_call(method, body, effective_timeout)
+            res = self._maybe_retry_transient(
+                method, res, lambda: self._raw_json_call(method, body, effective_timeout)
+            )
 
-        res = self._record_error_outcome(method, res)
-        self._after(method, body, res, no_log=no_log)
-        return res
+            # Graceful degradation for (may vary) inline button `style` / `icon_custom_emoji_id`.
+            if (
+                not res.get("ok")
+                and isinstance(body.get("reply_markup"), Mapping)
+                and _is_style_rejection(res)
+            ):
+                body["reply_markup"] = strip_keyboard_styles(body["reply_markup"])
+                res = self._raw_json_call(method, body, effective_timeout)
+
+            res = self._record_error_outcome(method, res)
+            recorded = True
+            self._after(method, body, res, no_log=no_log)
+            return res
+        finally:
+            if not recorded and method != "getUpdates":
+                self.breaker.release_probe()
 
     def upload_file(
         self,
@@ -482,11 +497,21 @@ class TelegramClient:
                 req, self.config.timing.upload_timeout_s, method=method
             )
 
-        res = _send()
-        res = self._maybe_retry_transient(method, res, _send)
-        res = self._record_error_outcome(method, res)
-        self._after(method, all_fields, res, no_log=no_log)
-        return res
+        gate_error = self._check_breaker_gate(method)
+        if gate_error is not None:
+            return gate_error
+
+        recorded = False
+        try:
+            res = _send()
+            res = self._maybe_retry_transient(method, res, _send)
+            res = self._record_error_outcome(method, res)
+            recorded = True
+            self._after(method, all_fields, res, no_log=no_log)
+            return res
+        finally:
+            if not recorded:
+                self.breaker.release_probe()
 
     def upload_album(
         self,
@@ -579,11 +604,21 @@ class TelegramClient:
                 req, self.config.timing.upload_timeout_s, method="sendMediaGroup"
             )
 
-        res = _send()
-        res = self._maybe_retry_transient("sendMediaGroup", res, _send)
-        res = self._record_error_outcome("sendMediaGroup", res)
-        self._after("sendMediaGroup", all_fields, res, no_log=no_log)
-        return res
+        gate_error = self._check_breaker_gate("sendMediaGroup")
+        if gate_error is not None:
+            return gate_error
+
+        recorded = False
+        try:
+            res = _send()
+            res = self._maybe_retry_transient("sendMediaGroup", res, _send)
+            res = self._record_error_outcome("sendMediaGroup", res)
+            recorded = True
+            self._after("sendMediaGroup", all_fields, res, no_log=no_log)
+            return res
+        finally:
+            if not recorded:
+                self.breaker.release_probe()
 
     def download_file(self, file_id: str, out_path: Path) -> ApiResponse:
         res = self.call("getFile", {"file_id": file_id}, no_log=True)

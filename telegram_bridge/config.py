@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
 
-from telegram_bridge.errors import SecurityError
+from telegram_bridge.errors import SecurityError, ValidationError
 from telegram_bridge.models import UserSettings
 from telegram_bridge.tz import validate_timezone
 
@@ -19,7 +19,7 @@ from telegram_bridge.tz import validate_timezone
 DEFAULT_OWNER_ID: int = 0
 DEFAULT_BOT_USERNAME: str = "<YOUR_BOT>"
 DEFAULT_BOT_ID: int = 0
-DEFAULT_TIMEZONE: str = "UTC"
+DEFAULT_TIMEZONE: str = ""
 DEFAULT_API_HOST: str = "api.telegram.org"
 DEFAULT_CREDENTIAL_ID: str = "custom.telegram-bot"
 DEFAULT_STATE_DIR: str = "~/hooks/state/telegram"
@@ -170,6 +170,15 @@ class BridgePaths:
     def inbox_lock(self) -> Path:
         # Shared lock name with hooks/telegram-inbox.sh
         return self.state_dir / "inbox.lock"
+
+    @property
+    def drain_lock(self) -> Path:
+        # Shared lock name with hooks/telegram-inbox.sh and heartbeat probe drain
+        return self.state_dir / "drain.lock"
+
+    @property
+    def inbox_overflow(self) -> Path:
+        return self.state_dir / "inbox.overflow.jsonl"
 
     @property
     def inbox_archive(self) -> Path:
@@ -347,6 +356,18 @@ class BridgeConfig:
         name = self.bot_username.strip()
         return bool(name) and not name.startswith("<") and not name.endswith(">")
 
+    @property
+    def is_timezone_configured(self) -> bool:
+        """Return True only when timezone is explicitly configured with a valid IANA name."""
+        name = self.timezone.strip()
+        if not name or (name.startswith("<") and name.endswith(">")):
+            return False
+        try:
+            validate_timezone(name)
+        except ValidationError:
+            return False
+        return True
+
     def validate_runtime(self) -> None:
         """Fail closed if required owner/bot identity or timezone is unset or invalid."""
         if not self.is_owner_configured:
@@ -358,6 +379,11 @@ class BridgeConfig:
             raise SecurityError(
                 "TG_BOT_USERNAME / config.local.json bot_username is not configured "
                 "(replace <YOUR_BOT> placeholder before starting)."
+            )
+        if not self.timezone.strip():
+            raise ValidationError(
+                "TG_TIMEZONE / config.local.json timezone is not configured "
+                "(must be a valid IANA timezone such as Asia/Tehran or UTC; refusing to start)."
             )
         validate_timezone(self.timezone)
 

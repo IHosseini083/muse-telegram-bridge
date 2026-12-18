@@ -29,9 +29,14 @@ from telegram_bridge.config import (
     BridgePaths,
     task_key,
 )
-from telegram_bridge.errors import ErrorClass
+from telegram_bridge.errors import ErrorClass, FutureSchemaError
 from telegram_bridge.logging_utils import get_logger, log_event
-from telegram_bridge.state.locking import ensure_private_dir, file_lock, set_private_mode
+from telegram_bridge.state.locking import (
+    ensure_private_dir,
+    file_lock,
+    set_private_mode,
+    try_file_lock,
+)
 from telegram_bridge.tz import validate_timezone
 
 T = TypeVar("T")
@@ -135,7 +140,21 @@ class StateStore:
         ):
             version = int(raw[_SCHEMA_KEY])
             payload = raw[_DATA_KEY]
-            if version < 0 or version > STATE_SCHEMA_VERSION:
+            if version > STATE_SCHEMA_VERSION:
+                log_event(
+                    _LOGGER,
+                    logging.ERROR,
+                    "state_future_schema",
+                    path=path.name,
+                    schema_version=version,
+                    supported_version=STATE_SCHEMA_VERSION,
+                    error_class=ErrorClass.STATE_CORRUPTION.value,
+                )
+                raise FutureSchemaError(
+                    f"State file {path.name} uses schema v{version} "
+                    f"(supported <= v{STATE_SCHEMA_VERSION}); refusing to reset state."
+                )
+            if version < 0:
                 return False, None
             if version < STATE_SCHEMA_VERSION:
                 payload = migrate_state_payload(path.name, version, payload)
@@ -156,6 +175,39 @@ class StateStore:
             return False, None
         migrated = migrate_state_payload(path.name, 0, raw)
         return True, migrated
+
+    def validate_state_schemas(self) -> None:
+        """Fail closed if any persisted JSON state file uses a newer schema version."""
+        if not self.paths.state_dir.exists():
+            return
+        for path in sorted(self.paths.state_dir.glob("*.json")):
+            if ".corrupt." in path.name:
+                continue
+            try:
+                raw: Any = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError, ValueError):
+                continue
+            if (
+                isinstance(raw, dict)
+                and set(raw.keys()) == {_SCHEMA_KEY, _DATA_KEY}
+                and isinstance(raw[_SCHEMA_KEY], int)
+                and not isinstance(raw[_SCHEMA_KEY], bool)
+                and int(raw[_SCHEMA_KEY]) > STATE_SCHEMA_VERSION
+            ):
+                version = int(raw[_SCHEMA_KEY])
+                log_event(
+                    _LOGGER,
+                    logging.ERROR,
+                    "state_future_schema",
+                    path=path.name,
+                    schema_version=version,
+                    supported_version=STATE_SCHEMA_VERSION,
+                    error_class=ErrorClass.STATE_CORRUPTION.value,
+                )
+                raise FutureSchemaError(
+                    f"State file {path.name} uses schema v{version} "
+                    f"(supported <= v{STATE_SCHEMA_VERSION}); refusing to start or reset state."
+                )
 
     def _read_json_unlocked(self, path: Path, default_factory: Callable[[], T]) -> T:
         if not path.exists():
@@ -248,17 +300,81 @@ class StateStore:
                 os.fsync(handle.fileno())
             set_private_mode(path, 0o600)
 
-    def append_inbox_locked(self, records: Sequence[Mapping[str, Any]]) -> tuple[int, int]:
-        """Append inbox items under `inbox.lock` with explicit bounded-queue backpressure.
+    def overflow_count(self) -> int:
+        """Return number of queued owner items currently held in `inbox.overflow.jsonl`."""
+        if not self.paths.inbox_overflow.exists():
+            return 0
+        try:
+            with open(self.paths.inbox_overflow, encoding="utf-8", errors="replace") as handle:
+                return sum(1 for line in handle if line.strip())
+        except OSError:
+            return 0
 
-        Returns `(written_count, dropped_oldest_count)`.
+    def _promote_overflow_unlocked(self, cap: int) -> int:
+        """Caller MUST hold `inbox.lock`. Move overflow lines back into `inbox.jsonl`."""
+        if not self.paths.inbox_overflow.exists():
+            return 0
+        try:
+            overflow_lines = [
+                line
+                for line in self.paths.inbox_overflow.read_text(
+                    encoding="utf-8", errors="replace"
+                ).splitlines()
+                if line.strip()
+            ]
+        except OSError:
+            return 0
+        if not overflow_lines:
+            with contextlib.suppress(OSError):
+                self.paths.inbox_overflow.unlink()
+            return 0
+
+        existing: list[str] = []
+        if self.paths.inbox.exists():
+            with contextlib.suppress(OSError):
+                existing = [
+                    line
+                    for line in self.paths.inbox.read_text(
+                        encoding="utf-8", errors="replace"
+                    ).splitlines()
+                    if line.strip()
+                ]
+        room = max(0, cap - len(existing))
+        if room <= 0:
+            return 0
+
+        take = overflow_lines[:room]
+        rest = overflow_lines[room:]
+        with open(self.paths.inbox, "a", encoding="utf-8", newline="\n") as handle:
+            for line in take:
+                handle.write(line + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        set_private_mode(self.paths.inbox, 0o600)
+        if rest:
+            self.atomic_write_text(self.paths.inbox_overflow, "\n".join(rest) + "\n")
+        else:
+            with contextlib.suppress(OSError):
+                self.paths.inbox_overflow.unlink()
+        log_event(
+            _LOGGER,
+            logging.INFO,
+            "inbox_overflow_promoted",
+            promoted=len(take),
+            remaining=len(rest),
+        )
+        return len(take)
+
+    def append_inbox_locked(self, records: Sequence[Mapping[str, Any]]) -> tuple[int, int]:
+        """Append inbox items under `inbox.lock`, spilling excess oldest items to overflow.
+
+        Returns `(primary_written_count, spilled_to_overflow_count)`.
         """
         if not records:
             return 0, 0
         self.ensure_dir()
         cap = max(1, self.config.limits.inbox_max_items)
         new_lines = [json.dumps(dict(rec), ensure_ascii=False) for rec in records]
-        dropped = 0
         with file_lock(self._lock_for(self.paths.inbox, self.paths.inbox_lock)):
             existing: list[str] = []
             if self.paths.inbox.exists():
@@ -281,17 +397,121 @@ class StateStore:
                 return len(new_lines), 0
 
             combined = existing + new_lines
-            dropped = len(combined) - cap
+            spilled_lines = combined[:-cap]
             kept = combined[-cap:]
+            with open(self.paths.inbox_overflow, "a", encoding="utf-8", newline="\n") as ov_handle:
+                for line in spilled_lines:
+                    ov_handle.write(line + "\n")
+                ov_handle.flush()
+                os.fsync(ov_handle.fileno())
+            set_private_mode(self.paths.inbox_overflow, 0o600)
             self.atomic_write_text(self.paths.inbox, "\n".join(kept) + "\n")
             log_event(
                 _LOGGER,
                 logging.WARNING,
-                "inbox_backpressure_drop",
-                dropped=dropped,
+                "inbox_overflow_spilled",
+                spilled=len(spilled_lines),
                 cap=cap,
+                overflow_total=self.overflow_count(),
             )
-            return min(len(new_lines), cap), dropped
+            return min(len(new_lines), cap), len(spilled_lines)
+
+    def _drain_inbox_under_drain_lock(self) -> tuple[str, list[dict[str, Any]]]:
+        """Atomically drain `inbox.jsonl` into `inbox.archive.jsonl` while holding `drain.lock`."""
+        self.ensure_dir()
+        cap = max(1, self.config.limits.inbox_max_items)
+        work = self.paths.state_dir / f"inbox.processing.{os.getpid()}"
+
+        with file_lock(self._lock_for(self.paths.inbox, self.paths.inbox_lock)):
+            for orphan in sorted(self.paths.state_dir.glob("inbox.processing.*")):
+                if not orphan.is_file():
+                    continue
+                try:
+                    orphan_text = orphan.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    continue
+                if orphan_text:
+                    with open(self.paths.inbox, "a", encoding="utf-8", newline="\n") as handle:
+                        handle.write(orphan_text)
+                        if not orphan_text.endswith("\n"):
+                            handle.write("\n")
+                        handle.flush()
+                        os.fsync(handle.fileno())
+                    set_private_mode(self.paths.inbox, 0o600)
+                with contextlib.suppress(OSError):
+                    orphan.unlink()
+
+            has_primary = self.paths.inbox.exists() and self.paths.inbox.stat().st_size > 0
+            if not has_primary:
+                self._promote_overflow_unlocked(cap)
+                has_primary = self.paths.inbox.exists() and self.paths.inbox.stat().st_size > 0
+            if not has_primary:
+                return "empty", []
+            os.replace(self.paths.inbox, work)
+            set_private_mode(work, 0o600)
+
+        try:
+            raw_lines = [
+                line
+                for line in work.read_text(encoding="utf-8", errors="replace").splitlines()
+                if line.strip()
+            ]
+        except OSError:
+            with contextlib.suppress(OSError):
+                work.unlink()
+            return "empty", []
+
+        if not raw_lines:
+            with contextlib.suppress(OSError):
+                work.unlink()
+            return "empty", []
+
+        messages: list[dict[str, Any]] = []
+        for raw_line in raw_lines:
+            try:
+                parsed = json.loads(raw_line)
+            except json.JSONDecodeError:
+                parsed = None
+            if not isinstance(parsed, dict):
+                corrupt = self.paths.state_dir / f"inbox.corrupt.{int(time.time())}.{os.getpid()}"
+                os.replace(work, corrupt)
+                log_event(
+                    _LOGGER,
+                    logging.WARNING,
+                    "state_quarantined",
+                    path=work.name,
+                    reason="corrupt_jsonl",
+                    error_class=ErrorClass.STATE_CORRUPTION.value,
+                )
+                with file_lock(self._lock_for(self.paths.inbox, self.paths.inbox_lock)):
+                    self._promote_overflow_unlocked(cap)
+                return "corrupt", []
+            messages.append(parsed)
+
+        with file_lock(self._lock_for(self.paths.inbox_archive)):
+            with open(self.paths.inbox_archive, "a", encoding="utf-8", newline="\n") as arch:
+                for line in raw_lines:
+                    arch.write(line + "\n")
+                arch.flush()
+                os.fsync(arch.fileno())
+            set_private_mode(self.paths.inbox_archive, 0o600)
+        with contextlib.suppress(OSError):
+            work.unlink()
+
+        with file_lock(self._lock_for(self.paths.inbox, self.paths.inbox_lock)):
+            self._promote_overflow_unlocked(cap)
+        return "drained", messages
+
+    def drain_inbox_locked(self, *, non_blocking: bool = True) -> tuple[str, list[dict[str, Any]]]:
+        """Coordinate with `hooks/telegram-inbox.sh` via `drain.lock` and drain inbox once."""
+        self.ensure_dir()
+        if non_blocking:
+            with try_file_lock(self.paths.drain_lock) as acquired:
+                if not acquired:
+                    return "already_draining", []
+                return self._drain_inbox_under_drain_lock()
+        with file_lock(self.paths.drain_lock):
+            return self._drain_inbox_under_drain_lock()
 
     def read_jsonl(self, path: Path, limit: int | None = None) -> list[dict[str, Any]]:
         """Read valid JSON object lines from a JSONL file, skipping corrupted lines."""

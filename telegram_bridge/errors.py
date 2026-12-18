@@ -34,6 +34,10 @@ class StateError(BridgeError):
     """Raised when persistent state operations fail unrecoverably."""
 
 
+class FutureSchemaError(StateError):
+    """Raised when state on disk uses a newer schema version than this code supports."""
+
+
 class ErrorClass(StrEnum):
     """Canonical classification of all Telegram bridge failures."""
 
@@ -169,10 +173,9 @@ def compute_backoff_s(
     jitter_ratio: float = 0.2,
     rand_fn: Callable[[], float] = random.random,
 ) -> float:
-    """Compute bounded exponential backoff with jitter, honoring `retry_after` when present."""
+    """Compute bounded exponential backoff with jitter, honoring `retry_after` in full."""
     if retry_after is not None:
-        clamped = max(1.0, min(float(retry_after), max_s))
-        return clamped
+        return max(1.0, float(retry_after))
     exp = min(max_s, base_s * (2 ** max(0, attempt)))
     spread = exp * max(0.0, min(jitter_ratio, 0.5))
     delta = (rand_fn() * 2.0 - 1.0) * spread
@@ -180,7 +183,7 @@ def compute_backoff_s(
 
 
 class CircuitBreaker:
-    """Thread-safe consecutive-failure circuit breaker for transient Telegram outages."""
+    """Thread-safe 3-state (closed / open / half_open) circuit breaker for Telegram outages."""
 
     def __init__(
         self,
@@ -195,30 +198,69 @@ class CircuitBreaker:
         self._lock = threading.Lock()
         self._failures: dict[str, int] = {}
         self._open_until: dict[str, float] = {}
+        self._half_open_in_flight: dict[str, bool] = {}
+
+    def state(self, key: str = "telegram") -> str:
+        """Return current circuit state (`closed`, `open`, or `half_open`)."""
+        with self._lock:
+            if self._half_open_in_flight.get(key):
+                return "half_open"
+            until = self._open_until.get(key, 0.0)
+            if until > 0.0:
+                if self._mono() < until:
+                    return "open"
+                return "half_open"
+            return "closed"
 
     def is_open(self, key: str = "telegram") -> bool:
-        """Return True while the breaker is open and cooldown has not elapsed."""
+        """Return True while requests should be short-circuited (open cooldown or active probe)."""
         with self._lock:
+            if self._half_open_in_flight.get(key):
+                return True
             until = self._open_until.get(key, 0.0)
             return until > 0.0 and self._mono() < until
 
+    def allow_request(self, key: str = "telegram") -> bool:
+        """Return True if a request (normal or single half-open probe) is allowed right now."""
+        with self._lock:
+            if self._half_open_in_flight.get(key):
+                return False
+            until = self._open_until.get(key, 0.0)
+            if until > 0.0:
+                if self._mono() < until:
+                    return False
+                self._half_open_in_flight[key] = True
+                return True
+            return True
+
+    def release_probe(self, key: str = "telegram") -> None:
+        """Release an in-flight half-open probe slot on unexpected abort."""
+        with self._lock:
+            self._half_open_in_flight.pop(key, None)
+
     def remaining_cooldown_s(self, key: str = "telegram") -> float:
-        """Return remaining seconds until half-open probe is permitted."""
+        """Return remaining seconds until a half-open probe is permitted."""
         with self._lock:
             until = self._open_until.get(key, 0.0)
             return max(0.0, until - self._mono())
 
     def record_success(self, key: str = "telegram") -> bool:
-        """Reset failure count and close the breaker; returns True if it was previously open."""
+        """Reset failure count and close the breaker; returns True if previously open/half-open."""
         with self._lock:
-            was_open = key in self._open_until
+            was_probing = self._half_open_in_flight.pop(key, False)
+            was_tripped = (key in self._open_until) or was_probing
             self._failures.pop(key, None)
             self._open_until.pop(key, None)
-            return was_open
+            return was_tripped
 
     def record_failure(self, key: str = "telegram") -> bool:
-        """Increment failure counter; returns True if this failure opened the circuit."""
+        """Increment failures or reopen from half-open; returns True if circuit opened/reopened."""
         with self._lock:
+            was_probing = self._half_open_in_flight.pop(key, False)
+            if was_probing or key in self._open_until:
+                self._failures[key] = self._failure_threshold
+                self._open_until[key] = self._mono() + self._cooldown_s
+                return True
             count = self._failures.get(key, 0) + 1
             self._failures[key] = count
             if count >= self._failure_threshold:
