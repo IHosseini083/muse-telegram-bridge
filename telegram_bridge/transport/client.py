@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import importlib
 import json
+import logging
 import os
 import re
 import secrets
@@ -21,29 +22,40 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
 from typing import Any
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from telegram_bridge.config import (
     DEFAULT_CONNECTOR_BIN_DIR,
     SEND_METHODS,
     BridgeConfig,
 )
-from telegram_bridge.errors import SecurityError, TransportError, ValidationError
-from telegram_bridge.logging_utils import scrub_secrets
+from telegram_bridge.errors import (
+    ERROR_POLICIES,
+    CircuitBreaker,
+    ErrorClass,
+    SecurityError,
+    TransportError,
+    ValidationError,
+    classify_api_error,
+    classify_exception,
+    compute_backoff_s,
+)
+from telegram_bridge.logging_utils import get_logger, log_event, scrub_secrets
 from telegram_bridge.presentation.html_render import strip_html
 from telegram_bridge.presentation.keyboards import strip_keyboard_styles
 from telegram_bridge.presentation.rich_render import rich_to_plain_text
 from telegram_bridge.state.locking import set_private_mode
+from telegram_bridge.state.metrics import MetricsStore
 from telegram_bridge.state.store import StateStore
 from telegram_bridge.transport.protocol import ApiResponse, CredentialProvider
+from telegram_bridge.tz import is_in_clock_window, resolve_owner_timezone
 
 _DOWNLOAD_CHUNK_SIZE = 64 * 1024
-_HHMM_RE = re.compile(r"^\d{2}:\d{2}$")
+_LOGGER = get_logger("telegram_bridge.transport")
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -76,6 +88,14 @@ class DynamicCredentialProvider:
         try:
             self._module = importlib.import_module("dynamic_credentials")
         except Exception as exc:
+            log_event(
+                _LOGGER,
+                logging.ERROR,
+                "api_error",
+                method="dynamic_credentials",
+                error_class=ErrorClass.AUTH.value,
+                error=str(exc),
+            )
             raise TransportError(f"dynamic_credentials unavailable: {exc}") from exc
         return self._module
 
@@ -92,7 +112,11 @@ class DynamicCredentialProvider:
         data = mod.read_json_response(response)
         if isinstance(data, dict):
             return data
-        return {"ok": False, "description": "non-object JSON response from Telegram"}
+        return {
+            "ok": False,
+            "error_class": ErrorClass.MALFORMED_UPDATE.value,
+            "description": "non-object JSON response from Telegram",
+        }
 
 
 def is_quiet_time(
@@ -106,24 +130,9 @@ def is_quiet_time(
         return False
     quiet_from = str(settings.get("quiet_from") or "")
     quiet_to = str(settings.get("quiet_to") or "")
-    if not (_HHMM_RE.match(quiet_from) and _HHMM_RE.match(quiet_to)):
-        return False
-    if quiet_from == quiet_to:
-        # Equal bounds mean an empty window rather than 24-hour mute.
-        return False
-    tz_name = str(settings.get("timezone") or default_tz)
-    try:
-        tz = ZoneInfo(tz_name)
-    except ZoneInfoNotFoundError:
-        try:
-            tz = ZoneInfo(default_tz)
-        except ZoneInfoNotFoundError:
-            return False
+    tz, _tz_name, _err = resolve_owner_timezone(settings, default_tz)
     current = now_dt.astimezone(tz) if now_dt is not None else datetime.now(tz)
-    now_hhmm = current.strftime("%H:%M")
-    if quiet_from < quiet_to:
-        return quiet_from <= now_hhmm < quiet_to
-    return now_hhmm >= quiet_from or now_hhmm < quiet_to
+    return is_in_clock_window(current, quiet_from, quiet_to)
 
 
 def sanitize_upload_filename(raw_name: str, fallback: str = "file.bin") -> str:
@@ -146,7 +155,7 @@ def validate_telegram_file_path(file_path: str) -> str:
 
 
 class TelegramClient:
-    """Production Telegram Bot API transport with firewall, retries, and state logging."""
+    """Production Telegram Bot API transport with firewall, retries, circuit breaker, and logs."""
 
     def __init__(
         self,
@@ -155,12 +164,16 @@ class TelegramClient:
         credentials: CredentialProvider | None = None,
         *,
         sleep_fn: Any = time.sleep,
+        metrics: MetricsStore | None = None,
+        breaker: CircuitBreaker | None = None,
     ) -> None:
         self.config = config
         self.store = store
         self.credentials: CredentialProvider = credentials or DynamicCredentialProvider()
         self._sleep = sleep_fn
         self._opener = urllib.request.build_opener(_NoRedirectHandler())
+        self.metrics = metrics
+        self.breaker = breaker or CircuitBreaker()
 
     def _build_url(self, method_or_path: str, *, is_file: bool = False) -> str:
         # CRITICAL: Surrogate MUST be interpolated unescaped (encoding ':' causes 404).
@@ -188,14 +201,63 @@ class TelegramClient:
     def _check_chat_guard(self, payload: Mapping[str, Any]) -> ApiResponse | None:
         for key in ("chat_id", "from_chat_id"):
             if key in payload and not self.store.is_chat_allowed(payload[key]):
-                return {"ok": False, "description": f"{key} not allowed (owner-only bridge)"}
+                return {
+                    "ok": False,
+                    "error_class": ErrorClass.FORBIDDEN.value,
+                    "description": f"{key} not allowed (owner-only bridge)",
+                }
         return None
+
+    def _record_error_outcome(self, method: str, res: ApiResponse) -> ApiResponse:
+        if res.get("ok"):
+            if self.breaker.record_success():
+                log_event(_LOGGER, logging.INFO, "circuit_closed", method=method)
+            return res
+
+        err_class = classify_api_error(res)
+        enriched: ApiResponse = {**res, "error_class": err_class.value}
+        if self.metrics is not None:
+            self.metrics.inc_labeled("api_errors", err_class.value)
+        policy = ERROR_POLICIES[err_class]
+        if policy.circuit_break and method != "getUpdates" and self.breaker.record_failure():
+            log_event(
+                _LOGGER,
+                logging.WARNING,
+                "circuit_open",
+                method=method,
+                error_class=err_class.value,
+                cooldown_s=round(self.breaker.remaining_cooldown_s(), 1),
+            )
+        log_event(
+            _LOGGER,
+            logging.WARNING,
+            "api_error",
+            method=method,
+            error_class=err_class.value,
+            error_code=enriched.get("error_code"),
+            description=str(enriched.get("description") or "")[:200],
+        )
+        return enriched
 
     def _raw_json_call(self, method: str, payload: Mapping[str, Any], timeout: int) -> ApiResponse:
         try:
             url = self._build_url(method)
         except Exception as exc:
-            return {"ok": False, "description": scrub_secrets(f"{type(exc).__name__}: {exc}")}
+            err_class = classify_exception(exc)
+            log_event(
+                _LOGGER,
+                logging.ERROR,
+                "api_error",
+                method=method,
+                error_class=err_class.value,
+                error=str(exc),
+                exc_info=True,
+            )
+            return {
+                "ok": False,
+                "error_class": err_class.value,
+                "description": scrub_secrets(f"{type(exc).__name__}: {exc}"),
+            }
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         req = self._make_https_request(
             url,
@@ -203,9 +265,11 @@ class TelegramClient:
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        return self._execute_json_request(req, timeout)
+        return self._execute_json_request(req, timeout, method=method)
 
-    def _execute_json_request(self, req: urllib.request.Request, timeout: int) -> ApiResponse:
+    def _execute_json_request(
+        self, req: urllib.request.Request, timeout: int, *, method: str = "request"
+    ) -> ApiResponse:
         try:
             with self._opener.open(req, timeout=timeout) as response:
                 return self.credentials.read_json_response(response)
@@ -216,33 +280,73 @@ class TelegramClient:
                 if isinstance(parsed, dict):
                     if "description" in parsed and isinstance(parsed["description"], str):
                         parsed["description"] = scrub_secrets(parsed["description"])
+                    parsed.setdefault("error_code", exc.code)
+                    parsed["error_class"] = classify_api_error(parsed).value
                     return parsed
             except (OSError, json.JSONDecodeError, ValueError):
                 pass
+            err_class = classify_api_error({"error_code": exc.code, "description": str(exc.reason)})
             return {
                 "ok": False,
                 "error_code": exc.code,
+                "error_class": err_class.value,
                 "description": scrub_secrets(f"HTTP {exc.code}: {exc.reason}"),
             }
         except Exception as exc:
-            return {"ok": False, "description": scrub_secrets(f"{type(exc).__name__}: {exc}")}
+            err_class = classify_exception(exc)
+            log_event(
+                _LOGGER,
+                logging.WARNING,
+                "api_error",
+                method=method,
+                error_class=err_class.value,
+                error=str(exc),
+                exc_info=True,
+            )
+            return {
+                "ok": False,
+                "error_class": err_class.value,
+                "description": scrub_secrets(f"{type(exc).__name__}: {exc}"),
+            }
 
-    def _maybe_retry_429(
+    def _maybe_retry_transient(
         self,
+        method: str,
         res: ApiResponse,
-        retry_call: Any,
+        retry_call: Callable[[], ApiResponse],
     ) -> ApiResponse:
         if not self.config.cli_mode or res.get("ok"):
             return res
-        for _ in range(self.config.timing.retry_429_max_attempts):
+        for attempt in range(self.config.timing.retry_429_max_attempts):
+            err_class = classify_api_error(res)
+            policy = ERROR_POLICIES[err_class]
+            if not policy.retryable:
+                break
             params = res.get("parameters")
-            retry_after = params.get("retry_after") if isinstance(params, dict) else None
-            if retry_after is None:
+            retry_after_raw = params.get("retry_after") if isinstance(params, dict) else None
+            retry_after: float | None = None
+            if retry_after_raw is not None:
+                try:
+                    retry_after = float(retry_after_raw)
+                except (TypeError, ValueError):
+                    retry_after = None
+            elif err_class == ErrorClass.RATE_LIMIT:
                 break
-            try:
-                delay = max(1, min(int(retry_after), self.config.timing.retry_429_cap_s))
-            except (TypeError, ValueError):
-                break
+            delay = compute_backoff_s(
+                attempt,
+                policy.backoff_base_s,
+                float(self.config.timing.retry_429_cap_s),
+                retry_after=retry_after,
+            )
+            log_event(
+                _LOGGER,
+                logging.INFO,
+                "api_retry",
+                method=method,
+                attempt=attempt + 1,
+                delay_s=round(delay, 2),
+                error_class=err_class.value,
+            )
             self._sleep(delay)
             res = retry_call()
             if res.get("ok"):
@@ -272,12 +376,29 @@ class TelegramClient:
         if guard_error is not None:
             return guard_error
 
+        if method != "getUpdates" and self.breaker.is_open():
+            rem = round(self.breaker.remaining_cooldown_s(), 1)
+            log_event(
+                _LOGGER,
+                logging.WARNING,
+                "api_error",
+                method=method,
+                error_class=ErrorClass.TELEGRAM_5XX.value,
+                circuit_open=True,
+                remaining_s=rem,
+            )
+            return {
+                "ok": False,
+                "error_class": ErrorClass.TELEGRAM_5XX.value,
+                "description": f"Telegram circuit breaker open ({rem}s remaining)",
+            }
+
         self._apply_quiet_hours(method, body)
         effective_timeout = timeout if timeout is not None else self.config.timing.http_timeout_s
 
         res = self._raw_json_call(method, body, effective_timeout)
-        res = self._maybe_retry_429(
-            res, lambda: self._raw_json_call(method, body, effective_timeout)
+        res = self._maybe_retry_transient(
+            method, res, lambda: self._raw_json_call(method, body, effective_timeout)
         )
 
         # Graceful degradation for (may vary) inline button `style` / `icon_custom_emoji_id`.
@@ -289,6 +410,7 @@ class TelegramClient:
             body["reply_markup"] = strip_keyboard_styles(body["reply_markup"])
             res = self._raw_json_call(method, body, effective_timeout)
 
+        res = self._record_error_outcome(method, res)
         self._after(method, body, res, no_log=no_log)
         return res
 
@@ -303,14 +425,26 @@ class TelegramClient:
         no_log: bool = False,
     ) -> ApiResponse:
         if not self.store.is_chat_allowed(chat_id):
-            return {"ok": False, "description": "chat_id not allowed (owner-only bridge)"}
+            return {
+                "ok": False,
+                "error_class": ErrorClass.FORBIDDEN.value,
+                "description": "chat_id not allowed (owner-only bridge)",
+            }
         try:
             self._validate_upload_size(file_path)
             raw_bytes = file_path.read_bytes()
         except ValidationError as exc:
-            return {"ok": False, "description": str(exc)}
+            return {
+                "ok": False,
+                "error_class": ErrorClass.USER_INPUT.value,
+                "description": str(exc),
+            }
         except OSError as exc:
-            return {"ok": False, "description": f"cannot read file: {exc}"}
+            return {
+                "ok": False,
+                "error_class": ErrorClass.USER_INPUT.value,
+                "description": f"cannot read file: {exc}",
+            }
 
         all_fields: dict[str, Any] = dict(fields or {})
         all_fields["chat_id"] = chat_id
@@ -323,17 +457,34 @@ class TelegramClient:
             try:
                 url = self._build_url(method)
             except Exception as exc:
-                return {"ok": False, "description": scrub_secrets(f"{type(exc).__name__}: {exc}")}
+                err_class = classify_exception(exc)
+                log_event(
+                    _LOGGER,
+                    logging.ERROR,
+                    "api_error",
+                    method=method,
+                    error_class=err_class.value,
+                    error=str(exc),
+                    exc_info=True,
+                )
+                return {
+                    "ok": False,
+                    "error_class": err_class.value,
+                    "description": scrub_secrets(f"{type(exc).__name__}: {exc}"),
+                }
             req = self._make_https_request(
                 url,
                 data=body,
                 headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
                 method="POST",
             )
-            return self._execute_json_request(req, self.config.timing.upload_timeout_s)
+            return self._execute_json_request(
+                req, self.config.timing.upload_timeout_s, method=method
+            )
 
         res = _send()
-        res = self._maybe_retry_429(res, _send)
+        res = self._maybe_retry_transient(method, res, _send)
+        res = self._record_error_outcome(method, res)
         self._after(method, all_fields, res, no_log=no_log)
         return res
 
@@ -347,12 +498,21 @@ class TelegramClient:
         no_log: bool = False,
     ) -> ApiResponse:
         if not self.store.is_chat_allowed(chat_id):
-            return {"ok": False, "description": "chat_id not allowed (owner-only bridge)"}
+            return {
+                "ok": False,
+                "error_class": ErrorClass.FORBIDDEN.value,
+                "description": "chat_id not allowed (owner-only bridge)",
+            }
         if not file_paths:
-            return {"ok": False, "description": "album requires at least one file"}
+            return {
+                "ok": False,
+                "error_class": ErrorClass.USER_INPUT.value,
+                "description": "album requires at least one file",
+            }
         if len(file_paths) > self.config.limits.album_max_items:
             return {
                 "ok": False,
+                "error_class": ErrorClass.USER_INPUT.value,
                 "description": f"album exceeds max {self.config.limits.album_max_items} items",
             }
 
@@ -365,14 +525,23 @@ class TelegramClient:
                 if total_bytes > self.config.limits.upload_max_bytes:
                     return {
                         "ok": False,
+                        "error_class": ErrorClass.USER_INPUT.value,
                         "description": "album total size exceeds 50 MB upload limit",
                     }
                 safe = sanitize_upload_filename(fpath.name)
                 files_payload.append((f"f{idx}", safe, fpath.read_bytes()))
             except ValidationError as exc:
-                return {"ok": False, "description": str(exc)}
+                return {
+                    "ok": False,
+                    "error_class": ErrorClass.USER_INPUT.value,
+                    "description": str(exc),
+                }
             except OSError as exc:
-                return {"ok": False, "description": f"cannot read file: {exc}"}
+                return {
+                    "ok": False,
+                    "error_class": ErrorClass.USER_INPUT.value,
+                    "description": f"cannot read file: {exc}",
+                }
 
         all_fields: dict[str, Any] = dict(extra_fields or {})
         all_fields["chat_id"] = chat_id
@@ -385,17 +554,34 @@ class TelegramClient:
             try:
                 url = self._build_url("sendMediaGroup")
             except Exception as exc:
-                return {"ok": False, "description": scrub_secrets(f"{type(exc).__name__}: {exc}")}
+                err_class = classify_exception(exc)
+                log_event(
+                    _LOGGER,
+                    logging.ERROR,
+                    "api_error",
+                    method="sendMediaGroup",
+                    error_class=err_class.value,
+                    error=str(exc),
+                    exc_info=True,
+                )
+                return {
+                    "ok": False,
+                    "error_class": err_class.value,
+                    "description": scrub_secrets(f"{type(exc).__name__}: {exc}"),
+                }
             req = self._make_https_request(
                 url,
                 data=body,
                 headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
                 method="POST",
             )
-            return self._execute_json_request(req, self.config.timing.upload_timeout_s)
+            return self._execute_json_request(
+                req, self.config.timing.upload_timeout_s, method="sendMediaGroup"
+            )
 
         res = _send()
-        res = self._maybe_retry_429(res, _send)
+        res = self._maybe_retry_transient("sendMediaGroup", res, _send)
+        res = self._record_error_outcome("sendMediaGroup", res)
         self._after("sendMediaGroup", all_fields, res, no_log=no_log)
         return res
 
@@ -405,15 +591,37 @@ class TelegramClient:
             return res
         result = res.get("result")
         if not isinstance(result, dict) or not isinstance(result.get("file_path"), str):
-            return {"ok": False, "description": "getFile returned no file_path"}
+            return {
+                "ok": False,
+                "error_class": ErrorClass.MALFORMED_UPDATE.value,
+                "description": "getFile returned no file_path",
+            }
         file_size = result.get("file_size")
         if isinstance(file_size, int) and file_size > self.config.limits.download_max_bytes:
-            return {"ok": False, "description": "file exceeds 20 MB Telegram download limit"}
+            return {
+                "ok": False,
+                "error_class": ErrorClass.USER_INPUT.value,
+                "description": "file exceeds 20 MB Telegram download limit",
+            }
         try:
             remote_path = validate_telegram_file_path(result["file_path"])
             url = self._build_url(remote_path, is_file=True)
         except Exception as exc:
-            return {"ok": False, "description": scrub_secrets(f"{type(exc).__name__}: {exc}")}
+            err_class = classify_exception(exc)
+            log_event(
+                _LOGGER,
+                logging.WARNING,
+                "api_error",
+                method="download_file",
+                error_class=err_class.value,
+                error=str(exc),
+                exc_info=True,
+            )
+            return {
+                "ok": False,
+                "error_class": err_class.value,
+                "description": scrub_secrets(f"{type(exc).__name__}: {exc}"),
+            }
 
         out_path.parent.mkdir(parents=True, exist_ok=True)
         tmp = Path(f"{out_path}.tmp.{os.getpid()}.{threading.get_ident()}")
@@ -440,7 +648,21 @@ class TelegramClient:
             with suppress(OSError):
                 if tmp.exists():
                     tmp.unlink()
-            return {"ok": False, "description": scrub_secrets(f"{type(exc).__name__}: {exc}")}
+            err_class = classify_exception(exc)
+            log_event(
+                _LOGGER,
+                logging.WARNING,
+                "api_error",
+                method="download_file",
+                error_class=err_class.value,
+                error=str(exc),
+                exc_info=True,
+            )
+            return {
+                "ok": False,
+                "error_class": err_class.value,
+                "description": scrub_secrets(f"{type(exc).__name__}: {exc}"),
+            }
 
     def _validate_upload_size(self, file_path: Path) -> int:
         if not file_path.is_file():

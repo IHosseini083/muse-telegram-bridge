@@ -9,12 +9,13 @@ import uuid
 from collections.abc import Callable
 from datetime import datetime, timedelta
 from typing import Any
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from telegram_bridge.config import DEFAULT_TIMEZONE, BridgeConfig
+from telegram_bridge.models import ReminderRecord
 from telegram_bridge.presentation.i18n import t
 from telegram_bridge.state.store import StateStore
 from telegram_bridge.transport.protocol import ApiResponse
+from telegram_bridge.tz import resolve_owner_timezone, validate_timezone
 
 FA_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
 
@@ -52,10 +53,7 @@ def parse_when(
         return None, text
     norm = raw.translate(FA_DIGITS)
     base_ts = now_ts if now_ts is not None else time.time()
-    try:
-        zone = ZoneInfo(tz)
-    except ZoneInfoNotFoundError:
-        zone = ZoneInfo("UTC")
+    zone = validate_timezone(tz)
     now_dt = datetime.fromtimestamp(base_ts, zone)
 
     match = _REL_MIN_RE.match(norm)
@@ -123,18 +121,42 @@ class ReminderService:
         self.config = config
         self.store = store
 
-    def add(self, ts: float, text: str, reply_to: int | None = None) -> dict[str, Any]:
-        """Persist a new reminder with a collision-free ID."""
+    def add(
+        self,
+        ts: float,
+        text: str,
+        reply_to: int | None = None,
+        *,
+        created_tz: str | None = None,
+    ) -> dict[str, Any]:
+        """Persist a new reminder with a collision-free ID and creator timezone."""
         rid = uuid.uuid4().hex[:10]
-        rec: dict[str, Any] = {
+        if created_tz:
+            validate_timezone(created_tz)
+            tz_name = created_tz.strip()
+        else:
+            _, tz_name, _ = resolve_owner_timezone(self.store.get_settings(), self.config.timezone)
+        rec: ReminderRecord = {
             "id": rid,
             "ts": float(ts),
             "text": text,
             "reply_to": reply_to,
             "done": False,
+            "created_tz": tz_name,
         }
-        self.store.update_dict(self.store.paths.reminders, lambda cur: {**cur, rid: rec})
-        return rec
+        out = dict(rec)
+        self.store.update_dict(self.store.paths.reminders, lambda cur: {**cur, rid: out})
+        return out
+
+    def has_imminent(self, now: float | None = None, within_s: float = 3600.0) -> bool:
+        """Return True if any active reminder is due within `within_s` seconds."""
+        current = time.time() if now is None else float(now)
+        horizon = current + max(0.0, float(within_s))
+        for rec in self.list_pending():
+            ts = rec.get("ts")
+            if isinstance(ts, (int, float)) and not rec.get("delivered") and float(ts) <= horizon:
+                return True
+        return False
 
     def list_pending(self) -> list[dict[str, Any]]:
         """Return active (not done) reminders sorted by scheduled timestamp."""

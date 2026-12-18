@@ -11,6 +11,7 @@ Display-layer only:
 from __future__ import annotations
 
 import hashlib
+import logging
 import time
 from collections.abc import Callable, Mapping
 from typing import Any
@@ -22,10 +23,14 @@ from telegram_bridge.config import (
     task_key,
 )
 from telegram_bridge.domain.security import SecretGuard
+from telegram_bridge.errors import classify_exception
+from telegram_bridge.logging_utils import get_logger, log_event, scrub_secrets
 from telegram_bridge.presentation.html_render import strip_html
 from telegram_bridge.presentation.rich_render import rich_to_plain_text
 from telegram_bridge.state.store import StateStore
 from telegram_bridge.transport.protocol import ApiResponse, TelegramTransport
+
+_LOGGER = get_logger("telegram_bridge.streaming")
 
 MAX_DRAFT_ID: int = 2_147_483_647  # 2^31 - 1 (signed 32-bit positive integer ceiling)
 
@@ -187,7 +192,21 @@ class DraftStreamer:
         try:
             res = self.transport.call("sendRichMessageDraft", payload, no_log=True)
         except Exception as exc:
-            return False, {"ok": False, "description": f"{type(exc).__name__}: {exc}"}
+            err_class = classify_exception(exc)
+            log_event(
+                _LOGGER,
+                logging.WARNING,
+                "api_error",
+                method="sendRichMessageDraft",
+                error_class=err_class.value,
+                error=str(exc),
+                exc_info=True,
+            )
+            return False, {
+                "ok": False,
+                "error_class": err_class.value,
+                "description": scrub_secrets(f"{type(exc).__name__}: {exc}"),
+            }
 
         if not res.get("ok"):
             params = res.get("parameters")
@@ -241,7 +260,21 @@ class DraftStreamer:
                 payload["text"] = strip_html(text)
                 res = self.transport.call("sendMessageDraft", payload, no_log=True)
         except Exception as exc:
-            return False, {"ok": False, "description": f"{type(exc).__name__}: {exc}"}
+            err_class = classify_exception(exc)
+            log_event(
+                _LOGGER,
+                logging.WARNING,
+                "api_error",
+                method="sendMessageDraft",
+                error_class=err_class.value,
+                error=str(exc),
+                exc_info=True,
+            )
+            return False, {
+                "ok": False,
+                "error_class": err_class.value,
+                "description": scrub_secrets(f"{type(exc).__name__}: {exc}"),
+            }
 
         if not res.get("ok"):
             params = res.get("parameters")

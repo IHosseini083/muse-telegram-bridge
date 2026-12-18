@@ -25,7 +25,7 @@ class ApprovalService:
         return isinstance(expires, (int, float)) and float(expires) > current_ts
 
     def list_grants(self, now: float | None = None) -> dict[str, float]:
-        """Return active (unexpired) session grants as {category: expires_ts}."""
+        """Return active (unexpired) session grants as `{category: expires_ts}`."""
         current_ts = now if now is not None else time.time()
         grants = self.store.read_dict(self.store.paths.grants)
         return {
@@ -53,6 +53,17 @@ class ApprovalService:
     def clear_grants(self) -> None:
         """Revoke all session grants (invoked on /new)."""
         self.store.update_dict(self.store.paths.grants, lambda _cur: {})
+
+    def has_pending_unexpired(self, now: float | None = None) -> bool:
+        """Return True if any approval card is currently unexpired and awaiting decision."""
+        current_ts = now if now is not None else time.time()
+        approvals = self.store.read_dict(self.store.paths.approvals)
+        return any(
+            isinstance(rec, dict)
+            and isinstance(rec.get("expires"), (int, float))
+            and float(rec["expires"]) > current_ts
+            for rec in approvals.values()
+        )
 
     def create(
         self,
