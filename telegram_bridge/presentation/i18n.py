@@ -93,6 +93,18 @@ FA_CATALOG: dict[str, str] = {
     ),
     "cmd.unknown": f"دستور ناشناخته است. {LRI}/help{PDI} را بزن.",
     "cmd.new.done": "🆕 گفت‌وگوی تازه شروع شد.",
+    "cmd.new.done_topic": "🆕 گفت‌وگوی تازه در موضوع «{name}» شروع شد.",
+    "cmd.new.topic_failed": "⚠️ ساخت موضوع تازه انجام نشد؛ گفت‌وگو در همین چت ادامه می‌یابد.",
+    "cmd.new.topic_rate_limited": (
+        f"⚠️ تلگرام محدودیت سرعت اعمال کرد ({LRI}{{seconds}}s{PDI})؛ گفت‌وگو در همین چت ادامه می‌یابد."
+    ),
+    "dead_letter.alert": (
+        "⚠️ <b>یک پیام کنار گذاشته شد</b>\n"
+        "پردازش پیام (شناسه {update_id}) پس از {attempts} تلاش ناموفق بود "
+        "و کنار گذاشته شد تا صف متوقف نشود.\n"
+        "محل ذخیره: <code>{path}</code>\n"
+        "بررسی و بازپخش پس از رفع خطا: <code>{cmd}</code>"
+    ),
     "cmd.retry.empty": "چیزی برای تلاش دوباره نیست.",
     # Status, unified panel, diagnostics, doctor & heartbeat
     "verdict.normal": "🟢 همه چیز عادی و فعال است.",
@@ -148,13 +160,13 @@ FA_CATALOG: dict[str, str] = {
         "آپتایم شنونده: {uptime} دقیقه · {pid}\n"
         "ضربان حلقه: {loop_age} ثانیه پیش · ضربان شنونده: {hb_age} ثانیه پیش\n"
         "صف ورودی: {inbox_n} · سرریز صف: {overflow_n}\n"
-        "کارهای فعال: {pending_n} · قرنطینه: {quarantine_n}\n"
+        "کارهای فعال: {pending_n} · قرنطینه: {quarantine_n} · کنارگذاشته: {dead_letter_n}\n"
         "غریبه‌های ردشده (۲۴ ساعت): {dropped_n}\n"
         "آمار محلی: {metrics_summary}\n"
         "آخرین خطا: {last_error}"
     ),
     "diag.btn.refresh": "🔄 تازه‌سازی",
-    "diag.btn.bundle": "📦 خروجی عیب‌یابی",
+    "diag.btn.bundle": "📦 بسته عیب‌یابی",
     "diag.bundle.sent": "📦 بسته عیب‌یابی بدون رمز و بدون متن پیام‌ها ارسال شد.",
     "diag.fault.healthy": "سالم (عملکرد عادی)",
     "diag.fault.vm_sleep": "خواب ماشین مجازی Muse",
@@ -175,8 +187,13 @@ FA_CATALOG: dict[str, str] = {
     "doctor.fix.consumer": f"یک پروسه {LRI}listener.py{PDI} فعال بدون خطای {LRI}409{PDI} اجرا کن.",
     "doctor.chk.settings": "تنظیمات و بازه ساعات",
     "doctor.fix.settings": "ساعات سکوت و آستانه‌های تنظیمات را بررسی کن.",
-    "doctor.chk.state": "سلامت فایل‌های وضعیت ({quarantine_n} قرنطینه، {overflow_n} سرریز صف)",
-    "doctor.fix.state": "فایل‌های خراب قرنطینه‌شده را بررسی و پاک‌سازی کن.",
+    "doctor.chk.state": (
+        "سلامت فایل‌های وضعیت ({quarantine_n} قرنطینه، {overflow_n} سرریز صف، "
+        "{dead_letter_n} کنارگذاشته)"
+    ),
+    "doctor.fix.state": (
+        f"فایل‌های خراب قرنطینه‌شده یا صف کنارگذاشته ({LRI}dead-letter-list{PDI}) را بررسی کن."
+    ),
     "tz.current": "🕒 منطقه زمانی فعلی: {tz}\nساعت محلی: {local_time}",
     "tz.updated": "✅ منطقه زمانی به {tz} تغییر کرد (ساعت محلی: {local_time}).",
     "tz.invalid": "❌ منطقه زمانی {tz} معتبر نیست. آخرین مقدار معتبر ({current}) حفظ شد.",
@@ -275,16 +292,16 @@ FA_CATALOG: dict[str, str] = {
     "settings.language.auto": "خودکار",
     "settings.language.fa": "فارسی",
     "settings.language.en": "English",
-    "settings.actions": "{on} دکمه‌های پاسخ",
+    "settings.actions": "{on} دکمه‌ها",
     "settings.suggest": "{on} پیشنهادها",
-    "settings.effects": "{on} افکت پیام",
+    "settings.effects": "{on} افکت",
     "settings.timer": "{on} ⏱ تایمر",
     "settings.stream": "{on} ⌨️ تایپ‌نما (چت خصوصی)",
     "settings.stream_locked": f"🔒 ⌨️ تایپ‌نما (قفل با {LRI}TG_NO_STREAM=1{PDI})",
     "settings.rich": "{on} 📄 پیام پیشرفته (Rich)",
     "settings.rich_locked": f"🔒 📄 پیام پیشرفته (قفل با {LRI}TG_NO_RICH=1{PDI})",
-    "settings.quiet": "{on} 🌙 سکوت شبانه",
-    "settings.anim": "{on} ایموجی متحرک",
+    "settings.quiet": "{on} 🌙 سکوت شب",
+    "settings.anim": "{on} ایموجی",
     "settings.auto_topic": "{on} 🗂 موضوع خودکار",
     "settings.close": "✔️ بستن",
     "language.title": "🌐 <b>انتخاب زبان رابط</b>\nحالت فعلی: <b>{current}</b>",
@@ -333,6 +350,7 @@ FA_CATALOG: dict[str, str] = {
     "export.speaker.assistant": "Muse",
     # Topics
     "topic.default_name": "موضوع تازه",
+    "topic.auto_name": "گفت‌وگوی تازه · {stamp}",
     "topic.created": "🗂 موضوع «{name}» ساخته شد.",
     "topic.disabled": "🗂 موضوع‌ها برای این ربات فعال نیستند (از BotFather باید فعال شوند).",
     # Saved bookmarks & prompt templates
@@ -357,7 +375,7 @@ FA_CATALOG: dict[str, str] = {
     # Photo quick menu
     "photo.menu.prompt": "📷 با این عکس چه کار کنم؟",
     "photo.menu.desc": "📝 توضیح بده",
-    "photo.menu.ocr": "🔤 متن را بخوان",
+    "photo.menu.ocr": "🔤 خواندن متن",
     "photo.menu.edit": "🎨 ویرایش کن",
     "photo.menu.like": "✨ مشابه بساز",
     "photo.menu.no": "باشه، کاری انجام نمی‌دهم.",
@@ -374,7 +392,7 @@ FA_CATALOG: dict[str, str] = {
     "reminder.late_note": " (کمی دیر شد؛ Muse خواب بود)",
     "reminder.deliver": "⏰ <b>یادآوری:</b> {text}{late}",
     "reminder.btn.done": "✅ انجام شد",
-    "reminder.btn.snooze": "⏰ ۱۰ دقیقه دیگر",
+    "reminder.btn.snooze": "⏰ +۱۰ دقیقه",
     "reminder.status.done": "✅ یادآوری انجام شد.",
     "reminder.status.close": "✅ یادآوری بسته شد.",
     "reminder.status.snz": "⏰ یادآوری ۱۰ دقیقه به تعویق افتاد.",
@@ -413,8 +431,8 @@ FA_CATALOG: dict[str, str] = {
     "file.summary_caption": "<b>{title}</b>\n<i>متن کامل در فایل پیوست است.</i>",
     "code.default_title": "کد",
     "reaction.thumbs_down": "متأسفم که خوب نبود. چه کار کنم؟",
-    "reaction.btn.regen": "🔄 دوباره تلاش کن",
-    "reaction.btn.long": "📖 بیشتر توضیح بده",
+    "reaction.btn.regen": "🔄 تلاش دوباره",
+    "reaction.btn.long": "📖 توضیح بیشتر",
     "inline.ask": "🧠 بپرس",
     "inline.tr": "🌐 ترجمه",
     "inline.rw": "✍️ بازنویسی",
@@ -457,6 +475,18 @@ EN_CATALOG: dict[str, str] = {
     ),
     "cmd.unknown": "Unknown command. Send /help to see available commands.",
     "cmd.new.done": "🆕 Started a new conversation.",
+    "cmd.new.done_topic": "🆕 Started a new conversation in topic “{name}”.",
+    "cmd.new.topic_failed": "⚠️ Could not create a new topic; continuing in this chat.",
+    "cmd.new.topic_rate_limited": (
+        "⚠️ Telegram rate-limited topic creation ({seconds}s); continuing in this chat."
+    ),
+    "dead_letter.alert": (
+        "⚠️ <b>Message set aside</b>\n"
+        "Processing update {update_id} failed after {attempts} attempts "
+        "and was set aside so the queue keeps moving.\n"
+        "Stored in: <code>{path}</code>\n"
+        "Inspect or replay after fixing the bug: <code>{cmd}</code>"
+    ),
     "cmd.retry.empty": "Nothing to retry yet.",
     # Status, unified panel, diagnostics, doctor & heartbeat
     "verdict.normal": "🟢 Operating normally.",
@@ -512,13 +542,13 @@ EN_CATALOG: dict[str, str] = {
         "Listener uptime: {uptime} min · {pid}\n"
         "Loop heartbeat: {loop_age}s ago · Listener heartbeat: {hb_age}s ago\n"
         "Inbox queue: {inbox_n} · Overflow: {overflow_n}\n"
-        "Active tasks: {pending_n} · Quarantined: {quarantine_n}\n"
+        "Active tasks: {pending_n} · Quarantined: {quarantine_n} · Dead-letter: {dead_letter_n}\n"
         "Strangers dropped (24h): {dropped_n}\n"
         "Local metrics: {metrics_summary}\n"
         "Last error: {last_error}"
     ),
     "diag.btn.refresh": "🔄 Refresh",
-    "diag.btn.bundle": "📦 Export diagnostics",
+    "diag.btn.bundle": "📦 Diag bundle",
     "diag.bundle.sent": "📦 Exported redacted diagnostics bundle (no secrets or message content).",
     "diag.fault.healthy": "Healthy (operating normally)",
     "diag.fault.vm_sleep": "Muse VM sleep",
@@ -539,8 +569,13 @@ EN_CATALOG: dict[str, str] = {
     "doctor.fix.consumer": "Ensure a single listener.py process is running with no 409 conflicts.",
     "doctor.chk.settings": "Settings & clock windows",
     "doctor.fix.settings": "Verify quiet hours and adaptive sleep thresholds.",
-    "doctor.chk.state": "State health ({quarantine_n} quarantined, {overflow_n} inbox overflow)",
-    "doctor.fix.state": "Inspect and clean up quarantined *.corrupt.* state files.",
+    "doctor.chk.state": (
+        "State health ({quarantine_n} quarantined, {overflow_n} inbox overflow, "
+        "{dead_letter_n} dead-letter)"
+    ),
+    "doctor.fix.state": (
+        "Inspect quarantined *.corrupt.* files or run dead-letter-list to review set-aside updates."
+    ),
     "tz.current": "🕒 Current timezone: {tz}\nLocal time: {local_time}",
     "tz.updated": "✅ Timezone updated to {tz} (local time: {local_time}).",
     "tz.invalid": "❌ Invalid timezone {tz}. Kept last valid value ({current}).",
@@ -641,16 +676,16 @@ EN_CATALOG: dict[str, str] = {
     "settings.language.auto": "Auto",
     "settings.language.fa": "فارسی",
     "settings.language.en": "English",
-    "settings.actions": "{on} Answer buttons",
+    "settings.actions": "{on} Buttons",
     "settings.suggest": "{on} Suggestions",
-    "settings.effects": "{on} Message effects",
+    "settings.effects": "{on} Effects",
     "settings.timer": "{on} ⏱ Timer",
     "settings.stream": "{on} ⌨️ Live streaming (private)",
     "settings.stream_locked": "🔒 ⌨️ Live streaming (TG_NO_STREAM=1)",
     "settings.rich": "{on} 📄 Rich messages",
     "settings.rich_locked": "🔒 📄 Rich messages (TG_NO_RICH=1)",
-    "settings.quiet": "{on} 🌙 Quiet hours",
-    "settings.anim": "{on} Animated emoji",
+    "settings.quiet": "{on} 🌙 Quiet",
+    "settings.anim": "{on} Emoji",
     "settings.auto_topic": "{on} 🗂 Auto topic",
     "settings.close": "✔️ Close",
     "language.title": "🌐 <b>Select Interface Language</b>\nCurrent mode: <b>{current}</b>",
@@ -699,6 +734,7 @@ EN_CATALOG: dict[str, str] = {
     "export.speaker.assistant": "Muse",
     # Topics
     "topic.default_name": "New Topic",
+    "topic.auto_name": "New conversation · {stamp}",
     "topic.created": "🗂 Topic “{name}” created.",
     "topic.disabled": "🗂 Topics are not enabled for this bot (enable via BotFather).",
     # Saved bookmarks & prompt templates
@@ -723,7 +759,7 @@ EN_CATALOG: dict[str, str] = {
     # Photo quick menu
     "photo.menu.prompt": "📷 What should I do with this photo?",
     "photo.menu.desc": "📝 Describe",
-    "photo.menu.ocr": "🔤 Read text (OCR)",
+    "photo.menu.ocr": "🔤 Read text",
     "photo.menu.edit": "🎨 Edit",
     "photo.menu.like": "✨ Make similar",
     "photo.menu.no": "Okay, I won't touch it.",
@@ -777,7 +813,7 @@ EN_CATALOG: dict[str, str] = {
     "code.default_title": "Code",
     "reaction.thumbs_down": "Sorry that wasn't helpful. What should I do?",
     "reaction.btn.regen": "🔄 Try again",
-    "reaction.btn.long": "📖 Explain more",
+    "reaction.btn.long": "📖 More detail",
     "inline.ask": "🧠 Ask",
     "inline.tr": "🌐 Translate",
     "inline.rw": "✍️ Rewrite",

@@ -14,6 +14,7 @@ from telegram_bridge.presentation.html_render import (
     visible_len,
 )
 from telegram_bridge.presentation.keyboards import build_keyboard, strip_keyboard_styles
+from tests.conftest import BridgeEnv
 
 
 def test_utf16_surrogate_pairs_and_persian_split() -> None:
@@ -103,3 +104,122 @@ def test_keyboard_limits_and_style_stripping() -> None:
     assert "style" not in btn0_clean
     assert "icon_custom_emoji_id" not in btn0_clean
     assert btn0_clean["callback_data"] == "stop:1:2"
+
+
+def test_mobile_readable_keyboard_layouts(
+    bridge_env: BridgeEnv,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """All bot inline keyboards stay readable on narrow phone screens (max 2 per row)."""
+    from telegram_bridge.entrypoints.gateway import build_arg_parser, dispatch_cli
+    from telegram_bridge.presentation.keyboards import (
+        build_heartbeat_buttons,
+        build_menu_buttons,
+        build_panel_buttons,
+        build_settings_buttons,
+    )
+
+    owner = bridge_env.config.owner_id
+
+    for lang in ("fa", "en"):
+        menu_rows = build_menu_buttons(lang)
+        assert len(menu_rows) == 5
+        assert all(len(row) == 2 for row in menu_rows)
+
+        panel_rows = build_panel_buttons(lang)
+        assert all(len(row) <= 2 for row in panel_rows)
+
+        for enabled in (False, True):
+            for learned in (False, True):
+                hb_rows = build_heartbeat_buttons(enabled, learned, lang)
+                assert len(hb_rows[0]) == 1  # Enable/Disable toggle gets full row width
+                assert all(len(row) <= 2 for row in hb_rows)
+
+        for locked in (False, True):
+            if locked:
+                monkeypatch.setenv("TG_NO_STREAM", "1")
+                monkeypatch.setenv("TG_NO_RICH", "1")
+            else:
+                monkeypatch.delenv("TG_NO_STREAM", raising=False)
+                monkeypatch.delenv("TG_NO_RICH", raising=False)
+            settings_rows = build_settings_buttons(bridge_env.store.get_settings(), lang)
+            assert all(len(row) <= 2 for row in settings_rows)
+            stream_row = [r for r in settings_rows if any(b.get("data") == "set:stream" for b in r)]
+            rich_row = [r for r in settings_rows if any(b.get("data") == "set:rich" for b in r)]
+            assert len(stream_row[0]) == 1
+            assert len(rich_row[0]) == 1
+
+    monkeypatch.delenv("TG_NO_STREAM", raising=False)
+    monkeypatch.delenv("TG_NO_RICH", raising=False)
+
+    # /status uses 2+1 instead of cramming 3 buttons into 1 row.
+    bridge_env.transport.clear()
+    bridge_env.daemon.router.dispatch(
+        {
+            "update_id": 1,
+            "message": {
+                "message_id": 1,
+                "from": {"id": owner},
+                "chat": {"id": owner, "type": "private"},
+                "text": "/status",
+            },
+        }
+    )
+    status_kb = [p for m, p in bridge_env.transport.calls if m == "sendMessage"][-1][
+        "reply_markup"
+    ]["inline_keyboard"]
+    assert all(len(row) <= 2 for row in status_kb)
+    assert len(status_kb[0]) == 2
+    assert len(status_kb[1]) == 1
+
+    # approve card puts Once/Session on row 1 and Deny alone on row 2.
+    parser = build_arg_parser(owner)
+    bridge_env.transport.clear()
+    dispatch_cli(
+        bridge_env.gateway,
+        parser.parse_args(
+            [
+                "approve",
+                "--chat",
+                str(owner),
+                "--title",
+                "Delete",
+                "--details",
+                "old file",
+                "--plan",
+                "rm file",
+                "--category",
+                "files",
+            ]
+        ),
+    )
+    appr_kb = [p for m, p in bridge_env.transport.calls if m == "sendMessage"][-1]["reply_markup"][
+        "inline_keyboard"
+    ]
+    assert [len(r) for r in appr_kb] == [2, 1]
+
+    # send_text actions wrap to 2 per row; each suggestion gets its own row with shortened label.
+    long_q1 = "How does the dead-letter replay handle duplicate concurrent invocations safely?"
+    long_q2 = "Can you explain the private topic fallback behavior on rate limits?"
+    bridge_env.transport.clear()
+    bridge_env.gateway.send_text(
+        owner,
+        "Short reply",
+        reply_to=5,
+        actions=True,
+        suggest=[long_q1, long_q2],
+    )
+    send_kb = [p for m, p in bridge_env.transport.calls if m == "sendMessage"][-1]["reply_markup"][
+        "inline_keyboard"
+    ]
+    sug_rows = [r for r in send_kb if any(b["callback_data"].startswith("sug:") for b in r)]
+    act_rows = [r for r in send_kb if not any(b["callback_data"].startswith("sug:") for b in r)]
+    assert all(len(r) <= 2 for r in act_rows)
+    assert len(sug_rows) == 2
+    assert all(len(r) == 1 for r in sug_rows)
+    for row in sug_rows:
+        assert len(row[0]["text"]) <= 32
+        assert row[0]["text"].endswith("…")
+    stored = bridge_env.store.read_dict(bridge_env.store.paths.suggestions)
+    stored_qs = {v["q"] for v in stored.values()}
+    assert long_q1 in stored_qs and long_q2 in stored_qs

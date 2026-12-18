@@ -86,8 +86,8 @@ class StatusCommands:
             [
                 {"text": t("status.btn.refresh", lang), "data": "cmd:status"},
                 {"text": t("status.btn.diag", lang), "data": "cmd:diag"},
-                {"text": t("status.btn.panel", lang), "data": "panel:main"},
-            ]
+            ],
+            [{"text": t("status.btn.panel", lang), "data": "panel:main"}],
         ]
         if self.ctx.approvals.list_grants():
             rows.append(
@@ -303,6 +303,7 @@ class StatusCommands:
         overflow_n = self.ctx.store.overflow_count()
         pending = self.ctx.store.read_pending()
         quarantine_n = len(self.ctx.store.list_quarantined_files())
+        dead_letter_n = self.ctx.store.dead_letter_count()
         last_err = scrub_secrets(self.ctx.get_last_error() or "—")
 
         metrics_summary = "—"
@@ -330,6 +331,7 @@ class StatusCommands:
             overflow_n=overflow_n,
             pending_n=len(pending),
             quarantine_n=quarantine_n,
+            dead_letter_n=dead_letter_n,
             dropped_n=recent_dropped,
             metrics_summary=metrics_summary,
             last_error=bidi_ltr(html.escape(last_err)),
@@ -390,11 +392,18 @@ class StatusCommands:
 
         quarantined = self.ctx.store.list_quarantined_files()
         overflow_n = self.ctx.store.overflow_count()
-        state_ok = len(quarantined) == 0 and overflow_n == 0
+        dead_letter_n = self.ctx.store.dead_letter_count()
+        state_ok = len(quarantined) == 0 and overflow_n == 0 and dead_letter_n == 0
         checks.append(
             (
                 state_ok,
-                t("doctor.chk.state", lang, quarantine_n=len(quarantined), overflow_n=overflow_n),
+                t(
+                    "doctor.chk.state",
+                    lang,
+                    quarantine_n=len(quarantined),
+                    overflow_n=overflow_n,
+                    dead_letter_n=dead_letter_n,
+                ),
                 t("doctor.fix.state", lang),
             )
         )

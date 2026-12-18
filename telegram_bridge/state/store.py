@@ -30,7 +30,7 @@ from telegram_bridge.config import (
     task_key,
 )
 from telegram_bridge.errors import ErrorClass, FutureSchemaError
-from telegram_bridge.logging_utils import get_logger, log_event
+from telegram_bridge.logging_utils import get_logger, log_event, scrub_secrets, scrub_value
 from telegram_bridge.state.locking import (
     ensure_private_dir,
     file_lock,
@@ -687,6 +687,206 @@ class StateStore:
         ts = data.get(str(int(update_id)))
         return isinstance(ts, (int, float)) and (current_ts - float(ts)) < _IDEMPOTENCY_TTL_S
 
+    def read_dispatch_attempts(self) -> dict[str, Any]:
+        """Return persisted per-update dispatch failure counters."""
+        return self.read_dict(self.paths.dispatch_attempts)
+
+    def record_dispatch_failure(
+        self,
+        update_id: int,
+        error_class: str,
+        now: float | None = None,
+    ) -> int:
+        """Atomically increment the dispatch failure counter for `update_id` and return count."""
+        current_ts = now if now is not None else time.time()
+        key = str(int(update_id))
+        cap = max(50, self.config.limits.processed_updates_max)
+        new_count = [1]
+
+        def _apply(cur: dict[str, Any]) -> dict[str, Any]:
+            live: dict[str, dict[str, Any]] = {}
+            for k, v in cur.items():
+                if not isinstance(v, dict):
+                    continue
+                last_ts = v.get("last_ts")
+                if isinstance(last_ts, (int, float)) and (current_ts - float(last_ts)) < (
+                    _IDEMPOTENCY_TTL_S
+                ):
+                    live[str(k)] = dict(v)
+            existing = live.get(key)
+            prev_raw = existing.get("count") if isinstance(existing, dict) else 0
+            prev = prev_raw if isinstance(prev_raw, int) and not isinstance(prev_raw, bool) else 0
+            first_ts = (
+                float(existing["first_ts"])
+                if isinstance(existing, dict) and isinstance(existing.get("first_ts"), (int, float))
+                else current_ts
+            )
+            count = max(0, prev) + 1
+            new_count[0] = count
+            live[key] = {
+                "count": count,
+                "first_ts": first_ts,
+                "last_ts": current_ts,
+                "last_error_class": str(error_class or ErrorClass.UNKNOWN.value),
+            }
+            if len(live) > cap:
+                ordered = sorted(live.items(), key=lambda pair: float(pair[1].get("last_ts", 0.0)))
+                live = dict(ordered[-cap:])
+            return dict(live)
+
+        self.update_dict(self.paths.dispatch_attempts, _apply)
+        return new_count[0]
+
+    def clear_dispatch_attempts(self, update_id: int) -> None:
+        """Atomically clear the dispatch failure counter for `update_id` if present."""
+        key = str(int(update_id))
+
+        def _apply(cur: dict[str, Any]) -> dict[str, Any]:
+            if key not in cur:
+                return cur
+            return {k: v for k, v in cur.items() if k != key}
+
+        self.update_dict(self.paths.dispatch_attempts, _apply)
+
+    def record_dead_letter(
+        self,
+        update_id: int,
+        update: Mapping[str, Any],
+        *,
+        attempts: int,
+        error_class: str,
+        error: str,
+        now: float | None = None,
+    ) -> bool:
+        """Atomically persist a scrubbed poison update once. Returns True only on first insert."""
+        current_ts = now if now is not None else time.time()
+        key = str(int(update_id))
+        inserted = [False]
+        scrubbed_update = scrub_value(dict(update))
+        scrubbed_error = scrub_secrets(error)[:300]
+
+        def _apply(cur: dict[str, Any]) -> dict[str, Any]:
+            if key in cur and isinstance(cur[key], dict):
+                return cur
+            inserted[0] = True
+            return {
+                **cur,
+                key: {
+                    "update_id": int(update_id),
+                    "attempts": int(attempts),
+                    "error_class": str(error_class or ErrorClass.UNKNOWN.value),
+                    "error": scrubbed_error,
+                    "dead_lettered_at": current_ts,
+                    "alerted": True,
+                    "replayed": False,
+                    "replaying": False,
+                    "update": scrubbed_update,
+                },
+            }
+
+        self.update_dict(self.paths.dead_letter, _apply)
+        return inserted[0]
+
+    def is_update_dead_lettered(self, update_id: int) -> bool:
+        """Return True if `update_id` has been dead-lettered (replayed or not)."""
+        data = self.read_dict(self.paths.dead_letter)
+        return isinstance(data.get(str(int(update_id))), dict)
+
+    def dead_letter_count(self, *, include_replayed: bool = False) -> int:
+        """Return count of stored dead-lettered updates (unresolved only by default)."""
+        data = self.read_dict(self.paths.dead_letter)
+        count = 0
+        for rec in data.values():
+            if not isinstance(rec, dict):
+                continue
+            if include_replayed or not rec.get("replayed"):
+                count += 1
+        return count
+
+    def list_dead_letters(self, *, include_replayed: bool = False) -> list[dict[str, Any]]:
+        """Return content-free metadata summaries for dead-lettered updates."""
+        data = self.read_dict(self.paths.dead_letter)
+        items: list[dict[str, Any]] = []
+        for k, rec in data.items():
+            if not isinstance(rec, dict):
+                continue
+            if not include_replayed and rec.get("replayed"):
+                continue
+            raw_uid = rec.get("update_id")
+            uid_val = (
+                raw_uid
+                if isinstance(raw_uid, int) and not isinstance(raw_uid, bool)
+                else (int(k) if k.isdigit() else k)
+            )
+            items.append(
+                {
+                    "update_id": uid_val,
+                    "attempts": rec.get("attempts"),
+                    "error_class": rec.get("error_class"),
+                    "error": scrub_secrets(str(rec.get("error") or ""))[:200],
+                    "dead_lettered_at": rec.get("dead_lettered_at"),
+                    "replayed": bool(rec.get("replayed")),
+                    "replayed_at": rec.get("replayed_at"),
+                    "last_replay_error_class": rec.get("last_replay_error_class"),
+                }
+            )
+        return sorted(items, key=lambda r: float(r.get("dead_lettered_at") or 0.0))
+
+    def claim_dead_letter_replay(self, update_id: int) -> tuple[str, dict[str, Any] | None]:
+        """Atomically claim a dead-letter entry for single replay to prevent double processing."""
+        key = str(int(update_id))
+        status: list[str] = ["missing"]
+        claimed: list[dict[str, Any] | None] = [None]
+
+        def _apply(cur: dict[str, Any]) -> dict[str, Any]:
+            rec = cur.get(key)
+            if not isinstance(rec, dict):
+                status[0] = "missing"
+                return cur
+            if rec.get("replayed"):
+                status[0] = "replayed"
+                return cur
+            if rec.get("replaying"):
+                status[0] = "in_progress"
+                return cur
+            status[0] = "claimed"
+            updated = {**rec, "replaying": True}
+            claimed[0] = dict(updated)
+            return {**cur, key: updated}
+
+        self.update_dict(self.paths.dead_letter, _apply)
+        return status[0], claimed[0]
+
+    def finish_dead_letter_replay(
+        self,
+        update_id: int,
+        *,
+        ok: bool,
+        error_class: str = "",
+        error: str = "",
+        now: float | None = None,
+    ) -> None:
+        """Atomically finalize a dead-letter replay attempt."""
+        current_ts = now if now is not None else time.time()
+        key = str(int(update_id))
+
+        def _apply(cur: dict[str, Any]) -> dict[str, Any]:
+            rec = cur.get(key)
+            if not isinstance(rec, dict):
+                return cur
+            updated = {**rec, "replaying": False}
+            if ok:
+                updated["replayed"] = True
+                updated["replayed_at"] = current_ts
+                updated.pop("last_replay_error_class", None)
+                updated.pop("last_replay_error", None)
+            else:
+                updated["last_replay_error_class"] = str(error_class or ErrorClass.UNKNOWN.value)
+                updated["last_replay_error"] = scrub_secrets(error)[:300]
+            return {**cur, key: updated}
+
+        self.update_dict(self.paths.dead_letter, _apply)
+
     def get_sent_idempotency(self, key: str, now: float | None = None) -> dict[str, Any] | None:
         """Return recorded send idempotency state for `key` if unexpired."""
         if not key:
@@ -891,6 +1091,28 @@ class StateStore:
             [{"ts": time.time(), "message_id": int(message_id), "thread": int(thread_id)}],
         )
 
+    def record_topic(
+        self,
+        thread_id: int,
+        chat_id: int | str,
+        *,
+        name: str = "",
+        source: str = "service",
+        created_at: float | None = None,
+    ) -> None:
+        """Record a created/updated private-chat topic in `topics.jsonl` atomically."""
+        ts = float(created_at) if created_at is not None else time.time()
+        entry: dict[str, Any] = {
+            "ts": ts,
+            "created_at": ts,
+            "thread": int(thread_id),
+            "chat_id": chat_id,
+            "source": source,
+        }
+        if name:
+            entry["name"] = name
+        self.append_jsonl_locked(self.paths.topics, [entry])
+
     def lookup_thread(self, message_id: int | str | None) -> int | None:
         """Look up the private-chat topic thread for a message_id, if known."""
         if message_id is None:
@@ -917,6 +1139,9 @@ class StateStore:
 
         self._prune_ttl_map(self.paths.cancel, self.config.timing.cancel_ttl_s, current_ts)
         self._prune_ttl_map(self.paths.processed_updates, _IDEMPOTENCY_TTL_S, current_ts)
+        self._prune_ts_records_by_key(
+            self.paths.dispatch_attempts, "last_ts", _IDEMPOTENCY_TTL_S, current_ts
+        )
         self._prune_ts_records(self.paths.sent_idempotency, _IDEMPOTENCY_TTL_S, current_ts)
         self._prune_ts_records(
             self.paths.suggestions, self.config.timing.suggestion_ttl_s, current_ts
@@ -945,6 +1170,9 @@ class StateStore:
             )
 
     def _prune_ts_records(self, path: Path, ttl: float, now: float) -> None:
+        self._prune_ts_records_by_key(path, "ts", ttl, now)
+
+    def _prune_ts_records_by_key(self, path: Path, ts_key: str, ttl: float, now: float) -> None:
         if not path.exists():
             return
         with contextlib.suppress(OSError):
@@ -953,7 +1181,9 @@ class StateStore:
                 lambda cur: {
                     k: v
                     for k, v in cur.items()
-                    if isinstance(v, dict) and now - float(v.get("ts", 0)) < ttl
+                    if isinstance(v, dict)
+                    and isinstance(v.get(ts_key), (int, float))
+                    and now - float(v[ts_key]) < ttl
                 },
             )
 

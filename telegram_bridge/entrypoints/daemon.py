@@ -13,7 +13,11 @@ from collections.abc import Sequence
 from contextlib import suppress
 from typing import Any
 
-from telegram_bridge.config import ALLOWED_UPDATES, BridgeConfig
+from telegram_bridge.config import (
+    ALLOWED_UPDATES,
+    BridgeConfig,
+    resolve_max_dispatch_attempts,
+)
 from telegram_bridge.domain.approvals import ApprovalService
 from telegram_bridge.domain.callbacks import CallbackHandler
 from telegram_bridge.domain.commands import CommandHandler
@@ -33,7 +37,7 @@ from telegram_bridge.logging_utils import (
     scrub_secrets,
 )
 from telegram_bridge.models import InboxItem
-from telegram_bridge.presentation.i18n import t
+from telegram_bridge.presentation.i18n import bidi_ltr, t
 from telegram_bridge.state.metrics import MetricsStore
 from telegram_bridge.state.store import StateStore
 from telegram_bridge.transport.client import TelegramClient
@@ -437,8 +441,12 @@ class ListenerDaemon:
 
         items: list[InboxItem] = []
         succeeded_uids: list[int] = []
+        dead_lettered_uids: list[int] = []
+        pending_dead_letter_alerts: list[tuple[int, int]] = []
         contiguous_ok_uid: int | None = None
         hit_failure = False
+        attempts_snapshot = self.store.read_dispatch_attempts() if updates else {}
+        max_attempts = resolve_max_dispatch_attempts(self.store.get_settings()) if updates else 0
         for upd in updates:
             if not isinstance(upd, dict):
                 continue
@@ -447,6 +455,15 @@ class ListenerDaemon:
                 raw_uid if isinstance(raw_uid, int) and not isinstance(raw_uid, bool) else None
             )
             if valid_uid is not None and current_offset > 0 and valid_uid < current_offset:
+                continue
+            if valid_uid is not None and self.store.is_update_dead_lettered(valid_uid):
+                log_event(_LOGGER, logging.INFO, "update_deduplicated", update_id=valid_uid)
+                if not hit_failure:
+                    contiguous_ok_uid = (
+                        valid_uid
+                        if contiguous_ok_uid is None
+                        else max(contiguous_ok_uid, valid_uid)
+                    )
                 continue
             if valid_uid is not None and self.store.is_update_processed(valid_uid):
                 log_event(_LOGGER, logging.INFO, "update_deduplicated", update_id=valid_uid)
@@ -460,18 +477,63 @@ class ListenerDaemon:
             try:
                 dispatched = self.router.dispatch(upd)
             except Exception as exc:
-                hit_failure = True
                 err_class = classify_exception(exc).value
                 self.set_last_error(f"dispatch: {exc}", error_class=err_class)
-                log_event(
-                    _LOGGER,
-                    logging.ERROR,
-                    "dispatch_error",
-                    update_id=raw_uid,
-                    error_class=err_class,
-                    error=str(exc),
-                    exc_info=True,
-                )
+                is_owner_update = False
+                with suppress(Exception):
+                    sid, _kind, _cid = self.firewall.extract_sender(upd)
+                    is_owner_update = self.firewall.is_owner(sid)
+                if valid_uid is not None and is_owner_update:
+                    attempt_count = self.store.record_dispatch_failure(valid_uid, err_class)
+                    log_event(
+                        _LOGGER,
+                        logging.ERROR,
+                        "dispatch_error",
+                        update_id=valid_uid,
+                        attempts=attempt_count,
+                        error_class=err_class,
+                        error=str(exc),
+                        exc_info=True,
+                    )
+                    if attempt_count >= max_attempts:
+                        newly_dead = self.store.record_dead_letter(
+                            valid_uid,
+                            upd,
+                            attempts=attempt_count,
+                            error_class=err_class,
+                            error=str(exc),
+                        )
+                        self.store.clear_dispatch_attempts(valid_uid)
+                        dead_lettered_uids.append(valid_uid)
+                        log_event(
+                            _LOGGER,
+                            logging.ERROR,
+                            "update_dead_lettered",
+                            update_id=valid_uid,
+                            attempts=attempt_count,
+                            error_class=err_class,
+                            newly=newly_dead,
+                        )
+                        if newly_dead:
+                            pending_dead_letter_alerts.append((valid_uid, attempt_count))
+                        if not hit_failure:
+                            contiguous_ok_uid = (
+                                valid_uid
+                                if contiguous_ok_uid is None
+                                else max(contiguous_ok_uid, valid_uid)
+                            )
+                        continue
+                else:
+                    log_event(
+                        _LOGGER,
+                        logging.ERROR,
+                        "dispatch_error",
+                        update_id=raw_uid,
+                        error_class=err_class,
+                        error=str(exc),
+                        exc_info=True,
+                    )
+                hit_failure = True
                 continue
             items.extend(dispatched)
             if valid_uid is not None:
@@ -501,11 +563,111 @@ class ListenerDaemon:
 
         for uid in succeeded_uids:
             self.store.mark_update_processed(uid)
+            if str(uid) in attempts_snapshot:
+                self.store.clear_dispatch_attempts(uid)
+        for uid in dead_lettered_uids:
+            self.store.mark_update_processed(uid)
 
         if contiguous_ok_uid is not None:
             self.store.write_offset(contiguous_ok_uid + 1)
 
+        if pending_dead_letter_alerts:
+            ui_lang = self.language.resolve()
+            dl_path = bidi_ltr(str(self.store.paths.dead_letter.name))
+            for dl_uid, dl_attempts in pending_dead_letter_alerts:
+                try:
+                    self.commands.send_local(
+                        self.config.owner_id,
+                        t(
+                            "dead_letter.alert",
+                            ui_lang,
+                            update_id=bidi_ltr(str(dl_uid)),
+                            attempts=bidi_ltr(str(dl_attempts)),
+                            path=dl_path,
+                            cmd=bidi_ltr(f"bin/tg.py dead-letter-replay --update-id {dl_uid}"),
+                        ),
+                    )
+                except Exception as exc:
+                    log_event(
+                        _LOGGER,
+                        logging.WARNING,
+                        "api_error",
+                        method="dead_letter_alert",
+                        update_id=dl_uid,
+                        error_class=classify_exception(exc).value,
+                        error=str(exc),
+                    )
+
         return next_notice_due, None if hit_failure else 0.0
+
+    def replay_dead_letter(self, update_id: int) -> dict[str, Any]:
+        """Safely replay one dead-lettered update through the standard dispatch pipeline."""
+        status, entry = self.store.claim_dead_letter_replay(update_id)
+        if status == "replayed":
+            return {
+                "ok": False,
+                "deduplicated": True,
+                "description": f"dead-letter update {update_id} already replayed",
+            }
+        if status == "in_progress":
+            return {
+                "ok": False,
+                "description": f"dead-letter update {update_id} replay already in progress",
+            }
+        if status == "missing" or entry is None:
+            return {"ok": False, "description": f"dead-letter update {update_id} not found"}
+
+        saved_update = entry.get("update")
+        if not isinstance(saved_update, dict):
+            self.store.finish_dead_letter_replay(
+                update_id,
+                ok=False,
+                error_class="malformed_update",
+                error="stored dead-letter update payload is missing or invalid",
+            )
+            return {"ok": False, "description": "stored dead-letter payload is invalid"}
+
+        try:
+            dispatched = self.router.dispatch(saved_update)
+            collected: list[InboxItem] = []
+            for item in dispatched:
+                gid = item.get("media_group_id")
+                if isinstance(gid, str) and gid:
+                    collected.append(AlbumCollector._combine([dict(item)]))
+                else:
+                    collected.append(item)
+            self.router.queue_items(collected)
+        except Exception as exc:
+            err_class = classify_exception(exc).value
+            scrubbed = scrub_secrets(str(exc))
+            self.store.finish_dead_letter_replay(
+                update_id,
+                ok=False,
+                error_class=err_class,
+                error=scrubbed,
+            )
+            log_event(
+                _LOGGER,
+                logging.ERROR,
+                "dispatch_error",
+                update_id=update_id,
+                error_class=err_class,
+                error=scrubbed,
+                exc_info=True,
+            )
+            return {
+                "ok": False,
+                "update_id": update_id,
+                "error_class": err_class,
+                "description": scrubbed,
+            }
+
+        self.store.mark_update_processed(update_id)
+        self.store.finish_dead_letter_replay(update_id, ok=True)
+        log_event(
+            _LOGGER, logging.INFO, "update_replayed", update_id=update_id, queued=len(collected)
+        )
+        return {"ok": True, "update_id": update_id, "queued": len(collected)}
 
     def request_stop(self) -> None:
         """Signal the daemon loop and background threads to exit gracefully."""

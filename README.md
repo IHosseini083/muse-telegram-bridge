@@ -21,6 +21,8 @@ Private, owner-only Telegram bridge for Muse. Relays owner Telegram messages int
     - **Selective Rich Messages (`sendRichMessage` / `editMessageText rich_message`):** Used selectively for structured/long answers (tables, task lists, headings, collapsible `<details>`, LaTeX math) with local Bot API 10.5 limit validation (32,768 chars, 500 blocks, 16 nesting levels, 50 media, 20 table cols, inline-only table cells, `is_rtl` for Persian), controlled by `settings.rich` and `TG_NO_RICH=1`, with automatic silent fallback to `rich_to_basic()` + plain HTML splitting.
     - **Callback/group Ephemeral Messages & safe Bot Settings Sync:** `ephemeral_message_parameters` (`editEphemeralMessageText` / `deleteEphemeralMessage`, disabled via `TG_NO_EPHEMERAL=1`) is scoped strictly to callback-query replies and group owner-only notices (standalone private-chat notices stay standard); `bin/tg.py bot-settings` defaults to read-only dry-run diff against `getMe` (`BotFullInfo`), requires `--apply` to call `setMySettings`, and blocks `callback_query_mode` mutation.
     - **HTML Widgets (`sendWidget`) deferred:** Not enabled in production yet pending live outbound probing via `bin/tg.py probe-105` (private-chat only, protected content, non-scrollable, 32 KB raw / 4 KB zlib-9 / 1 KB UTF-8 data limits, unsupported on older clients).
+  - **Auto-topic on `/new` (Bot API 9.3/9.4 private topics):** `createForumTopic` is documented in the official Telegram Bot API as supporting private chats when `has_topics_enabled` is enabled in `@BotFather`. When `settings.auto_topic` is `true` and the owner runs `/new` in the main private chat, the bridge creates a localized, timezone-dated topic (≤ 128 chars), logs it to `topics.jsonl`, and routes the confirmation into it (honoring `429 retry_after` without retry loops and falling back cleanly on error). `/new` inside an existing topic stays in that topic. Live probe status: **not yet probed live** in this release environment (unit-tested with fake transport).
+  - **Mobile-readable inline keyboards:** Button-layout rules apply only to the bot's own Telegram inline keyboards and the worker prompt (`MUSE_TELEGRAM_BRIDGE_PROMPT.md` §7) — they cannot change cards rendered inside the Muse app itself.
   - **Group chats:** Accepted only when sent by the owner **and** explicitly mentioning `@<YOUR_BOT>` (word-boundary/entity match) or replying directly to one of the bot's own messages (`bot_id`).
 - **Privacy & local storage:** Conversation history (`history.jsonl`), inbox queue, reminders, settings, language state, bookmarks, exports, and logs are stored **locally on your Muse machine** under `~/hooks/state/telegram/` (`0700` directory, `0600` files; overrideable via `TG_STATE` or `config.local.json`), with short-lived temporary attachments in the system temp directory (`/tmp/tg_*`, auto-deleted after 24 h). Nothing is sent anywhere except `api.telegram.org` (Telegram Bot API) and Muse's normal operation.
 - **Support & updates:** Report bugs or issues in this repository — Meta/Muse and Telegram do not support this project. Updates are manual: pull the latest version, run the test suite, and redeploy (`systemctl stop telegram-listener && bash bin/ensure-listener.sh`).
@@ -194,9 +196,9 @@ Precedence: **environment variables** > **`TG_CONFIG`** > **`./config.local.json
 - `/panel` — unified hub for status, settings, 2h session grants, heartbeat, diagnostics, and doctor
 - `/status`, `/diag`, `/doctor`, `/test` — plain-language verdicts & fault distinction (`vm_sleep` / `listener_crash` / `telegram_outage` / `hook_stall`), zero-spam doctor checks, redacted `diag:bundle`, and live self-test
 - `/heartbeat [on|off]`, `/awake [2h|off]`, `/timezone [IANA]` — explicit heartbeat status/kill switch, clamped awake lease, and strict owner IANA timezone control
-- `/new` — new conversation marker + revokes session approval grants (max 2h, listed and revocable in `/panel` or `/status`)
+- `/new` — new conversation marker + revokes session approval grants (max 2h, listed and revocable in `/panel` or `/status`); when `auto_topic` is enabled in `/settings` and invoked in the main private chat, creates a dated private topic and continues there (inside an existing topic, resets within that topic without creating another)
 - `/image`, `/video`, `/code`, `/search` — specialized modes (with 10-min auto-closing prompt if no args)
-- `/settings` — inline toggle panel (language, length, actions, suggestions, effects, timer, stream, quiet hours, anim, auto-topic)
+- `/settings` — inline toggle panel (language, length, actions, suggestions, effects, timer, stream, rich, quiet hours, anim, auto-topic; `max_dispatch_attempts` is configured via `settings.json`, default `5`, range `1..20`)
 - `/language [auto|fa|en]` — interactive language picker (or direct mode switch)
 - `/files`, `/history`, `/find <query>`, `/export` — file resend, recent history, Persian-normalized search, RTL HTML export
 - `/saved`, `/bookmark`, `/save name | text`, `/prompts` — stable-ID bookmarks (up to 100) and prompt templates
@@ -219,6 +221,10 @@ python3 bin/tg.py settings
 python3 bin/tg.py get-commands --lang fa
 python3 bin/tg.py get-commands --lang en
 python3 bin/tg.py check-cancel --chat <OWNER_ID> --message-id 42
+
+# Inspect or replay dead-lettered poison updates (safe single-execution replay)
+python3 bin/tg.py dead-letter-list [--include-replayed]
+python3 bin/tg.py dead-letter-replay --update-id <UPDATE_ID>
 
 # Send code, media, album, poll, non-blocking approval, or secure link
 python3 bin/tg.py code --chat <OWNER_ID> --path script.py
@@ -272,7 +278,8 @@ Implemented in [telegram_bridge/domain/language.py](telegram_bridge/domain/langu
 | `offset` | `offset.lock` | `listener.py` only |
 | `loop.heartbeat`, `listener.heartbeat` | atomic replace | `listener.py`, `ensure-listener.sh` |
 | `last_send` | atomic replace | `tg.py` CLI only |
-| `heartbeat.json`, `metrics.json`, `processed_updates.json`, `sent_idempotency.json`, `albums_pending.json` | `<file>.lock` | Schema-versioned (`v1`) heartbeat state, local metrics, update/send idempotency, and crash-safe album buffer |
+| `heartbeat.json`, `metrics.json`, `processed_updates.json`, `dispatch_attempts.json`, `dead_letter.json`, `sent_idempotency.json`, `albums_pending.json` | `<file>.lock` | Schema-versioned (`v1`) heartbeat state, local metrics, update/send idempotency, poison-update retry tracking & dead-letter storage (scrubbed), and crash-safe album buffer |
+| `topics.jsonl` | `topics.jsonl.lock` | Private-chat topic metadata recorded from service messages, `/topic`, and `auto_topic` `/new` (locked append + rotation) |
 | `bridge.log` | `RotatingFileHandler` | Scrubbed structured JSON logs with correlation IDs (`0600`, bounded size) |
 | `drain.lock` | `flock -n` / `msvcrt` | `telegram-inbox.sh` & `tg.py heartbeat-probe --drain` mutual-exclusion drain lock |
 
@@ -293,6 +300,17 @@ Everything inside the Muse VM pauses when Muse sleeps — **code inside the VM c
     3. `tg.py heartbeat-probe --drain`: acquires `drain.lock` (shared with `hooks/telegram-inbox.sh`, returning `already_draining` if a hook drain is active) + `inbox.lock`, increments the daily wake counter (`max_wakes_per_day`, including empty probes), moves `inbox.jsonl` → `inbox.archive.jsonl` (recovering orphans, quarantining poison pills, and promoting `inbox.overflow.jsonl`), and emits `process_inbox` + `messages` only when non-empty.
     4. Prints the JSON to stdout **only** when `action == "process_inbox"`, so each drained message wakes the cron agent at most once; empty/skipped runs produce zero stdout and zero Telegram calls.
   - **Live probe verification procedure (remaining):** Enable `heartbeat_enabled: true`, schedule the cron job above, let Muse go idle inside a lease window, send an owner message while the Muse app is closed, confirm delivery + empty-run cost, and keep `/heartbeat off` ready as immediate kill switch. **Probe status:** **NOT YET VERIFIED LIVE**.
+
+---
+
+## Poison-Update Dead-Letter Recovery
+
+If an owner update repeatedly throws during `UpdateRouter.dispatch`, `listener.py` tracks failure counts per `update_id` in `dispatch_attempts.json` (strangers and dropped updates never enter this path). Transient failures still hold the offset and retry normally. Once attempts reach `settings.max_dispatch_attempts` (default `5`, bounded `1..20`), the update is scrubbed (same patterns as logs), persisted once in `dead_letter.json`, marked processed, and the offset advances past it so subsequent updates keep flowing (preventing 100+ queued updates from being hidden). The owner receives one alert with the `update_id` and storage file (never message content); `/diag`, `/doctor`, and redacted diag bundles expose the unresolved count only.
+
+To recover after fixing the underlying bug:
+1. List set-aside updates: `python3 bin/tg.py dead-letter-list` (add `--include-replayed` to inspect completed replays).
+2. Replay a specific update once: `python3 bin/tg.py dead-letter-replay --update-id <UPDATE_ID>`. Replay claims the entry atomically in `dead_letter.json`, runs the normal `UpdateRouter.dispatch` + firewall + queue path, and refuses to double-process already-replayed entries. (Note: any secret patterns scrubbed when dead-lettering cannot be restored.)
+3. Manual inspection fallback: stop the listener, inspect `~/hooks/state/telegram/dead_letter.json` (schema v1 envelope under `.data`), fix the bug, then run `dead-letter-replay` (never edit `processed_updates.json` blindly without checking `inbox.jsonl`).
 
 ---
 

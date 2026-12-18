@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.1] - 2026-12-18
+
+### Fixed
+- **Auto topic on `/new` (`telegram_bridge/domain/commands_history.py`, `commands.py`, `state/store.py`):**
+  - Made the `auto_topic` toggle real (official Telegram Bot API docs for Bot API 9.3/9.4 confirm `createForumTopic` works in private chats when `has_topics_enabled` is enabled; live probe not performed in this session — no test bot credentials touched).
+  - When `auto_topic` is `true` and the owner runs `/new` in the main private chat, creates a dated topic named in the owner's timezone and UI language (clamped to Telegram's 128-character limit), records it in `topics.jsonl`, logs the `[new conversation]` marker under the new thread ID, and sends the confirmation directly inside the new topic (plus `threads.jsonl` mapping).
+  - `/new` inside an existing topic keeps the current conversation reset behavior inside that same topic without spawning another topic. Groups, inline queries, callbacks (`_from_callback`), reminders, heartbeat probes, and non-owners never create topics.
+  - Failures degrade gracefully in the current chat with one localized note, zero retry loops, and full uncapped `429 retry_after` cooldown honoring via monotonic time.
+  - Manual `/topic [name]` also clamps to 128 characters and records created topics in `topics.jsonl`.
+- **Poison-update dead-letter queue (`telegram_bridge/state/store.py`, `entrypoints/daemon.py`, `entrypoints/gateway_cli.py`, `config.py`):**
+  - Added schema-versioned `dispatch_attempts.json` and `dead_letter.json` in the atomic locked store to track real dispatch failures per owner `update_id` (strangers/dropped updates never enter this path; success clears the counter).
+  - Added configurable `max_dispatch_attempts` setting (default `5`, clamped to `1..20`, allowlisted in redacted diag bundles). Once reached, the scrubbed update is persisted once to `dead_letter.json` (secrets scrubbed with the same patterns as logs), cleared from `dispatch_attempts.json`, marked processed, and the offset advances past it so 100+ later updates are never hidden behind a poison update.
+  - Sends a single localized owner alert (update ID, attempt count, `dead_letter.json`, replay CLI command — no message content). Surfaces unresolved dead-letter count in `/diag`, `/doctor`, and the redacted diag bundle (count only, never content).
+  - Added `bin/tg.py dead-letter-list [--include-replayed]` and `bin/tg.py dead-letter-replay --update-id <ID>` for safe single-execution replay through `UpdateRouter.dispatch` with atomic replay claiming to prevent double processing.
+- **Readable mobile Telegram inline keyboards (`telegram_bridge/presentation/keyboards.py`, `entrypoints/gateway_send.py`, `entrypoints/gateway_cli.py`, `domain/commands_status.py`, `domain/commands_history.py`, `domain/commands_reminders.py`, `presentation/i18n.py`):**
+  - Enforced max 2 buttons per row in `/menu` (5 balanced rows instead of 4/3/3), `/status` (2+1 instead of 3), approval cards (2+1 instead of 3), and answer actions (rows of 2 instead of 5–6 in a single row).
+  - Moved `stream` and `rich` toggles (and locked env-override labels) in `/settings`, the `/heartbeat` enable/disable toggle, and each follow-up `--suggest` question button onto dedicated full-width rows with clean word-boundary label shortening (`<= 32` chars).
+  - Shortened cramped narrow-phone labels across `fa`/`en` catalogs with 100% parity, moved reminder/saved details into message bodies with concise button labels, and added an explicit worker-facing button-layout rule in `MUSE_TELEGRAM_BRIDGE_PROMPT.md` §7. (Applies only to bot inline keyboards and worker prompt; Muse app's own cards are rendered by the app.)
+
 ## [1.2.0] - 2026-12-18
 
 ### Security

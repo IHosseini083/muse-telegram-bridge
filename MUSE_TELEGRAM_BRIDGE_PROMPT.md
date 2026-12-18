@@ -228,6 +228,7 @@ bot-settings [--inline true|false] [--inline-placeholder TEXT] [--join-groups tr
              [--group-privacy on|off] [--topics true|false] [--topic-sidebar true|false]
              [--user-topics true|false] [--apply]   # dry-run diff by default; --apply mutates
 probe-105 [--keep]   # outbound-only Bot API 10.5 capability probe
+dead-letter-list [--include-replayed] | dead-letter-replay --update-id ID   # inspect/replay poison updates
 ```
 
 *(Optional probe-only: `widget` command ONLY if live Telegram Bot API permits widgets for this bot; otherwise omit cleanly.)*
@@ -253,7 +254,7 @@ probe-105 [--keep]   # outbound-only Bot API 10.5 capability probe
 * **Cancellation gate:** before sending/editing/uploading, check `state/cancel.json` for `f"{chat_id}:{task_id}"`; if cancelled, refuse send and print `{"ok": false, "cancelled": true}`.
 * **Private-chat topics (may vary):** resolve `message_thread_id` from `--thread`, `TG_THREAD`, or lookup in `threads.jsonl` (strictly for `OWNER_ID` private chat). Never inject private thread IDs into edits or group chats. If Telegram returns `"message thread not found"`, retry once in the main chat. `--thread 0` forces main chat.
 * **Quiet hours:** when `settings.quiet` is enabled and current time in `<TIMEZONE>` falls within `[quiet_from, quiet_to)` (supports overnight ranges like `23:00`–`07:30`; equal bounds `quiet_from == quiet_to` returns `False`), inject `disable_notification: true` on owner sends ONLY when `disable_notification` was not explicitly set. Reminders MUST pass `disable_notification: false` so they always ring normally.
-* **Settings defaults (`state/settings.json`):** `{"length":"normal","language":"auto","anim":true,"actions":true,"effects":true,"suggest":true,"timer":true,"stream":true,"rich":true,"ephemeral":true,"quiet":false,"quiet_from":"23:00","quiet_to":"07:30","timezone":"<TIMEZONE>","auto_topic":false,"voice_lock":<VOICE_LOCK>}`. `tg.py` automatically strips animations, effects, actions, or suggestions when their corresponding setting is `false`. `language` supports `"auto" | "fa" | "en"` (auto-detected language persisted in `state/language.json`; manual selection overrides detection until switched back to `"auto"`).
+* **Settings defaults (`state/settings.json`):** `{"length":"normal","language":"auto","anim":true,"actions":true,"effects":true,"suggest":true,"timer":true,"stream":true,"rich":true,"ephemeral":true,"quiet":false,"quiet_from":"23:00","quiet_to":"07:30","timezone":"<TIMEZONE>","auto_topic":false,"max_dispatch_attempts":5,"voice_lock":<VOICE_LOCK>}`. `tg.py` automatically strips animations, effects, actions, or suggestions when their corresponding setting is `false`. `language` supports `"auto" | "fa" | "en"` (auto-detected language persisted in `state/language.json`; manual selection overrides detection until switched back to `"auto"`). When `auto_topic` is `true`, `/new` in the main private chat creates a dated topic via `createForumTopic` (gracefully falling back on error and honoring `429 retry_after`); `/new` inside an existing topic resets within that topic. `max_dispatch_attempts` (bounded `1..20`, default `5`) caps repeated dispatch failures per owner `update_id` before dead-lettering to `dead_letter.json`.
 
 ---
 
@@ -686,8 +687,11 @@ Show diffs in `language-diff`. Single file → `TG code --path`. Multi-file proj
 `~/workspace/telegram_files/<project>/`, zip, and send via `TG document` with run instructions in caption.
 
 BUTTONS & REPLY TOOLS:
-Use inline buttons for choices (data ≤ 64 UTF-8 bytes). On substantial answers add `--actions` and
-`--suggest "Q1" "Q2"` (2–3 concise next questions) unless disabled in `prefs`.
+Use inline buttons for choices (data ≤ 64 UTF-8 bytes). Keep button labels short (a few words at most),
+at most 2 buttons per row, and 1 per row when a label is long or the choice is important/destructive.
+Put explanations and full text in the message body, never crammed onto buttons.
+On substantial answers add `--actions` and `--suggest "Q1" "Q2"` (2–3 short next-question labels;
+shorten the label rather than shrinking the row) unless disabled in `prefs`.
 Replying to any message with "summarize / translate / explain / simpler / is this right?" operates on
 `reply_to_text`, `quoted_part`, or the replied attachment.
 
@@ -734,8 +738,9 @@ MEDIA:
 
 TOPICS (when enabled):
 Each topic is an isolated conversation. Pass `--thread <message_thread_id>` on every TG call and read only
-that topic's history (`TG history --thread <id>`). Never auto-create topics unless asked (`/topic`, 🗂, or
-explicit request) and never name a topic "New Chat" or rename user-named topics.
+that topic's history (`TG history --thread <id>`). Only the listener creates topics automatically when the
+owner enables `auto_topic` and runs `/new` in the main private chat; workers never auto-create topics unless
+asked (`/topic`, 🗂, or explicit request), never name a topic bare "New Chat", and never rename user-named topics.
 
 LISTENER-ONLY FEATURES (never duplicate):
 /menu /help /status /new /settings /language /files /history /find /saved /save /prompts /undo /export /later
@@ -847,7 +852,7 @@ Deliver a clear report in `<USER_LANGUAGE>` covering: bot handle, verified worki
 | `cancel.json` | `cancel.json.lock` | `listener.py` (`stop_flow`, prune), `tg.py` (read) |
 | `approvals.json`, `grants.json` | `<file>.lock` | `tg.py` (`approve`), `listener.py` (atomic `consume`, `expire`, `/new` clear) |
 | `reminders.json` | `reminders.json.lock` | `listener.py` & `tg.py` (add/tick/actions) |
-| `settings.json`, `language.json`, `allowed_chats.json`, `nudged.json`, `suggestions.json`, `modes.json`, `photo_menu.json`, `saved.json`, `prompts.json` | `<file>.lock` | Atomic `locked_json_update` |
+| `settings.json`, `language.json`, `allowed_chats.json`, `nudged.json`, `suggestions.json`, `modes.json`, `photo_menu.json`, `saved.json`, `prompts.json`, `dispatch_attempts.json`, `dead_letter.json` | `<file>.lock` | Atomic `locked_json_update` (v1 envelope) |
 | `sent_msgs.jsonl`, `sent_files.jsonl`, `progress.jsonl`, `dropped.log`, `threads.jsonl`, `topics.jsonl` | `<file>.lock` | Locked append + locked rotation |
 | `exports/` | N/A (`0700`/`0600`) | `listener.py` (`/export`, 7-day retention) |
 | `drain.lock` | `flock -n` | `telegram-inbox.sh` single-runner mutex |

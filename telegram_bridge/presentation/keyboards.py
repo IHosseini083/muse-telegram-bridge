@@ -25,21 +25,25 @@ _ALLOWED_STYLES: frozenset[str] = frozenset({"success", "danger", "primary"})
 
 
 def build_menu_buttons(lang: str = DEFAULT_LOCALE) -> ButtonRows:
-    """Build the main interactive command menu keyboard in the target language."""
+    """Build the main interactive command menu keyboard (max 2 per row for phone readability)."""
     return [
         [
             {"text": t("menu.btn.image", lang), "data": "cmd:image"},
             {"text": t("menu.btn.video", lang), "data": "cmd:video"},
+        ],
+        [
             {"text": t("menu.btn.code", lang), "data": "cmd:code"},
             {"text": t("menu.btn.search", lang), "data": "cmd:search"},
         ],
         [
             {"text": t("menu.btn.files", lang), "data": "cmd:files"},
             {"text": t("menu.btn.saved", lang), "data": "cmd:saved"},
-            {"text": t("menu.btn.settings", lang), "data": "cmd:settings"},
         ],
         [
+            {"text": t("menu.btn.settings", lang), "data": "cmd:settings"},
             {"text": t("menu.btn.status", lang), "data": "cmd:status"},
+        ],
+        [
             {"text": t("menu.btn.diag", lang), "data": "cmd:diag"},
             {"text": t("menu.btn.help", lang), "data": "cmd:help"},
         ],
@@ -76,7 +80,8 @@ def build_heartbeat_buttons(
         else {"text": t("hb.btn.enable", lang), "data": "hb:on", "style": "success"}
     )
     rows: ButtonRows = [
-        [toggle_btn, {"text": t("hb.btn.refresh", lang), "data": "hb:refresh"}],  # type: ignore[list-item]
+        [toggle_btn],  # type: ignore[list-item]
+        [{"text": t("hb.btn.refresh", lang), "data": "hb:refresh"}],
     ]
     if learned_enabled:
         rows.append([{"text": t("hb.btn.reset_routine", lang), "data": "hb:reset_routine"}])
@@ -240,10 +245,8 @@ def build_settings_buttons(
                 "data": "set:timer",
             },
         ],
-        [
-            {"text": stream_btn_text, "data": "set:stream"},
-            {"text": rich_btn_text, "data": "set:rich"},
-        ],
+        [{"text": stream_btn_text, "data": "set:stream"}],
+        [{"text": rich_btn_text, "data": "set:rich"}],
         [
             {
                 "text": t("settings.quiet", ui_lang, on=_on(settings.get("quiet"))),

@@ -22,6 +22,8 @@ EVENT_TAXONOMY: frozenset[str] = frozenset(
         "update_received",
         "update_dropped",
         "update_deduplicated",
+        "update_dead_lettered",
+        "update_replayed",
         "queued",
         "inbox_backpressure_drop",
         "inbox_overflow_spilled",
@@ -124,14 +126,18 @@ def scrub_secrets(text: str) -> str:
     return cleaned
 
 
-def _scrub_value(value: Any) -> Any:
+def scrub_value(value: Any) -> Any:
+    """Recursively scrub secrets from strings inside nested dicts, lists, and tuples."""
     if isinstance(value, str):
         return scrub_secrets(value)
     if isinstance(value, dict):
-        return {k: _scrub_value(v) for k, v in value.items()}
+        return {k: scrub_value(v) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
-        return [_scrub_value(item) for item in value]
+        return [scrub_value(item) for item in value]
     return value
+
+
+_scrub_value = scrub_value
 
 
 class _SecretScrubbingFormatter(logging.Formatter):

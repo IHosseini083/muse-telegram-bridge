@@ -320,10 +320,12 @@ def test_answer_actions_and_translate_button_visibility(bridge_env: BridgeEnv) -
         actions=True,
     )
     sent = [p for m, p in transport.calls if m == "sendMessage"][-1]
-    action_row = sent["reply_markup"]["inline_keyboard"][0]
-    action_datas = [b["callback_data"] for b in action_row]
+    action_rows = sent["reply_markup"]["inline_keyboard"]
+    assert all(len(row) <= 2 for row in action_rows)
+    action_btns = [b for row in action_rows for b in row]
+    action_datas = [b["callback_data"] for b in action_btns]
     assert "act:tr:100" in action_datas
-    assert any(b["text"] == "🌐 ترجمه" for b in action_row)
+    assert any(b["text"] == "🌐 ترجمه" for b in action_btns)
 
     # UI=fa, answer=fa -> Translate button MUST NOT appear
     transport.clear()
@@ -334,7 +336,9 @@ def test_answer_actions_and_translate_button_visibility(bridge_env: BridgeEnv) -
         actions=True,
     )
     sent_fa = [p for m, p in transport.calls if m == "sendMessage"][-1]
-    action_datas_fa = [b["callback_data"] for b in sent_fa["reply_markup"]["inline_keyboard"][0]]
+    action_datas_fa = [
+        b["callback_data"] for row in sent_fa["reply_markup"]["inline_keyboard"] for b in row
+    ]
     assert "act:tr:101" not in action_datas_fa
 
     # UI=en, answer=fa -> Translate button MUST appear in English
@@ -347,9 +351,9 @@ def test_answer_actions_and_translate_button_visibility(bridge_env: BridgeEnv) -
         actions=True,
     )
     sent_en = [p for m, p in transport.calls if m == "sendMessage"][-1]
-    action_row_en = sent_en["reply_markup"]["inline_keyboard"][0]
+    action_btns_en = [b for row in sent_en["reply_markup"]["inline_keyboard"] for b in row]
     assert any(
-        b["callback_data"] == "act:tr:102" and b["text"] == "🌐 Translate" for b in action_row_en
+        b["callback_data"] == "act:tr:102" and b["text"] == "🌐 Translate" for b in action_btns_en
     )
 
 

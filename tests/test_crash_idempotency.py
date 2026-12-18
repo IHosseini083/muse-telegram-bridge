@@ -499,3 +499,283 @@ def test_overflow_surfaces_in_diag_heartbeat_and_owner_alert(bridge_env: BridgeE
         not ok and "overflow" in lbl.lower()
         for ok, lbl, _ in bridge_env.daemon.commands.status_cmds.doctor_checks()
     )
+
+
+def test_poison_update_dead_letters_after_cap_alerts_once_and_replays_once(tmp_path: Path) -> None:
+    """Permanent dispatch failure retries up to cap, dead-letters once, and replays safely."""
+    from telegram_bridge.config import resolve_max_dispatch_attempts
+    from telegram_bridge.domain.diag_bundle import build_redacted_diag_bundle
+    from telegram_bridge.entrypoints.gateway import TelegramGateway, build_arg_parser, dispatch_cli
+
+    assert resolve_max_dispatch_attempts({}) == 5
+    assert resolve_max_dispatch_attempts({"max_dispatch_attempts": 0}) == 1
+    assert resolve_max_dispatch_attempts({"max_dispatch_attempts": 999}) == 20
+    assert resolve_max_dispatch_attempts({"max_dispatch_attempts": True}) == 5
+    assert resolve_max_dispatch_attempts({"max_dispatch_attempts": "3"}) == 3
+    assert resolve_max_dispatch_attempts({"max_dispatch_attempts": "bad"}) == 5
+
+    cfg = BridgeConfig(
+        owner_id=FAKE_OWNER_ID,
+        bot_username=FAKE_BOT_USERNAME,
+        bot_id=FAKE_BOT_ID,
+        timezone="Asia/Tehran",
+        state_dir=tmp_path / "state_dlq",
+        sync_bg=True,
+    )
+    store = StateStore(cfg)
+    store.update_settings({"max_dispatch_attempts": 3, "language": "en"})
+    transport = FakeTransport()
+    daemon = ListenerDaemon(cfg, store=store, transport=transport)
+
+    secret_tok = "123456789" + ":" + "AAE" + "z" * 30 + "-"
+    poison = _msg_update(FAKE_OWNER_ID, uid=8001, mid=401, text=f"poison body {secret_tok}")
+    orig_dispatch = daemon.router.dispatch
+
+    def _always_fail(upd: Any) -> Any:
+        if upd.get("update_id") == 8001:
+            raise RuntimeError(f"permanent boom {secret_tok}")
+        return orig_dispatch(upd)
+
+    daemon.router.dispatch = _always_fail  # type: ignore[method-assign]
+
+    # Attempts 1 & 2 hold offset and do not dead-letter or alert yet.
+    for expected_count in (1, 2):
+        transport.clear()
+        transport.queue_response("getUpdates", {"ok": True, "result": [poison]})
+        _, delay = daemon.poll_once()
+        assert delay is None
+        assert store.read_offset() == 0
+        assert store.is_update_processed(8001) is False
+        assert store.dead_letter_count() == 0
+        assert store.read_dispatch_attempts()["8001"]["count"] == expected_count
+        assert not any(m == "sendMessage" for m, _ in transport.calls)
+
+    # Attempt 3 hits cap -> dead-letters once, scrubs secret, clears attempts, advances offset,
+    # alerts owner once (no message content).
+    transport.clear()
+    transport.queue_response("getUpdates", {"ok": True, "result": [poison]})
+    _, delay3 = daemon.poll_once()
+    assert delay3 == 0.0
+    assert store.read_offset() == 8002
+    assert store.is_update_processed(8001) is True
+    assert store.is_update_dead_lettered(8001) is True
+    assert "8001" not in store.read_dispatch_attempts()
+    assert store.dead_letter_count() == 1
+
+    alerts = [p["text"] for m, p in transport.calls if m == "sendMessage"]
+    assert len(alerts) == 1
+    assert "8001" in alerts[0]
+    assert "dead_letter.json" in alerts[0]
+    assert "poison body" not in alerts[0]
+    assert secret_tok not in alerts[0]
+
+    # Secret must be scrubbed in persisted dead_letter.json.
+    dl_raw = store.paths.dead_letter.read_text(encoding="utf-8")
+    assert secret_tok not in dl_raw
+    assert "[REDACTED_TOKEN]" in dl_raw
+
+    # Simulated restart: redelivery does NOT re-dispatch or re-alert, and diag/doctor/bundle show
+    # dead-letter COUNT ONLY (never message content).
+    daemon2 = ListenerDaemon(cfg, store=StateStore(cfg), transport=transport)
+    transport.clear()
+    transport.queue_response("getUpdates", {"ok": True, "result": [poison]})
+    daemon2.poll_once()
+    assert not any(m == "sendMessage" for m, _ in transport.calls)
+    assert "Dead-letter: 1" in daemon2.commands.diag_text()
+    assert any(
+        not ok and "dead-letter" in lbl.lower()
+        for ok, lbl, _ in daemon2.commands.status_cmds.doctor_checks()
+    )
+    bundle = build_redacted_diag_bundle(cfg, store, daemon2.metrics, daemon2.heartbeat)
+    assert bundle["dead_letter_count"] == 1
+    assert bundle["settings"]["max_dispatch_attempts"] == 3
+    assert "poison body" not in json.dumps(bundle, ensure_ascii=False)
+
+    # rotate_all prunes stale dispatch_attempts but NEVER drops dead_letter entries.
+    store.record_dispatch_failure(9999, "unknown", now=100.0)
+    store.rotate_all(now=100.0 + 100_000.0)
+    assert "9999" not in store.read_dispatch_attempts()
+    assert store.dead_letter_count() == 1
+
+    # CLI list returns metadata only (no message body).
+    gw = TelegramGateway(cfg, store, transport)
+    parser = build_arg_parser(FAKE_OWNER_ID)
+    listed = dispatch_cli(gw, parser.parse_args(["dead-letter-list"]))
+    assert listed["ok"] is True
+    assert listed["count"] == 1
+    assert listed["items"][0]["update_id"] == 8001
+    assert "poison body" not in json.dumps(listed, ensure_ascii=False)
+
+    # Failed replay leaves entry unresolved and replayable.
+    orig_replay = ListenerDaemon.replay_dead_letter
+
+    def _check_fail_replay(self: ListenerDaemon, uid: int) -> dict[str, Any]:
+        self.router.dispatch = _always_fail  # type: ignore[method-assign]
+        return orig_replay(self, uid)
+
+    ListenerDaemon.replay_dead_letter = _check_fail_replay  # type: ignore[method-assign]
+    try:
+        failed_res = dispatch_cli(
+            gw, parser.parse_args(["dead-letter-replay", "--update-id", "8001"])
+        )
+    finally:
+        ListenerDaemon.replay_dead_letter = orig_replay  # type: ignore[method-assign]
+    assert failed_res["ok"] is False
+    assert store.dead_letter_count() == 1
+
+    # Successful replay processes the update once; second replay deduplicates cleanly.
+    ok_res = dispatch_cli(gw, parser.parse_args(["dead-letter-replay", "--update-id", "8001"]))
+    assert ok_res["ok"] is True
+    assert ok_res["queued"] == 1
+    assert store.dead_letter_count() == 0
+    inbox_texts = [r["text"] for r in store.read_jsonl(store.paths.inbox)]
+    assert len(inbox_texts) == 1
+    assert inbox_texts[0].startswith("poison body ")
+
+    dup_res = dispatch_cli(gw, parser.parse_args(["dead-letter-replay", "--update-id", "8001"]))
+    assert dup_res["ok"] is False
+    assert dup_res.get("deduplicated") is True
+    assert len(store.read_jsonl(store.paths.inbox)) == 1
+
+
+def test_transient_failures_below_cap_and_stranger_never_enter_dlq(tmp_path: Path) -> None:
+    """Transient failures below cap clear on success; strangers never enter retry/DLQ state."""
+    cfg = BridgeConfig(
+        owner_id=FAKE_OWNER_ID,
+        bot_username=FAKE_BOT_USERNAME,
+        bot_id=FAKE_BOT_ID,
+        timezone="Asia/Tehran",
+        state_dir=tmp_path / "state_transient",
+        sync_bg=True,
+    )
+    store = StateStore(cfg)
+    transport = FakeTransport()
+    daemon = ListenerDaemon(cfg, store=store, transport=transport)
+    orig_dispatch = daemon.router.dispatch
+    attempts = 0
+
+    def _fail_four_times(upd: Any) -> Any:
+        nonlocal attempts
+        if upd.get("update_id") == 8100:
+            attempts += 1
+            if attempts <= 4:
+                raise RuntimeError("transient error")
+        return orig_dispatch(upd)
+
+    daemon.router.dispatch = _fail_four_times  # type: ignore[method-assign]
+    upd = _msg_update(FAKE_OWNER_ID, uid=8100, mid=410, text="eventual success")
+    for _ in range(4):
+        transport.queue_response("getUpdates", {"ok": True, "result": [upd]})
+        daemon.poll_once()
+    assert store.dead_letter_count() == 0
+    assert store.read_dispatch_attempts()["8100"]["count"] == 4
+
+    # 5th attempt succeeds -> counter cleared, zero dead-letters, zero alerts.
+    transport.clear()
+    transport.queue_response("getUpdates", {"ok": True, "result": [upd]})
+    daemon.poll_once()
+    assert store.is_update_processed(8100) is True
+    assert store.dead_letter_count() == 0
+    assert "8100" not in store.read_dispatch_attempts()
+    assert [r["text"] for r in store.read_jsonl(store.paths.inbox)] == ["eventual success"]
+    assert not any(m == "sendMessage" and "8100" in str(p.get("text")) for m, p in transport.calls)
+
+    # Stranger update that triggers an exception inside log_dropped never enters DLQ/attempts.
+    def _boom_drop(**_kw: Any) -> None:
+        raise OSError("disk hiccup")
+
+    store.log_dropped = _boom_drop  # type: ignore[method-assign]
+    daemon.router.dispatch = orig_dispatch  # type: ignore[method-assign]
+    stranger_upd = _msg_update(222222222, uid=8200, mid=420, text="stranger secret text")
+    transport.clear()
+    transport.queue_response("getUpdates", {"ok": True, "result": [stranger_upd]})
+    daemon.poll_once()
+    assert "8200" not in store.read_dispatch_attempts()
+    assert store.dead_letter_count() == 0
+    assert not any(m == "sendMessage" for m, _ in transport.calls)
+
+
+def test_over_100_updates_behind_poison_update_all_process(tmp_path: Path) -> None:
+    """Once poison update dead-letters, >100 queued normal updates all process without loss."""
+    cfg = BridgeConfig(
+        owner_id=FAKE_OWNER_ID,
+        bot_username=FAKE_BOT_USERNAME,
+        bot_id=FAKE_BOT_ID,
+        timezone="Asia/Tehran",
+        state_dir=tmp_path / "state_100",
+        sync_bg=True,
+    )
+    store = StateStore(cfg)
+    store.update_settings({"max_dispatch_attempts": 2})
+    transport = FakeTransport()
+    daemon = ListenerDaemon(cfg, store=store, transport=transport)
+    orig_dispatch = daemon.router.dispatch
+
+    def _poison_9000(upd: Any) -> Any:
+        if upd.get("update_id") == 9000:
+            raise ValueError("bad payload")
+        return orig_dispatch(upd)
+
+    daemon.router.dispatch = _poison_9000  # type: ignore[method-assign]
+    all_updates = [_msg_update(FAKE_OWNER_ID, uid=9000, mid=500, text="poison")] + [
+        _msg_update(FAKE_OWNER_ID, uid=9001 + i, mid=501 + i, text=f"ok-{i}") for i in range(120)
+    ]
+
+    def _telegram_get_updates(batch: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        off = store.read_offset()
+        return [u for u in batch if int(u["update_id"]) >= off][:100]
+
+    # Poll 1: 9000 fails (1/2), 9001..9099 process; offset held at 0.
+    transport.queue_response(
+        "getUpdates", {"ok": True, "result": _telegram_get_updates(all_updates)}
+    )
+    daemon.poll_once()
+    assert store.read_offset() == 0
+    assert store.dead_letter_count() == 0
+
+    # Poll 2: 9000 fails (2/2) -> dead-lettered; offset jumps past 9001..9099 to 9100!
+    transport.queue_response(
+        "getUpdates", {"ok": True, "result": _telegram_get_updates(all_updates)}
+    )
+    daemon.poll_once()
+    assert store.dead_letter_count() == 1
+    assert store.read_offset() == 9100
+
+    # Poll 3: remaining 21 updates (9100..9120) are now visible and all process!
+    transport.queue_response(
+        "getUpdates", {"ok": True, "result": _telegram_get_updates(all_updates)}
+    )
+    daemon.poll_once()
+    assert store.read_offset() == 9121
+    inbox_texts = [r["text"] for r in store.read_jsonl(store.paths.inbox)]
+    assert len(inbox_texts) == 120
+    assert inbox_texts == [f"ok-{i}" for i in range(120)]
+
+
+def test_dlq_state_schema_corruption_and_future_schema(tmp_path: Path) -> None:
+    """dispatch_attempts.json and dead_letter.json follow v1 corruption and future-schema rules."""
+    cfg = BridgeConfig(
+        owner_id=FAKE_OWNER_ID,
+        bot_username=FAKE_BOT_USERNAME,
+        bot_id=FAKE_BOT_ID,
+        timezone="Asia/Tehran",
+        state_dir=tmp_path / "state_schema",
+    )
+    store = StateStore(cfg)
+    store.ensure_dir()
+
+    # Corrupt JSON quarantines cleanly instead of crashing.
+    store.paths.dispatch_attempts.write_text("{bad", encoding="utf-8")
+    assert store.read_dispatch_attempts() == {}
+    assert any("dispatch_attempts.json.corrupt." in n for n in store.list_quarantined_files())
+
+    store.paths.dead_letter.write_text("{bad", encoding="utf-8")
+    assert store.dead_letter_count() == 0
+    assert any("dead_letter.json.corrupt." in n for n in store.list_quarantined_files())
+
+    # Future schema refuses loudly without quarantining.
+    store.paths.dead_letter.write_text(
+        json.dumps({"_schema_version": 999, "data": {}}), encoding="utf-8"
+    )
+    with pytest.raises(FutureSchemaError):
+        store.dead_letter_count()

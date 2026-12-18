@@ -126,15 +126,23 @@ class CommandHandler:
         *,
         buttons: Sequence[Sequence[Mapping[str, Any]]] | None = None,
         reply_to: int | str | None = None,
+        thread_id: int | None = None,
         silent: bool = False,
         disable_notification: bool | None = None,
     ) -> ApiResponse:
-        """Send an internal listener HTML message with plain-text fallback."""
+        """Send an internal listener HTML message with plain-text and thread fallbacks."""
         payload: dict[str, Any] = {
             "chat_id": chat_id,
             "text": text,
             "parse_mode": "HTML",
         }
+        if (
+            isinstance(thread_id, int)
+            and not isinstance(thread_id, bool)
+            and thread_id > 0
+            and str(chat_id) == str(self.config.owner_id)
+        ):
+            payload["message_thread_id"] = thread_id
         if buttons is not None:
             payload["reply_markup"] = build_keyboard(buttons, limits=self.config.limits)
         if reply_to is not None:
@@ -153,6 +161,14 @@ class CommandHandler:
             payload["text"] = strip_html(text)
             res = self.transport.call("sendMessage", payload, no_log=True)
             res["fallback_plain"] = True
+        if (
+            not res.get("ok")
+            and "message_thread_id" in payload
+            and "message thread not found" in str(res.get("description") or "").lower()
+        ):
+            payload.pop("message_thread_id", None)
+            res = self.transport.call("sendMessage", payload, no_log=True)
+            res["thread_fallback"] = True
         return res
 
     def mode_prompt(self, chat_id: int | str, mode: str, label: str) -> list[InboxItem]:
