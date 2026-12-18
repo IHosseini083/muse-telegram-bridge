@@ -179,3 +179,76 @@ def test_structured_logging_scrubs_exceptions_and_diag_bundle_excludes_content(
     res = dispatch_cli(bridge_env.gateway, parser.parse_args(["export-diag"]))
     assert res["ok"] is True
     assert Path(res["path"]).is_file()
+
+
+def test_production_error_contract_and_taxonomy_and_thread_cid(bridge_env: BridgeEnv) -> None:
+    """Verify format_user_error in production paths, strict taxonomy, & cid propagation."""
+    owner = bridge_env.config.owner_id
+    bridge_env.daemon.language.set_mode("en")
+
+    # 1. Production error contract via /export upload failure
+    bridge_env.gateway.send_media = lambda *a, **kw: {  # type: ignore[method-assign]
+        "ok": False,
+        "error_code": 502,
+        "description": "Bad Gateway",
+    }
+    bridge_env.daemon.commands.ctx.send_media_fn = bridge_env.gateway.send_media
+    bridge_env.transport.clear()
+    bridge_env.daemon.router.dispatch(_owner_msg(bridge_env, "/export", mid=401))
+    err_msgs = [p for m, p in bridge_env.transport.calls if m == "sendMessage"]
+    assert err_msgs
+    assert "temporary server error" in err_msgs[-1]["text"]
+    assert "502" not in err_msgs[-1]["text"]
+    assert "cmd:export" in str(err_msgs[-1].get("reply_markup"))
+
+    # 2. Production error contract via diag:bundle failure
+    bridge_env.transport.clear()
+    bridge_env.daemon.router.dispatch(
+        {
+            "update_id": 402,
+            "callback_query": {
+                "id": "cb_diag_fail",
+                "from": {"id": owner},
+                "data": "diag:bundle",
+                "message": {"message_id": 55, "chat": {"id": owner, "type": "private"}},
+            },
+        }
+    )
+    cb_err_msgs = [p for m, p in bridge_env.transport.calls if m == "sendMessage"]
+    assert cb_err_msgs
+    assert "safe and were not lost" in cb_err_msgs[-1]["text"]
+    assert "diag:bundle" in str(cb_err_msgs[-1].get("reply_markup"))
+
+    # 3. Unknown structured log event raises ValueError loudly
+    import pytest
+
+    test_logger = get_logger("telegram_bridge.test_tax")
+    with pytest.raises(ValueError, match="EVENT_TAXONOMY"):
+        log_event(test_logger, logging.INFO, "nonexistent_unregistered_event")
+
+    # 4. Async feedback thread (sync_bg=False) preserves outer correlation_scope cid!
+    from dataclasses import replace
+
+    async_cfg = replace(bridge_env.config, sync_bg=False)
+    async_store = type(bridge_env.store)(async_cfg)
+    async_daemon = type(bridge_env.daemon)(
+        async_cfg, store=async_store, transport=bridge_env.transport
+    )
+    cids: list[str | None] = []
+    from telegram_bridge.logging_utils import current_correlation_id
+
+    orig_start = async_daemon.thinking.start
+
+    def _capture_start(*args: Any, **kwargs: Any) -> Any:
+        cids.append(current_correlation_id())
+        return orig_start(*args, **kwargs)
+
+    async_daemon.thinking.start = _capture_start  # type: ignore[method-assign]
+    with correlation_scope(owner, 999):
+        async_daemon.router.queue_items(
+            [{"type": None, "chat_id": owner, "message_id": 999, "text": "async cid"}]
+        )
+    deadline = time.time() + 2.0
+    while not cids and time.time() < deadline:
+        time.sleep(0.02)
+    assert cids == [f"{owner}:999"]

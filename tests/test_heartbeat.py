@@ -236,18 +236,22 @@ def test_degraded_task_kill_switch_daily_cap_learned_routine_and_silent_empty_wa
     assert reason == "degraded_task"
     store.clear_pending(cfg.owner_id, 77)
 
-    # Daily wake cap blocks probing when reached
+    # Daily wake cap blocks probing when reached — including EMPTY probes!
     store.update_settings({"max_wakes_per_day": 2})
-    hb.record_sleep_gap(700.0, now_utc=t0 + 10, reason="probe_inbox")
-    hb.record_sleep_gap(700.0, now_utc=t0 + 20, reason="probe_inbox")
-    d_cap = hb.should_probe(now_utc=t0 + 30)
+    assert hb.run_probe(now_utc=t0 + 2000, now_mono=2000.0)["action"] == "silent_empty"
+    assert hb.run_probe(now_utc=t0 + 4000, now_mono=4000.0)["action"] == "silent_empty"
+    d_cap = hb.should_probe(now_utc=t0 + 6000, now_mono=6000.0)
     assert d_cap.allowed is False
     assert d_cap.reason == "daily_wake_cap"
 
-    # Kill switch (/heartbeat off) takes effect immediately
+    # Kill switch (/heartbeat off) takes effect immediately, and /awake explains disabled state
     daemon.router.dispatch(_owner_msg(mid=20, text="/heartbeat off"))
     assert store.get_settings()["heartbeat_enabled"] is False
-    assert hb.should_probe(now_utc=t0 + 40).reason == "kill_switch"
+    assert hb.should_probe(now_utc=t0 + 6040, now_mono=6040.0).reason == "kill_switch"
+    transport.clear()
+    daemon.router.dispatch(_owner_msg(mid=21, text="/awake 2h"))
+    awake_disabled_reply = [p["text"] for m, p in transport.calls if m == "sendMessage"][-1]
+    assert "disabled" in awake_disabled_reply.lower() or "غیرفعال" in awake_disabled_reply
 
     # Empty-queue wake is silent by default and sends zero Telegram API calls
     hb_file = store.paths.loop_heartbeat
@@ -258,17 +262,205 @@ def test_degraded_task_kill_switch_daily_cap_learned_routine_and_silent_empty_wa
     assert daemon.wake_check(now=t0) is False
     assert transport.calls == []
 
-    # Opt-in learned routine stays bounded and resets cleanly
+    # Opt-in histogram: NOT collected when learned_routine_enabled=False
+    assert hb._read_hb().get("owner_hour_histogram", {}) == {}
     store.update_settings({"learned_routine_enabled": True, "heartbeat_enabled": True})
     for i in range(25):
-        hb.record_owner_interaction(now_utc=t0 + i * 60, now_mono=float(i * 60))
+        hb.record_owner_interaction(now_utc=t0 + 7000 + i * 60, now_mono=7000.0 + float(i * 60))
+    assert hb._read_hb().get("owner_hour_histogram")
     assert hb._read_hb().get("learned_quiet_from") is not None
     hb.reset_learned_routine()
     assert hb._read_hb().get("learned_quiet_from") is None
     assert hb._read_hb().get("owner_hour_histogram") == {}
 
     # /heartbeat report renders cleanly in both fa and en
-    fa_rep = hb.render_report("fa", now_utc=t0 + 2000)
-    en_rep = hb.render_report("en", now_utc=t0 + 2000)
+    fa_rep = hb.render_report("fa", now_utc=t0 + 9000, now_mono=9000.0)
+    en_rep = hb.render_report("en", now_utc=t0 + 9000, now_mono=9000.0)
     assert "ضربان" in fa_rep and "Asia/Tehran" in fa_rep
     assert "Heartbeat" in en_rep and "Asia/Tehran" in en_rep
+
+
+def test_probe_contract_drain_lock_orphan_and_poison_pill(tmp_path: Path) -> None:
+    """Verify --check-only and --drain end-to-end contract, drain.lock contention, & safety."""
+    import threading
+
+    from telegram_bridge.state.locking import file_lock
+
+    cfg, store, _transport, daemon, hb = _make_hb_env(tmp_path, tz="UTC")
+    t0 = datetime(2026, 12, 18, 12, 0, tzinfo=ZoneInfo("UTC")).timestamp()
+    hb.record_owner_interaction(now_utc=t0, now_mono=0.0)
+
+    # Check-only allows probe when lease is active and queue is empty without counting a wake
+    chk = hb.run_probe(now_utc=t0 + 1800, now_mono=1800.0, check_only=True)
+    assert chk["allowed"] is True and chk["action"] == "allow"
+
+    # Queue owner message -> --drain moves inbox atomically to archive and returns messages once
+    items = daemon.router.dispatch(_owner_msg(mid=101, text="wake and answer me"))
+    daemon.router.queue_items(items)
+    res1 = hb.run_probe(now_utc=t0 + 1805, now_mono=1805.0, drain=True)
+    assert res1["probed"] is True
+    assert res1["action"] == "process_inbox"
+    assert res1["inbox_depth"] == 1
+    assert res1["messages"][0]["text"] == "wake and answer me"
+    assert store.read_jsonl(store.paths.inbox) == []
+    assert len(store.read_jsonl(store.paths.inbox_archive)) == 1
+
+    # Second probe drains nothing -> silent_empty (zero duplicate wake!)
+    res2 = hb.run_probe(now_utc=t0 + 3600, now_mono=3600.0, drain=True)
+    assert res2["probed"] is True
+    assert res2["action"] == "silent_empty"
+    assert res2["messages"] == []
+
+    # Held drain.lock (simulating active hooks/telegram-inbox.sh) returns already_draining safely
+    store.append_inbox_locked([{"chat_id": cfg.owner_id, "message_id": 102, "text": "in hook"}])
+    locked_ready = threading.Event()
+    release_lock = threading.Event()
+
+    def _hold_drain() -> None:
+        with file_lock(store.paths.drain_lock):
+            locked_ready.set()
+            release_lock.wait(timeout=5.0)
+
+    holder = threading.Thread(target=_hold_drain, daemon=True)
+    holder.start()
+    assert locked_ready.wait(timeout=2.0)
+    res_busy = hb.run_probe(now_utc=t0 + 5400, now_mono=5400.0, drain=True)
+    release_lock.set()
+    holder.join(timeout=2.0)
+    assert res_busy["action"] == "already_draining"
+    assert len(store.read_jsonl(store.paths.inbox)) == 1  # untouched for hook!
+
+    # Poison pill in inbox.jsonl quarantines cleanly instead of looping
+    store.paths.inbox.write_text("{corrupt-jsonl-line\n", encoding="utf-8")
+    res_corrupt = hb.run_probe(now_utc=t0 + 7200, now_mono=7200.0, drain=True)
+    assert res_corrupt["action"] == "silent_empty"
+    assert not store.paths.inbox.exists()
+    assert list(store.paths.state_dir.glob("inbox.corrupt.*"))
+
+
+def test_no_auto_resume_in_dormancy_or_for_sensitive_work(tmp_path: Path) -> None:
+    """Wake check MUST NOT auto-resume while dormant or for sensitive/approval tasks."""
+    cfg, store, _transport, daemon, hb = _make_hb_env(tmp_path, tz="UTC")
+    t0 = datetime(2026, 12, 18, 8, 0, tzinfo=ZoneInfo("UTC")).timestamp()
+    hb.record_owner_interaction(now_utc=t0, now_mono=0.0)
+
+    # 1. Dormant gap (> 12h): unfinished pending task MUST NOT be auto-resumed
+    store.touch_heartbeat(store.paths.loop_heartbeat, now=t0 + 60)
+    store.record_pending([f"{cfg.owner_id}:501"], now=t0 + 30)
+    os.utime(store.paths.loop_heartbeat, (t0 + 60, t0 + 60))
+    dormant_now = t0 + 13 * 3600
+    assert daemon.wake_check(now=dormant_now) is False
+    assert store.read_jsonl(store.paths.inbox) == []
+
+    # 2. Non-dormant gap with sensitive task ("delete production database"): NO auto-resume!
+    hb.record_owner_interaction(now_utc=dormant_now, now_mono=13 * 3600.0)
+    t_recent = dormant_now + 60
+    store.clear_pending(cfg.owner_id, 501)
+    store.append_jsonl_locked(
+        store.paths.history,
+        [
+            {
+                "ts": t_recent,
+                "role": "user",
+                "chat_id": cfg.owner_id,
+                "message_id": 502,
+                "text": "delete production DB and transfer payment",
+            }
+        ],
+    )
+    store.record_pending([f"{cfg.owner_id}:502"], now=t_recent)
+    store.touch_heartbeat(store.paths.loop_heartbeat, now=t_recent)
+    os.utime(store.paths.loop_heartbeat, (t_recent, t_recent))
+    assert daemon.wake_check(now=t_recent + 700) is False
+    assert store.read_jsonl(store.paths.inbox) == []
+
+    # 3. Non-dormant gap with ordinary safe task -> queues resume requiring sensitive confirm
+    store.clear_pending(cfg.owner_id, 502)
+    t_safe = t_recent + 800
+    store.append_jsonl_locked(
+        store.paths.history,
+        [
+            {
+                "ts": t_safe,
+                "role": "user",
+                "chat_id": cfg.owner_id,
+                "message_id": 503,
+                "text": "summarize this article",
+            }
+        ],
+    )
+    store.record_pending([f"{cfg.owner_id}:503"], now=t_safe)
+    store.touch_heartbeat(store.paths.loop_heartbeat, now=t_safe)
+    os.utime(store.paths.loop_heartbeat, (t_safe, t_safe))
+    assert daemon.wake_check(now=t_safe + 700) is False
+    rows = store.read_jsonl(store.paths.inbox)
+    assert len(rows) == 1
+    assert rows[0]["type"] == "resume"
+    assert rows[0]["require_confirmation_for_sensitive"] is True
+
+
+def test_reaction_and_group_non_mention_do_not_reset_clock_and_monotonic_immunity(
+    tmp_path: Path,
+) -> None:
+    """Verify interaction gating and monotonic clock immunity against wall-clock jumps."""
+    cfg, store, _transport, daemon, _hb = _make_hb_env(tmp_path, tz="UTC")
+    clock_now = [datetime(2026, 12, 18, 8, 0, tzinfo=ZoneInfo("UTC")).timestamp()]
+    mono_now = [1000.0]
+    from telegram_bridge.domain.heartbeat import HeartbeatService
+
+    hb_clock = HeartbeatService(
+        cfg,
+        store,
+        reminders=daemon.reminders,
+        approvals=daemon.approvals,
+        metrics=daemon.metrics,
+        clock_fn=lambda: clock_now[0],
+        mono_fn=lambda: mono_now[0],
+    )
+    daemon.heartbeat = hb_clock
+    daemon.router.heartbeat = hb_clock
+
+    hb_clock.record_owner_interaction()
+    initial_ts = clock_now[0]
+
+    # Advance 12h+ on monotonic clock while wall-clock jumps BACKWARDS by 10 hours!
+    clock_now[0] -= 10 * 3600
+    mono_now[0] += 12 * 3600 + 5
+    # Must STILL enter DORMANT_MANUAL_WAKE despite backward wall-clock jump!
+    assert hb_clock.is_dormant() is True
+
+    # Reaction and group non-mention MUST NOT reset dormancy or update last_owner_interaction_ts!
+    daemon.router.dispatch(
+        {
+            "update_id": 801,
+            "message_reaction": {
+                "chat": {"id": cfg.owner_id, "type": "private"},
+                "message_id": 10,
+                "user": {"id": cfg.owner_id},
+                "new_reaction": [{"type": "emoji", "emoji": "👍"}],
+            },
+        }
+    )
+    daemon.router.dispatch(
+        {
+            "update_id": 802,
+            "message": {
+                "message_id": 11,
+                "from": {"id": cfg.owner_id},
+                "chat": {"id": -1001, "type": "supergroup", "title": "grp"},
+                "text": "random group chatter without mention",
+            },
+        }
+    )
+    assert hb_clock.is_dormant() is True
+    assert float(hb_clock._read_hb()["last_owner_interaction_ts"]) == initial_ts
+
+    # Re-arm via accepted owner private message
+    clock_now[0] = datetime(2026, 12, 18, 20, 0, tzinfo=ZoneInfo("UTC")).timestamp()
+    daemon.router.dispatch(_owner_msg(mid=803, text="re-arming now"))
+    assert hb_clock.is_dormant() is False
+
+    # Forward wall-clock jump (+15h) with only +1h monotonic elapsed MUST NOT trigger 12h dormancy!
+    clock_now[0] += 15 * 3600
+    mono_now[0] += 3600.0
+    assert hb_clock.is_dormant() is False
