@@ -1,4 +1,4 @@
-"""Status, panel, diagnostics, and live self-test command handlers."""
+"""Unified /panel hub, plain-language status/diagnostics, /doctor, and /test handlers."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 from telegram_bridge.domain.commands_registry import CommandContext, CommandRegistry
+from telegram_bridge.errors import ErrorClass, ValidationError
 from telegram_bridge.logging_utils import scrub_secrets
 from telegram_bridge.presentation.html_render import html_split, visible_len
 from telegram_bridge.presentation.i18n import (
@@ -17,11 +18,21 @@ from telegram_bridge.presentation.i18n import (
     format_language_mode_label,
     t,
 )
-from telegram_bridge.presentation.keyboards import build_keyboard, build_menu_buttons
+from telegram_bridge.presentation.keyboards import (
+    build_keyboard,
+    build_menu_buttons,
+    build_panel_buttons,
+)
+from telegram_bridge.tz import (
+    format_local_time,
+    is_in_clock_window,
+    parse_hhmm,
+    resolve_owner_timezone,
+)
 
 
 class StatusCommands:
-    """Handles `/start`, `/menu`, `/help`, `/status`, `/panel`, `/diag`, `/test`."""
+    """Handles `/start`, `/menu`, `/help`, `/panel`, `/status`, `/diag`, `/doctor`, `/test`."""
 
     def __init__(self, ctx: CommandContext) -> None:
         self.ctx = ctx
@@ -29,8 +40,10 @@ class StatusCommands:
     def register(self, registry: CommandRegistry) -> None:
         registry.register(("/start", "/menu"), group="status", handler=self._cmd_menu)
         registry.register(("/help",), group="status", handler=self._cmd_help)
-        registry.register(("/status", "/panel"), group="status", handler=self._cmd_status)
+        registry.register(("/panel",), group="status", handler=self._cmd_panel)
+        registry.register(("/status",), group="status", handler=self._cmd_status)
         registry.register(("/diag",), group="status", handler=self._cmd_diag)
+        registry.register(("/doctor",), group="status", handler=self._cmd_doctor)
         registry.register(("/test",), group="status", handler=self._cmd_test)
 
     def _cmd_menu(
@@ -49,19 +62,36 @@ class StatusCommands:
         self.ctx.send_local(chat_id, t("help.body", lang))
         return []
 
-    def _cmd_status(
+    def _cmd_panel(
         self, _msg: Mapping[str, Any], chat_id: int | str, _args: str, lang: str
     ) -> list[dict[str, Any]]:
         self.ctx.send_local(
             chat_id,
-            self.status_text(),
-            buttons=[
-                [
-                    {"text": t("status.btn.refresh", lang), "data": "cmd:status"},
-                    {"text": t("status.btn.diag", lang), "data": "cmd:diag"},
-                ]
-            ],
+            self.panel_text(),
+            buttons=build_panel_buttons(lang),
         )
+        return []
+
+    def _cmd_status(
+        self, _msg: Mapping[str, Any], chat_id: int | str, _args: str, lang: str
+    ) -> list[dict[str, Any]]:
+        rows = [
+            [
+                {"text": t("status.btn.refresh", lang), "data": "cmd:status"},
+                {"text": t("status.btn.diag", lang), "data": "cmd:diag"},
+                {"text": t("status.btn.panel", lang), "data": "panel:main"},
+            ]
+        ]
+        if self.ctx.approvals.list_grants():
+            rows.append(
+                [
+                    {
+                        "text": t("status.btn.revoke_grants", lang),
+                        "data": "grant:revoke_all",
+                    }
+                ]
+            )
+        self.ctx.send_local(chat_id, self.status_text(), buttons=rows)
         return []
 
     def _cmd_diag(
@@ -70,7 +100,22 @@ class StatusCommands:
         self.ctx.send_local(
             chat_id,
             self.diag_text(),
-            buttons=[[{"text": t("diag.btn.refresh", lang), "data": "cmd:diag"}]],
+            buttons=[
+                [
+                    {"text": t("diag.btn.refresh", lang), "data": "cmd:diag"},
+                    {"text": t("panel.btn.back", lang), "data": "panel:main"},
+                ]
+            ],
+        )
+        return []
+
+    def _cmd_doctor(
+        self, _msg: Mapping[str, Any], chat_id: int | str, _args: str, lang: str
+    ) -> list[dict[str, Any]]:
+        self.ctx.send_local(
+            chat_id,
+            self.doctor_text(),
+            buttons=[[{"text": t("panel.btn.back", lang), "data": "panel:main"}]],
         )
         return []
 
@@ -83,45 +128,209 @@ class StatusCommands:
             threading.Thread(target=self.run_self_test, args=(chat_id,), daemon=True).start()
         return []
 
-    def status_text(self) -> str:
-        """Render localized concise bridge status summary."""
+    def _verdict_and_fault(self, now: float) -> tuple[str, str]:
+        """Return `(verdict_i18n_key, fault_i18n_key)` using heartbeat + local signals."""
+        settings = self.ctx.store.get_settings()
+        _, _tz_name, tz_err = resolve_owner_timezone(settings, self.ctx.config.timezone)
+        if tz_err is not None:
+            return "verdict.tz_invalid", "diag.fault.listener_crash"
+
+        last_err = self.ctx.get_last_error()
+        hb_svc = self.ctx.heartbeat
+        if hb_svc is not None:
+            diag = hb_svc.classify_health_fault(now, last_error=last_err)
+            return diag.verdict_key, diag.fault_key
+
+        loop_age = self.ctx.store.file_age(self.ctx.store.paths.loop_heartbeat, now)
+        low_err = last_err.lower()
+        if "401" in low_err or "unauthorized" in low_err:
+            return "verdict.auth_error", "diag.fault.telegram_outage"
+        if "409" in low_err or "conflict" in low_err:
+            return "verdict.conflict", "diag.fault.telegram_outage"
+        if "429" in low_err or ErrorClass.RATE_LIMIT.value in low_err:
+            return "verdict.rate_limited", "diag.fault.telegram_outage"
+        if loop_age is not None and loop_age > self.ctx.config.timing.wake_sleep_gap_s:
+            return "verdict.waiting_wake", "diag.fault.vm_sleep"
+        if loop_age is not None and loop_age > self.ctx.config.timing.loop_hb_stale_s:
+            return "verdict.degraded", "diag.fault.listener_crash"
+        if last_err:
+            return "verdict.degraded", "diag.fault.listener_crash"
+        return "verdict.normal", "diag.fault.healthy"
+
+    def panel_text(self) -> str:
+        """Render the unified `/panel` hub overview."""
         lang = self.ctx.language.resolve()
+        now = time.time()
+        settings = self.ctx.store.get_settings()
+        _, tz_name, _ = resolve_owner_timezone(settings, self.ctx.config.timezone)
+        verdict_key, _ = self._verdict_and_fault(now)
+        pending = self.ctx.store.read_pending()
+        grants = self.ctx.approvals.list_grants(now)
+        bot_handle = bidi_ltr(f"@{html.escape(self.ctx.config.bot_username)}")
+        return t(
+            "panel.title",
+            lang,
+            verdict=t(verdict_key, lang),
+            bot=bot_handle,
+            tz=bidi_ltr(html.escape(tz_name)),
+            local_time=bidi_ltr(format_local_time(now, tz_name, "%H:%M")),
+            pending=len(pending),
+            grants_n=len(grants),
+        )
+
+    def status_text(self) -> str:
+        """Render plain-language localized bridge status leading with a clear verdict."""
+        lang = self.ctx.language.resolve()
+        now = time.time()
+        settings = self.ctx.store.get_settings()
+        _, tz_name, _ = resolve_owner_timezone(settings, self.ctx.config.timezone)
+        verdict_key, _ = self._verdict_and_fault(now)
         pending = self.ctx.store.read_pending()
         lang_label = format_language_mode_label(
             self.ctx.language.mode(), lang, self.ctx.language.detected()
         )
+        loop_age = self.ctx.store.file_age(self.ctx.store.paths.loop_heartbeat, now)
+        listener_ok = loop_age is None or loop_age <= self.ctx.config.timing.loop_hb_stale_s
+        listener_state = t("status.listener_ok" if listener_ok else "status.listener_stale", lang)
         bot_handle = bidi_ltr(f"@{html.escape(self.ctx.config.bot_username)}")
-        return t(
+        body = t(
             "status.body",
             lang,
+            verdict=t(verdict_key, lang),
             bot=bot_handle,
             pending=len(pending),
             lang_label=html.escape(lang_label),
+            tz=bidi_ltr(html.escape(tz_name)),
+            listener_state=listener_state,
         )
+        grants = self.ctx.approvals.list_grants(now)
+        if grants:
+            listing = ", ".join(
+                f"{bidi_ltr(html.escape(cat))} ({max(1, int((exp - now) // 60))}m)"
+                for cat, exp in sorted(grants.items())
+            )
+        else:
+            listing = t("status.grants.none", lang)
+        return body + "\n" + t("status.grants", lang, grants=listing)
 
     def diag_text(self) -> str:
-        """Render localized operational diagnostics (no content or secrets)."""
+        """Render plain-language verdict + detailed operational diagnostics (no secrets)."""
         lang = self.ctx.language.resolve()
         now = time.time()
+        settings = self.ctx.store.get_settings()
+        _, tz_name, _ = resolve_owner_timezone(settings, self.ctx.config.timezone)
+        verdict_key, fault_key = self._verdict_and_fault(now)
         loop_age = self.ctx.store.file_age(self.ctx.store.paths.loop_heartbeat, now)
         hb_age = self.ctx.store.file_age(self.ctx.store.paths.listener_heartbeat, now)
         dropped = self.ctx.store.read_jsonl(self.ctx.store.paths.dropped)
         recent_dropped = sum(1 for d in dropped if now - float(d.get("ts", 0)) < 86400)
         inbox_n = len(self.ctx.store.read_jsonl(self.ctx.store.paths.inbox))
         pending = self.ctx.store.read_pending()
+        quarantine_n = len(self.ctx.store.list_quarantined_files())
         last_err = scrub_secrets(self.ctx.get_last_error() or "—")
+
+        metrics_summary = "—"
+        if self.ctx.metrics is not None:
+            snap = self.ctx.metrics.snapshot()
+            counters = snap.get("counters") or {}
+            errs = sum((snap.get("labeled") or {}).get("api_errors", {}).values())
+            metrics_summary = bidi_ltr(
+                f"rx={counters.get('updates_received', 0)} "
+                f"q={counters.get('queued_items', 0)} err={errs}"
+            )
+
         return t(
             "diag.body",
             lang,
+            verdict=t(verdict_key, lang),
+            fault=t(fault_key, lang),
+            tz=bidi_ltr(html.escape(tz_name)),
+            local_time=bidi_ltr(format_local_time(now, tz_name, "%Y-%m-%d %H:%M")),
             uptime=int(now - self.ctx.start_ts) // 60,
             pid=bidi_ltr(f"PID {os.getpid()}"),
             loop_age=int(loop_age) if loop_age is not None else -1,
             hb_age=int(hb_age) if hb_age is not None else -1,
             inbox_n=inbox_n,
             pending_n=len(pending),
+            quarantine_n=quarantine_n,
             dropped_n=recent_dropped,
+            metrics_summary=metrics_summary,
             last_error=bidi_ltr(html.escape(last_err)),
         )
+
+    def doctor_checks(self) -> list[tuple[bool, str, str]]:
+        """Run non-invasive local health checks (zero Telegram test spam, zero worker wake)."""
+        lang = self.ctx.language.resolve()
+        now = time.time()
+        settings = self.ctx.store.get_settings()
+        checks: list[tuple[bool, str, str]] = []
+
+        cfg_ok = self.ctx.config.is_owner_configured and self.ctx.config.is_bot_username_configured
+        checks.append((cfg_ok, t("doctor.chk.config", lang), t("doctor.fix.config", lang)))
+
+        _, tz_name, tz_err = resolve_owner_timezone(settings, self.ctx.config.timezone)
+        tz_ok = tz_err is None
+        try:
+            if "timezone" in settings:
+                from telegram_bridge.tz import validate_timezone
+
+                validate_timezone(str(settings["timezone"]))
+        except ValidationError:
+            tz_ok = False
+        checks.append(
+            (
+                tz_ok,
+                t("doctor.chk.timezone", lang, tz=bidi_ltr(html.escape(tz_name))),
+                t("doctor.fix.timezone", lang),
+            )
+        )
+
+        fw_ok = self.ctx.config.is_owner_configured and self.ctx.store.is_chat_allowed(
+            self.ctx.config.owner_id
+        )
+        checks.append((fw_ok, t("doctor.chk.firewall", lang), t("doctor.fix.firewall", lang)))
+
+        loop_age = self.ctx.store.file_age(self.ctx.store.paths.loop_heartbeat, now)
+        conflict_err = "409" in self.ctx.get_last_error()
+        consumer_ok = (not conflict_err) and (
+            loop_age is None or loop_age <= self.ctx.config.timing.loop_hb_stale_s
+        )
+        checks.append((consumer_ok, t("doctor.chk.consumer", lang), t("doctor.fix.consumer", lang)))
+
+        q_from = str(settings.get("quiet_from") or "")
+        q_to = str(settings.get("quiet_to") or "")
+        sq_from = str(settings.get("sleep_quiet_from") or "00:00")
+        sq_to = str(settings.get("sleep_quiet_to") or "07:00")
+        settings_ok = (
+            parse_hhmm(q_from) is not None
+            and parse_hhmm(q_to) is not None
+            and parse_hhmm(sq_from) is not None
+            and parse_hhmm(sq_to) is not None
+        )
+        _ = is_in_clock_window
+        checks.append((settings_ok, t("doctor.chk.settings", lang), t("doctor.fix.settings", lang)))
+
+        quarantined = self.ctx.store.list_quarantined_files()
+        state_ok = len(quarantined) == 0
+        checks.append(
+            (
+                state_ok,
+                t("doctor.chk.state", lang, quarantine_n=len(quarantined)),
+                t("doctor.fix.state", lang),
+            )
+        )
+        return checks
+
+    def doctor_text(self) -> str:
+        """Format `/doctor` results with pass/fail and actionable fixes."""
+        lang = self.ctx.language.resolve()
+        lines = [
+            t("doctor.pass", lang, label=label)
+            if ok
+            else t("doctor.fail", lang, label=label, fix=fix)
+            for ok, label, fix in self.doctor_checks()
+        ]
+        return t("doctor.title", lang, lines="\n".join(lines))
 
     def run_self_test(self, chat_id: int | str) -> list[tuple[str, bool]]:
         """Execute live self-test strictly on owner chat and delete all temporary messages."""

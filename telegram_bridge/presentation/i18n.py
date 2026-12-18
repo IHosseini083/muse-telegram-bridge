@@ -94,29 +94,163 @@ FA_CATALOG: dict[str, str] = {
     "cmd.unknown": f"دستور ناشناخته است. {LRI}/help{PDI} را بزن.",
     "cmd.new.done": "🆕 گفت‌وگوی تازه شروع شد.",
     "cmd.retry.empty": "چیزی برای تلاش دوباره نیست.",
-    # Status & diagnostics
+    # Status, unified panel, diagnostics, doctor & heartbeat
+    "verdict.normal": "🟢 همه چیز عادی و فعال است.",
+    "verdict.waiting_wake": "🟡 منتظر بیدار شدن Muse — پیام‌ها در صف می‌مانند.",
+    "verdict.rate_limited": "🟡 تلگرام موقتاً محدودیت سرعت اعمال کرده است.",
+    "verdict.auth_error": "🔴 خطای احراز هویت ربات — اتصال توکن باید دوباره انجام شود.",
+    "verdict.conflict": f"🔴 تداخل دریافت ({LRI}409{PDI}) — مصرف‌کننده تکراری یا وب‌هوک فعال است.",
+    "verdict.degraded": "🟠 اختلال موقت در ارتباط با تلگرام یا اجرای کار.",
+    "verdict.dormant": "⚪️ حالت خواب طولانی (بیش از ۱۲ ساعت بدون تعامل) — نیاز به بیدار کردن دستی.",
+    "verdict.tz_invalid": "🔴 منطقه زمانی نامعتبر است — لطفاً منطقه زمانی معتبر تنظیم کن.",
     "status.body": (
         "📡 <b>وضعیت پل</b>\n"
+        "{verdict}\n\n"
         "ربات: {bot}\n"
         "کارهای فعال: {pending}\n"
-        "زبان: {lang_label}\n"
-        "شنونده: فعال ✅"
+        "زبان: {lang_label} · منطقه زمانی: {tz}\n"
+        "شنونده: {listener_state}"
     ),
+    "status.listener_ok": "فعال ✅",
+    "status.listener_stale": "مکث / خواب ⏸",
     "status.btn.refresh": "🔄 تازه‌سازی",
     "status.btn.diag": "🩺 عیب‌یابی",
     "status.grants": "🔐 مجوزهای نشست فعال: {grants}",
     "status.grants.none": "ندارد",
     "status.btn.revoke_grants": "🚫 لغو همه مجوزها",
     "grants.revoked": "🚫 همه مجوزهای نشست لغو شدند.",
+    "status.btn.panel": "🎛 پنل",
+    "panel.title": (
+        "🎛 <b>پنل یکپارچه پل</b>\n"
+        "{verdict}\n\n"
+        "ربات: {bot} · منطقه زمانی: {tz} ({local_time})\n"
+        "کارهای فعال: {pending} · مجوزهای نشست: {grants_n}"
+    ),
+    "panel.btn.status": "📡 وضعیت",
+    "panel.btn.settings": "⚙️ تنظیمات",
+    "panel.btn.grants": "🔐 مجوزهای نشست",
+    "panel.btn.heartbeat": "💓 ضربان و خواب",
+    "panel.btn.diag": "🩺 عیب‌یابی",
+    "panel.btn.doctor": "🩺 بررسی سلامت",
+    "panel.btn.back": "⬅️ بازگشت به پنل",
+    "panel.grants.title": "🔐 <b>مجوزهای نشست فعال (حداکثر ۲ ساعت)</b>\n{lines}",
+    "panel.grants.empty": "هیچ مجوز نشست فعالی ثبت نشده است.",
+    "panel.grants.btn.revoke": "🗑 لغو همه مجوزها",
+    "panel.grants.confirm": "⚠️ همه مجوزهای موقت نشست لغو شوند؟",
+    "panel.grants.btn.yes": "✅ بله، لغو کن",
+    "panel.grants.btn.no": "❌ نه",
+    "panel.grants.revoked": "✅ همه مجوزهای نشست لغو شدند.",
     "diag.body": (
         "🩺 <b>عیب‌یابی</b>\n"
+        "{verdict}\n\n"
+        "علت احتمالی: {fault}\n"
+        "منطقه زمانی: {tz} ({local_time})\n"
         "آپتایم شنونده: {uptime} دقیقه · {pid}\n"
         "ضربان حلقه: {loop_age} ثانیه پیش · ضربان شنونده: {hb_age} ثانیه پیش\n"
-        "صف ورودی: {inbox_n} · کارهای فعال: {pending_n}\n"
+        "صف ورودی: {inbox_n} · کارهای فعال: {pending_n} · قرنطینه: {quarantine_n}\n"
         "غریبه‌های ردشده (۲۴ ساعت): {dropped_n}\n"
+        "آمار محلی: {metrics_summary}\n"
         "آخرین خطا: {last_error}"
     ),
     "diag.btn.refresh": "🔄 تازه‌سازی",
+    "diag.btn.bundle": "📦 خروجی عیب‌یابی",
+    "diag.bundle.sent": "📦 بسته عیب‌یابی بدون رمز و بدون متن پیام‌ها ارسال شد.",
+    "diag.fault.healthy": "سالم (عملکرد عادی)",
+    "diag.fault.vm_sleep": "خواب ماشین مجازی Muse",
+    "panel.fault.none": "—",
+    "diag.fault.listener_crash": "توقف یا خطای پردازش شنونده",
+    "diag.fault.telegram_outage": "خطا یا محدودیت سمت تلگرام/شبکه",
+    "diag.fault.hook_stall": "تأخیر در تخلیه صف یا هوک",
+    "doctor.title": "🩺 <b>بررسی سلامت پل (Doctor)</b>\n{lines}",
+    "doctor.pass": "✅ {label}",
+    "doctor.fail": "❌ {label} — <i>راهکار: {fix}</i>",
+    "doctor.chk.config": "پیکربندی مالک و ربات",
+    "doctor.fix.config": f"مقادیر معتبر در {LRI}config.local.json{PDI} یا متغیرهای محیطی تنظیم کن.",
+    "doctor.chk.timezone": "منطقه زمانی مالک ({tz})",
+    "doctor.fix.timezone": f"با {LRI}/timezone Asia/Tehran{PDI} یک منطقه معتبر تنظیم کن.",
+    "doctor.chk.firewall": "فایروال اختصاصی مالک",
+    "doctor.fix.firewall": f"مطمئن شو {LRI}owner_id > 0{PDI} و چت‌های مجاز فقط متعلق به مالک است.",
+    "doctor.chk.consumer": "تک‌مصرف‌کننده و تازگی ضربان",
+    "doctor.fix.consumer": f"یک پروسه {LRI}listener.py{PDI} فعال بدون خطای {LRI}409{PDI} اجرا کن.",
+    "doctor.chk.settings": "تنظیمات و بازه ساعات",
+    "doctor.fix.settings": "ساعات سکوت و آستانه‌های تنظیمات را بررسی کن.",
+    "doctor.chk.state": "سلامت فایل‌های وضعیت ({quarantine_n} قرنطینه)",
+    "doctor.fix.state": "فایل‌های خراب قرنطینه‌شده را بررسی و پاک‌سازی کن.",
+    "tz.current": "🕒 منطقه زمانی فعلی: {tz}\nساعت محلی: {local_time}",
+    "tz.updated": "✅ منطقه زمانی به {tz} تغییر کرد (ساعت محلی: {local_time}).",
+    "tz.invalid": "❌ منطقه زمانی {tz} معتبر نیست. آخرین مقدار معتبر ({current}) حفظ شد.",
+    "tz.usage": f"قالب: <code>{LRI}/timezone Asia/Tehran{PDI}</code>",
+    # Error contract (what happened -> safety -> next action)
+    "err.contract": "⚠️ <b>{what}</b>\n{safety}\n➡️ {next}",
+    "err.safe.yes": "پیام و کار شما محفوظ است و از دست نرفته.",
+    "err.safe.unknown": "لطفاً وضعیت آخرین کار را در پنل بررسی کن.",
+    "err.auth.what": "احراز هویت ربات با تلگرام ناموفق بود.",
+    "err.auth.next": "توکن ربات را فقط از طریق فرم امن Muse دوباره متصل کن.",
+    "err.forbidden.what": "دسترسی به این چت یا عملیات مجاز نیست.",
+    "err.forbidden.next": "در چت خصوصی خودت پیام بده یا ابتدا در ربات Start را بزن.",
+    "err.conflict.what": "تداخل هم‌زمانی در دریافت پیام‌ها رخ داد.",
+    "err.conflict.next": "بررسی کن فقط یک شنونده فعال باشد و وب‌هوک خاموش بماند.",
+    "err.rate_limit.what": "تلگرام به دلیل تعداد درخواست زیاد محدودیت موقت اعمال کرد.",
+    "err.rate_limit.next": "چند ثانیه صبر کن و در صورت نیاز دوباره امتحان کن.",
+    "err.telegram_5xx.what": "سرورهای تلگرام خطای موقت برگرداندند.",
+    "err.telegram_5xx.next": "لحظاتی دیگر دوباره تلاش کن.",
+    "err.network_timeout.what": "ارتباط شبکه با تلگرام با وقفه یا خطا روبه‌رو شد.",
+    "err.network_timeout.next": "اتصال شبکه ماشین Muse را بررسی کن و دوباره امتحان کن.",
+    "err.state_corruption.what": "یک فایل وضعیت خراب شناسایی و قرنطینه شد.",
+    "err.state_corruption.next": f"وضعیت به حالت امن بازنشانی شد؛ با {LRI}/doctor{PDI} بررسی کن.",
+    "err.user_input.what": "فرمت یا پارامتر ورودی معتبر نبود.",
+    "err.user_input.next": "ورودی را اصلاح کن و دوباره بفرست.",
+    "err.unknown.what": "خطای غیرمنتظره‌ای هنگام انجام عملیات رخ داد.",
+    "err.unknown.next": f"با {LRI}/diag{PDI} جزئیات را ببین یا دوباره تلاش کن.",
+    "err.btn.retry": "🔄 تلاش دوباره",
+    # Heartbeat & adaptive sleep
+    "hb.title": (
+        "💓 <b>وضعیت ضربان و بیداری</b>\n"
+        "حالت: <b>{mode}</b>\n"
+        "دلیل سطح: {reason}\n"
+        "منطقه زمانی: {tz} · ساعت محلی: {local_time}\n"
+        "انقضای اجاره فعال: {lease_expiry}\n"
+        "آخرین تعامل مالک: {last_owner_ago} · تا قطع ۱۲ ساعته: {cutoff_remaining}\n"
+        "آخرین ضربان حلقه: {last_hb}\n"
+        "آخرین وقفه خواب: {last_gap}\n"
+        "بیداری ۲۴ ساعت اخیر: {wakes_24h}\n"
+        "صف پردازش‌شده در بیداری: {wake_processed}\n"
+        "آخرین خطا: {last_err_class}\n"
+        "بررسی بعدی: {next_probe}"
+    ),
+    "hb.mode.off": "خاموش (Kill Switch)",
+    "hb.mode.awake": "بیدار (عادی)",
+    "hb.mode.lease_active": "اجاره کامل فعال (پایش عادی)",
+    "hb.mode.idle": "آماده‌باش کم‌مصرف (کاهش تدریجی نرخ)",
+    "hb.mode.sleep_allowed": "خواب مجاز (بدون پایش)",
+    "hb.mode.asleep_unknown": "خواب نامشخص",
+    "hb.mode.probing": "در حال پایش",
+    "hb.mode.degraded": "کار بدون پیشرفت (نیاز به بررسی)",
+    "hb.mode.dormant_manual_wake": "غیرفعال ۱۲ ساعته (نیاز به بیداری دستی)",
+    "hb.reason.kill_switch": "ضربان با دستور خاموش شده است",
+    "hb.reason.dormant_cutoff": "بیش از ۱۲ ساعت بدون تعامل مالک",
+    "hb.reason.explicit_awake": f"اجاره دستی {LRI}/awake{PDI} فعال است",
+    "hb.reason.active_lease": "تعامل اخیر مالک در پنجره اجاره کامل",
+    "hb.reason.active_task": "کار در حال اجرا یا یادآوری/تأیید پیش‌رو مانع خواب است",
+    "hb.reason.idle_backoff": "اجاره کامل تمام شده؛ پایش با فاصله تدریجی تا آستانه خواب",
+    "hb.reason.sleep_threshold": "سکوت از آستانه بیداری ({threshold} دقیقه) گذشت و کاری فعال نیست",
+    "hb.reason.degraded_task": "کار فعال بیش از حد بدون پیشرفت مانده است",
+    "hb.btn.enable": "▶️ روشن کردن ضربان",
+    "hb.btn.disable": "⏹ خاموش کردن ضربان",
+    "hb.btn.refresh": "🔄 تازه‌سازی",
+    "hb.btn.reset_routine": "🧹 بازنشانی الگوی یادگرفته‌شده",
+    "hb.btn.reset_confirm": "✅ تأیید بازنشانی الگو",
+    "hb.enabled": "💓 ضربان روشن شد.",
+    "hb.disabled": "🛑 کلید اضطراری ضربان فعال شد — پایش بیداری متوقف شد.",
+    "hb.awake.set": "🔋 اجاره بیداری تا {until} ({tz}) فعال شد.",
+    "hb.awake.clamped": (
+        "🔋 اجاره بیداری تا {until} ({tz}) تنظیم شد (محدود به سقف باقی‌مانده ۱۲ ساعته)."
+    ),
+    "hb.awake.off": "🌙 اجاره دستی بیداری لغو شد.",
+    "hb.awake.usage": (
+        f"قالب: <code>{LRI}/awake 2h{PDI}</code> یا <code>{LRI}/awake off{PDI}</code>"
+    ),
+    "hb.routine.reset": "🧹 الگوی محلی ساعات خواب بازنشانی شد.",
     # Settings & language
     "settings.title": "⚙️ <b>تنظیمات</b>",
     "settings.length": "📏 طول پاسخ: {value}",
@@ -310,29 +444,165 @@ EN_CATALOG: dict[str, str] = {
     "cmd.unknown": "Unknown command. Send /help to see available commands.",
     "cmd.new.done": "🆕 Started a new conversation.",
     "cmd.retry.empty": "Nothing to retry yet.",
-    # Status & diagnostics
+    # Status, unified panel, diagnostics, doctor & heartbeat
+    "verdict.normal": "🟢 Operating normally.",
+    "verdict.waiting_wake": "🟡 Waiting for Muse to wake — messages stay queued.",
+    "verdict.rate_limited": "🟡 Telegram is rate-limiting requests temporarily.",
+    "verdict.auth_error": "🔴 Bot authentication failed — reconnect the token securely.",
+    "verdict.conflict": "🔴 Update conflict (409) — duplicate consumer or active webhook.",
+    "verdict.degraded": "🟠 Temporary transport or task degradation detected.",
+    "verdict.dormant": "⚪️ Dormant (>12h without owner activity) — manual wake required.",
+    "verdict.tz_invalid": "🔴 Owner timezone is invalid — please set a valid IANA timezone.",
     "status.body": (
         "📡 <b>Bridge Status</b>\n"
+        "{verdict}\n\n"
         "Bot: {bot}\n"
         "Active tasks: {pending}\n"
-        "Language: {lang_label}\n"
-        "Listener: active ✅"
+        "Language: {lang_label} · Timezone: {tz}\n"
+        "Listener: {listener_state}"
     ),
+    "status.listener_ok": "active ✅",
+    "status.listener_stale": "paused / asleep ⏸",
     "status.btn.refresh": "🔄 Refresh",
     "status.btn.diag": "🩺 Diagnostics",
     "status.grants": "🔐 Active session grants: {grants}",
     "status.grants.none": "none",
     "status.btn.revoke_grants": "🚫 Revoke all grants",
     "grants.revoked": "🚫 All session grants revoked.",
+    "status.btn.panel": "🎛 Panel",
+    "panel.title": (
+        "🎛 <b>Unified Bridge Panel</b>\n"
+        "{verdict}\n\n"
+        "Bot: {bot} · Timezone: {tz} ({local_time})\n"
+        "Active tasks: {pending} · Session grants: {grants_n}"
+    ),
+    "panel.btn.status": "📡 Status",
+    "panel.btn.settings": "⚙️ Settings",
+    "panel.btn.grants": "🔐 Session grants",
+    "panel.btn.heartbeat": "💓 Heartbeat",
+    "panel.btn.diag": "🩺 Diagnostics",
+    "panel.btn.doctor": "🩺 Health check",
+    "panel.btn.back": "⬅️ Back to panel",
+    "panel.grants.title": "🔐 <b>Active Session Grants (2h cap)</b>\n{lines}",
+    "panel.grants.empty": "No active session grants.",
+    "panel.grants.btn.revoke": "🗑 Revoke all grants",
+    "panel.grants.confirm": "⚠️ Revoke all temporary session grants?",
+    "panel.grants.btn.yes": "✅ Yes, revoke",
+    "panel.grants.btn.no": "❌ No",
+    "panel.grants.revoked": "✅ All session grants revoked.",
     "diag.body": (
         "🩺 <b>Diagnostics</b>\n"
+        "{verdict}\n\n"
+        "Likely cause: {fault}\n"
+        "Timezone: {tz} ({local_time})\n"
         "Listener uptime: {uptime} min · {pid}\n"
         "Loop heartbeat: {loop_age}s ago · Listener heartbeat: {hb_age}s ago\n"
-        "Inbox queue: {inbox_n} · Active tasks: {pending_n}\n"
+        "Inbox queue: {inbox_n} · Active tasks: {pending_n} · Quarantined: {quarantine_n}\n"
         "Strangers dropped (24h): {dropped_n}\n"
+        "Local metrics: {metrics_summary}\n"
         "Last error: {last_error}"
     ),
     "diag.btn.refresh": "🔄 Refresh",
+    "diag.btn.bundle": "📦 Export diagnostics",
+    "diag.bundle.sent": "📦 Exported redacted diagnostics bundle (no secrets or message content).",
+    "diag.fault.healthy": "Healthy (operating normally)",
+    "diag.fault.vm_sleep": "Muse VM sleep",
+    "panel.fault.none": "—",
+    "diag.fault.listener_crash": "Listener process crash or stall",
+    "diag.fault.telegram_outage": "Telegram API outage or rate limit",
+    "diag.fault.hook_stall": "Inbox drain or hook stall",
+    "doctor.title": "🩺 <b>Bridge Doctor</b>\n{lines}",
+    "doctor.pass": "✅ {label}",
+    "doctor.fail": "❌ {label} — <i>Fix: {fix}</i>",
+    "doctor.chk.config": "Owner & bot configuration",
+    "doctor.fix.config": "Set valid owner_id and bot_username in config.local.json or env vars.",
+    "doctor.chk.timezone": "Owner timezone ({tz})",
+    "doctor.fix.timezone": "Run /timezone Asia/Tehran (or your IANA zone).",
+    "doctor.chk.firewall": "Owner-only firewall",
+    "doctor.fix.firewall": "Ensure owner_id > 0 and allowed chats belong only to the owner.",
+    "doctor.chk.consumer": "Single consumer & heartbeat freshness",
+    "doctor.fix.consumer": "Ensure a single listener.py process is running with no 409 conflicts.",
+    "doctor.chk.settings": "Settings & clock windows",
+    "doctor.fix.settings": "Verify quiet hours and adaptive sleep thresholds.",
+    "doctor.chk.state": "State health ({quarantine_n} quarantined)",
+    "doctor.fix.state": "Inspect and clean up quarantined *.corrupt.* state files.",
+    "tz.current": "🕒 Current timezone: {tz}\nLocal time: {local_time}",
+    "tz.updated": "✅ Timezone updated to {tz} (local time: {local_time}).",
+    "tz.invalid": "❌ Invalid timezone {tz}. Kept last valid value ({current}).",
+    "tz.usage": "Usage: <code>/timezone Asia/Tehran</code>",
+    # Error contract (what happened -> safety -> next action)
+    "err.contract": "⚠️ <b>{what}</b>\n{safety}\n➡️ {next}",
+    "err.safe.yes": "Your message and task are safe and were not lost.",
+    "err.safe.unknown": "Check your latest task status in /panel.",
+    "err.auth.what": "Bot authentication with Telegram failed.",
+    "err.auth.next": "Reconnect the bot token via Muse's secure credential form.",
+    "err.forbidden.what": "This chat or action is not permitted.",
+    "err.forbidden.next": "Message the bot in your private chat and ensure Start was pressed.",
+    "err.conflict.what": "A concurrent update-consumer conflict occurred.",
+    "err.conflict.next": "Verify only one listener process is running and webhooks stay disabled.",
+    "err.rate_limit.what": "Telegram temporarily rate-limited requests.",
+    "err.rate_limit.next": "Wait a few seconds and retry if needed.",
+    "err.telegram_5xx.what": "Telegram servers returned a temporary server error.",
+    "err.telegram_5xx.next": "Try again shortly.",
+    "err.network_timeout.what": "Network connection to Telegram timed out or failed.",
+    "err.network_timeout.next": "Check the Muse VM network connection and retry.",
+    "err.state_corruption.what": "A corrupted state file was detected and quarantined.",
+    "err.state_corruption.next": "Safe defaults were restored; run /doctor to inspect.",
+    "err.user_input.what": "The input format or parameter was invalid.",
+    "err.user_input.next": "Adjust the input and try again.",
+    "err.unknown.what": "An unexpected error occurred.",
+    "err.unknown.next": "Check /diag for details or retry.",
+    "err.btn.retry": "🔄 Retry",
+    # Heartbeat & adaptive sleep
+    "hb.title": (
+        "💓 <b>Heartbeat &amp; Wake Status</b>\n"
+        "Mode: <b>{mode}</b>\n"
+        "Tier reason: {reason}\n"
+        "Timezone: {tz} · Local time: {local_time}\n"
+        "Active lease expiry: {lease_expiry}\n"
+        "Last owner activity: {last_owner_ago} · Until 12h cutoff: {cutoff_remaining}\n"
+        "Last loop heartbeat: {last_hb}\n"
+        "Last detected sleep gap: {last_gap}\n"
+        "Wakes in last 24h: {wakes_24h}\n"
+        "Queued items processed on wake: {wake_processed}\n"
+        "Last error class: {last_err_class}\n"
+        "Next scheduled probe: {next_probe}"
+    ),
+    "hb.mode.off": "Off (Kill Switch)",
+    "hb.mode.awake": "Awake (normal)",
+    "hb.mode.lease_active": "Full-rate lease active",
+    "hb.mode.idle": "Idle (progressive backoff)",
+    "hb.mode.sleep_allowed": "Sleep-allowed (probing paused)",
+    "hb.mode.asleep_unknown": "Asleep (unknown)",
+    "hb.mode.probing": "Probing",
+    "hb.mode.degraded": "Degraded (task stalled)",
+    "hb.mode.dormant_manual_wake": "Dormant (12h cutoff — manual wake required)",
+    "hb.reason.kill_switch": "Heartbeat disabled via kill switch",
+    "hb.reason.dormant_cutoff": "12+ hours with no owner interaction",
+    "hb.reason.explicit_awake": "Explicit /awake lease is active",
+    "hb.reason.active_lease": "Recent owner activity within full-rate lease window",
+    "hb.reason.active_task": (
+        "Active task, queued item, approval, or imminent reminder prevents sleep"
+    ),
+    "hb.reason.idle_backoff": (
+        "Full-rate lease expired; probing with progressive backoff until sleep threshold"
+    ),
+    "hb.reason.sleep_threshold": "Silence exceeded {threshold} min threshold with no active task",
+    "hb.reason.degraded_task": "Active task exceeded no-progress threshold",
+    "hb.btn.enable": "▶️ Enable heartbeat",
+    "hb.btn.disable": "⏹ Disable heartbeat",
+    "hb.btn.refresh": "🔄 Refresh",
+    "hb.btn.reset_routine": "🧹 Reset learned routine",
+    "hb.btn.reset_confirm": "✅ Confirm reset",
+    "hb.enabled": "💓 Heartbeat enabled.",
+    "hb.disabled": "🛑 Heartbeat kill switch activated — wake probing stopped.",
+    "hb.awake.set": "🔋 Awake lease set until {until} ({tz}).",
+    "hb.awake.clamped": (
+        "🔋 Awake lease set until {until} ({tz}) (clamped to remaining 12h inactivity budget)."
+    ),
+    "hb.awake.off": "🌙 Explicit awake lease cleared.",
+    "hb.awake.usage": "Usage: <code>/awake 2h</code> or <code>/awake off</code>",
+    "hb.routine.reset": "🧹 Local learned sleep histogram reset.",
     # Settings & language
     "settings.title": "⚙️ <b>Settings</b>",
     "settings.length": "📏 Answer length: {value}",
@@ -529,6 +799,10 @@ COMMANDS_FA: tuple[tuple[str, str], ...] = (
     ("summary", "📝 خلاصه"),
     ("panel", "🎛 پنل وضعیت"),
     ("diag", "🩺 عیب‌یابی"),
+    ("doctor", "🩺 بررسی سلامت"),
+    ("heartbeat", "💓 وضعیت ضربان"),
+    ("awake", "🔋 اجاره بیداری"),
+    ("timezone", "🕒 منطقه زمانی"),
     ("test", "🧪 خودآزمایی"),
 )
 
@@ -558,6 +832,10 @@ COMMANDS_EN: tuple[tuple[str, str], ...] = (
     ("summary", "📝 Summary"),
     ("panel", "🎛 Status panel"),
     ("diag", "🩺 Diagnostics"),
+    ("doctor", "🩺 Health check"),
+    ("heartbeat", "💓 Heartbeat status"),
+    ("awake", "🔋 Awake lease"),
+    ("timezone", "🕒 Owner timezone"),
     ("test", "🧪 Self-test"),
 )
 

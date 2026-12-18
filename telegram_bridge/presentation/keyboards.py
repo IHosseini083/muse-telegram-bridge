@@ -45,6 +45,44 @@ def build_menu_buttons(lang: str = DEFAULT_LOCALE) -> list[list[dict[str, Any]]]
     ]
 
 
+def build_panel_buttons(lang: str = DEFAULT_LOCALE) -> list[list[dict[str, Any]]]:
+    """Build the unified `/panel` hub inline keyboard."""
+    return [
+        [
+            {"text": t("panel.btn.status", lang), "data": "panel:status"},
+            {"text": t("panel.btn.settings", lang), "data": "panel:settings"},
+        ],
+        [
+            {"text": t("panel.btn.grants", lang), "data": "panel:grants"},
+            {"text": t("panel.btn.heartbeat", lang), "data": "panel:heartbeat"},
+        ],
+        [
+            {"text": t("panel.btn.diag", lang), "data": "panel:diag"},
+            {"text": t("panel.btn.doctor", lang), "data": "panel:doctor"},
+        ],
+    ]
+
+
+def build_heartbeat_buttons(
+    enabled: bool,
+    learned_enabled: bool,
+    lang: str = DEFAULT_LOCALE,
+) -> list[list[dict[str, Any]]]:
+    """Build inline controls for `/heartbeat` and the panel heartbeat tab."""
+    toggle_btn = (
+        {"text": t("hb.btn.disable", lang), "data": "hb:off", "style": "danger"}
+        if enabled
+        else {"text": t("hb.btn.enable", lang), "data": "hb:on", "style": "success"}
+    )
+    rows: list[list[dict[str, Any]]] = [
+        [toggle_btn, {"text": t("hb.btn.refresh", lang), "data": "hb:refresh"}],
+    ]
+    if learned_enabled:
+        rows.append([{"text": t("hb.btn.reset_routine", lang), "data": "hb:reset_routine"}])
+    rows.append([{"text": t("panel.btn.back", lang), "data": "panel:main"}])
+    return rows
+
+
 def build_language_buttons(
     current_mode: str,
     lang: str = DEFAULT_LOCALE,

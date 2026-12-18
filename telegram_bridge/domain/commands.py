@@ -150,8 +150,14 @@ class CommandHandler:
     def status_text(self) -> str:
         return self.status_cmds.status_text()
 
+    def panel_text(self) -> str:
+        return self.status_cmds.panel_text()
+
     def diag_text(self) -> str:
         return self.status_cmds.diag_text()
+
+    def doctor_text(self) -> str:
+        return self.status_cmds.doctor_text()
 
     def export_history(self, thread_id: int | str | None) -> Path:
         return self.history_cmds.export_history(thread_id)

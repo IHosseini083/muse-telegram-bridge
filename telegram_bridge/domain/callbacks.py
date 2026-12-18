@@ -15,16 +15,19 @@ from telegram_bridge.domain.language import LanguageService
 from telegram_bridge.domain.reminders import ReminderService
 from telegram_bridge.presentation.i18n import (
     LANGUAGE_MODES,
+    bidi_ltr,
     format_language_mode_label,
     t,
 )
 from telegram_bridge.presentation.keyboards import (
     build_keyboard,
     build_language_buttons,
+    build_panel_buttons,
     build_settings_buttons,
 )
 from telegram_bridge.state.store import StateStore
 from telegram_bridge.transport.protocol import TelegramTransport
+from telegram_bridge.tz import format_local_time, resolve_owner_timezone
 
 _PERSISTENT_PREFIXES: tuple[str, ...] = (
     "act:",
@@ -39,6 +42,9 @@ _PERSISTENT_PREFIXES: tuple[str, ...] = (
     "undo:",
     "img:",
     "mode:",
+    "panel:",
+    "hb:",
+    "diag:",
 )
 
 
@@ -175,6 +181,8 @@ class CallbackHandler:
             return []
         if data.startswith("set:"):
             return self._handle_settings(chat_id, msg_id, data[4:])
+        if data.startswith("panel:"):
+            return self._handle_panel(chat_id, msg_id, data[6:])
         if data.startswith("lang:"):
             return self._handle_language_pick(chat_id, msg_id, data[5:])
         if data.startswith("stop:"):
@@ -231,6 +239,138 @@ class CallbackHandler:
                 }
             ]
 
+        self.commands.send_local(chat_id, t("callback.stale", lang))
+        return []
+
+    def _edit_or_send(
+        self,
+        chat_id: int | str,
+        msg_id: Any,
+        text: str,
+        buttons: list[list[dict[str, Any]]] | None = None,
+    ) -> None:
+        if isinstance(msg_id, int):
+            markup = build_keyboard(
+                buttons if buttons is not None else [], limits=self.config.limits
+            )
+            res = self.transport.call(
+                "editMessageText",
+                {
+                    "chat_id": chat_id,
+                    "message_id": msg_id,
+                    "text": text,
+                    "parse_mode": "HTML",
+                    "reply_markup": markup,
+                },
+                no_log=True,
+            )
+            if res.get("ok"):
+                return
+        self.commands.send_local(chat_id, text, buttons=buttons)
+
+    def _handle_panel(self, chat_id: int | str, msg_id: Any, tab: str) -> list[dict[str, Any]]:
+        lang = self._lang()
+        if tab == "main":
+            self._edit_or_send(
+                chat_id, msg_id, self.commands.panel_text(), build_panel_buttons(lang)
+            )
+            return []
+        if tab == "status":
+            self._edit_or_send(
+                chat_id,
+                msg_id,
+                self.commands.status_text(),
+                [
+                    [
+                        {"text": t("status.btn.refresh", lang), "data": "panel:status"},
+                        {"text": t("panel.btn.back", lang), "data": "panel:main"},
+                    ]
+                ],
+            )
+            return []
+        if tab == "settings":
+            cur = self.store.get_settings()
+            self._edit_or_send(
+                chat_id,
+                msg_id,
+                t("settings.title", lang),
+                build_settings_buttons(cur, lang, detected_lang=self.language.detected()),
+            )
+            return []
+        if tab == "grants":
+            now = time.time()
+            grants = self.approvals.list_grants(now)
+            settings = self.store.get_settings()
+            _, tz_name, _ = resolve_owner_timezone(settings, self.config.timezone)
+            if not grants:
+                self._edit_or_send(
+                    chat_id,
+                    msg_id,
+                    t("panel.grants.empty", lang),
+                    [[{"text": t("panel.btn.back", lang), "data": "panel:main"}]],
+                )
+                return []
+            lines = "\n".join(
+                f"• {bidi_ltr(html.escape(cat))} → "
+                f"{bidi_ltr(format_local_time(exp, tz_name, '%H:%M'))}"
+                for cat, exp in sorted(grants.items())
+            )
+            self._edit_or_send(
+                chat_id,
+                msg_id,
+                t("panel.grants.title", lang, lines=lines),
+                [
+                    [{"text": t("panel.grants.btn.revoke", lang), "data": "panel:grants_revoke"}],
+                    [{"text": t("panel.btn.back", lang), "data": "panel:main"}],
+                ],
+            )
+            return []
+        if tab == "grants_revoke":
+            self._edit_or_send(
+                chat_id,
+                msg_id,
+                t("panel.grants.confirm", lang),
+                [
+                    [
+                        {
+                            "text": t("panel.grants.btn.yes", lang),
+                            "data": "panel:grants_revoke_confirm",
+                        },
+                        {"text": t("panel.grants.btn.no", lang), "data": "panel:grants"},
+                    ]
+                ],
+            )
+            return []
+        if tab == "grants_revoke_confirm":
+            self.approvals.revoke_grant()
+            self._edit_or_send(
+                chat_id,
+                msg_id,
+                t("panel.grants.revoked", lang),
+                [[{"text": t("panel.btn.back", lang), "data": "panel:main"}]],
+            )
+            return []
+        if tab == "diag":
+            self._edit_or_send(
+                chat_id,
+                msg_id,
+                self.commands.diag_text(),
+                [
+                    [
+                        {"text": t("diag.btn.refresh", lang), "data": "panel:diag"},
+                        {"text": t("panel.btn.back", lang), "data": "panel:main"},
+                    ]
+                ],
+            )
+            return []
+        if tab == "doctor":
+            self._edit_or_send(
+                chat_id,
+                msg_id,
+                self.commands.doctor_text(),
+                [[{"text": t("panel.btn.back", lang), "data": "panel:main"}]],
+            )
+            return []
         self.commands.send_local(chat_id, t("callback.stale", lang))
         return []
 
