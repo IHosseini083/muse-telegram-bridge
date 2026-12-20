@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import html
+import threading
 import time
 import uuid
 from collections.abc import Mapping
@@ -10,11 +11,18 @@ from typing import Any
 
 from telegram_bridge.config import (
     STATUS_VERBOSITY_LEVELS,
+    UPDATE_CHECK_INTERVAL_CHOICES,
     BridgeConfig,
+    normalize_bool_setting,
     normalize_status_verbosity,
+    normalize_update_check_interval_hours,
 )
 from telegram_bridge.domain.approvals import ApprovalService
 from telegram_bridge.domain.commands import CommandHandler
+from telegram_bridge.domain.commands_update import (
+    format_update_available_text,
+    format_update_outcome,
+)
 from telegram_bridge.domain.language import LanguageService
 from telegram_bridge.domain.reminders import ReminderService
 from telegram_bridge.domain.voice import check_voice_delivery_ready
@@ -33,6 +41,7 @@ from telegram_bridge.presentation.keyboards import (
     build_language_buttons,
     build_panel_buttons,
     build_settings_buttons,
+    build_update_buttons,
     build_verbosity_buttons,
 )
 from telegram_bridge.state.store import StateStore
@@ -56,6 +65,7 @@ _PERSISTENT_PREFIXES: tuple[str, ...] = (
     "hb:",
     "diag:",
     "verb:",
+    "upd:",
 )
 
 
@@ -218,6 +228,8 @@ class CallbackHandler:
             return self._handle_panel(chat_id, msg_id, data[6:])
         if data.startswith("hb:"):
             return self._handle_heartbeat(chat_id, msg_id, data[3:])
+        if data.startswith("upd:"):
+            return self._handle_update(chat_id, msg_id, data[4:])
         if data == "diag:bundle":
             return self._handle_diag_bundle(chat_id)
         if data.startswith("lang:"):
@@ -483,6 +495,79 @@ class CallbackHandler:
         )
         return []
 
+    def _handle_update(self, chat_id: int | str, msg_id: Any, tail: str) -> list[InboxItem]:
+        lang = self._lang()
+        if tail == "cancel":
+            self._edit_or_send(chat_id, msg_id, t("update.cancelled", lang), [])
+            return []
+        if tail.startswith("dismiss:"):
+            self._edit_or_send(chat_id, msg_id, t("update.dismissed", lang), [])
+            return []
+        updater = self.commands.updater
+        if updater is None:
+            self.commands.send_local(
+                chat_id,
+                t("update.check_failed", lang, error=bidi_ltr("updater unavailable")),
+            )
+            return []
+        if tail.startswith("apply:"):
+            tag = tail[6:].strip()
+            if not tag:
+                self.commands.send_local(chat_id, t("callback.stale", lang))
+                return []
+            res = updater.check_for_update(source="manual")
+            if not res.ok:
+                self.commands.send_local(
+                    chat_id,
+                    t("update.check_failed", lang, error=bidi_ltr(html.escape(res.error or "err"))),
+                )
+                return []
+            if not res.update_available:
+                self._edit_or_send(
+                    chat_id,
+                    msg_id,
+                    t(
+                        "update.up_to_date",
+                        lang,
+                        current=bidi_ltr(html.escape(res.current_version)),
+                        latest=bidi_ltr(html.escape(res.latest_version or res.current_version)),
+                    ),
+                    [],
+                )
+                return []
+            target_tag = res.latest_tag or tag
+            self._edit_or_send(
+                chat_id,
+                msg_id,
+                format_update_available_text(res, lang, confirm_step=True),
+                build_update_buttons(target_tag, lang, confirm_step=True),
+            )
+            return []
+        if tail.startswith("confirm:"):
+            tag = tail[8:].strip()
+            if not tag:
+                self.commands.send_local(chat_id, t("callback.stale", lang))
+                return []
+            self._edit_or_send(
+                chat_id,
+                msg_id,
+                t("update.applying", lang, tag=bidi_ltr(html.escape(tag))),
+                [],
+            )
+
+            def _run_apply() -> None:
+                outcome = updater.apply_update(tag, auto=False)
+                self.commands.send_local(chat_id, format_update_outcome(outcome, lang, auto=False))
+
+            if self.config.sync_bg:
+                _run_apply()
+            else:
+                threading.Thread(target=_run_apply, name="tg-update-apply", daemon=True).start()
+            return []
+
+        self.commands.send_local(chat_id, t("callback.stale", lang))
+        return []
+
     def _handle_settings(self, chat_id: int | str, msg_id: Any, key: str) -> list[InboxItem]:
         if key == "close":
             if isinstance(msg_id, int):
@@ -519,6 +604,21 @@ class CallbackHandler:
             cur_val = str(current.get("length", "normal"))
             idx = order.index(cur_val) if cur_val in order else 1
             updated = self.store.update_settings({"length": order[(idx + 1) % len(order)]})
+        elif key in ("auto_update", "auto_apply"):
+            cur_bool = normalize_bool_setting(current.get(key), False)
+            updated = self.store.update_settings({key: not cur_bool})
+        elif key == "update_check_interval_hours":
+            cur_h = normalize_update_check_interval_hours(
+                current.get("update_check_interval_hours")
+            )
+            if cur_h in UPDATE_CHECK_INTERVAL_CHOICES:
+                idx = UPDATE_CHECK_INTERVAL_CHOICES.index(cur_h)
+                next_h = UPDATE_CHECK_INTERVAL_CHOICES[
+                    (idx + 1) % len(UPDATE_CHECK_INTERVAL_CHOICES)
+                ]
+            else:
+                next_h = UPDATE_CHECK_INTERVAL_CHOICES[0]
+            updated = self.store.update_settings({"update_check_interval_hours": next_h})
         elif key in current and isinstance(current[key], bool):
             updated = self.store.update_settings({key: not current[key]})
         else:

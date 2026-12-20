@@ -11,7 +11,9 @@ from telegram_bridge.config import (
     is_rich_env_disabled,
     is_stream_env_disabled,
     is_voice_env_disabled,
+    normalize_bool_setting,
     normalize_status_verbosity,
+    normalize_update_check_interval_hours,
 )
 from telegram_bridge.errors import ValidationError
 from telegram_bridge.models import ButtonRows
@@ -303,9 +305,75 @@ def build_settings_buttons(
         ],
         [
             {
+                "text": t(
+                    "settings.auto_update",
+                    ui_lang,
+                    on=_on(normalize_bool_setting(settings.get("auto_update"), False)),
+                ),
+                "data": "set:auto_update",
+            },
+            {
+                "text": t(
+                    "settings.auto_apply",
+                    ui_lang,
+                    on=_on(normalize_bool_setting(settings.get("auto_apply"), False)),
+                ),
+                "data": "set:auto_apply",
+            },
+        ],
+        [
+            {
+                "text": t(
+                    "settings.update_interval",
+                    ui_lang,
+                    hours=normalize_update_check_interval_hours(
+                        settings.get("update_check_interval_hours")
+                    ),
+                ),
+                "data": "set:update_check_interval_hours",
+            }
+        ],
+        [
+            {
                 "text": t("settings.auto_topic", ui_lang, on=_on(settings.get("auto_topic"))),
                 "data": "set:auto_topic",
             },
             {"text": t("settings.close", ui_lang), "data": "set:close"},
         ],
+    ]
+
+
+def build_update_buttons(
+    tag: str,
+    lang: str = DEFAULT_LOCALE,
+    *,
+    confirm_step: bool = False,
+) -> ButtonRows:
+    """Build inline confirmation buttons for `/update` notifications and prompts."""
+    ui_lang = normalize_locale(lang)
+    safe_tag = tag.strip()[:40]
+    if confirm_step:
+        return [
+            [
+                {
+                    "text": t("update.btn.confirm", ui_lang, tag=safe_tag),
+                    "data": f"upd:confirm:{safe_tag}",
+                },
+                {
+                    "text": t("update.btn.cancel", ui_lang),
+                    "data": "upd:cancel",
+                },
+            ]
+        ]
+    return [
+        [
+            {
+                "text": t("update.btn.apply", ui_lang, tag=safe_tag),
+                "data": f"upd:apply:{safe_tag}",
+            },
+            {
+                "text": t("update.btn.later", ui_lang),
+                "data": f"upd:dismiss:{safe_tag}",
+            },
+        ]
     ]

@@ -58,6 +58,11 @@ EVENT_TAXONOMY: frozenset[str] = frozenset(
         "heartbeat_rearmed",
         "heartbeat_kill_switch",
         "heartbeat_task_degraded",
+        "heartbeat_probe_provision_requested",
+        "heartbeat_probe_provisioned",
+        "heartbeat_probe_removal_requested",
+        "heartbeat_probe_removed",
+        "heartbeat_probe_stale",
         "wake_resume_skipped",
         "tool_progress",
         "status_updated",
@@ -74,6 +79,15 @@ EVENT_TAXONOMY: frozenset[str] = frozenset(
         "startup_reconciled",
         "profile_synced",
         "profile_sync_failed",
+        "update_check_started",
+        "update_check_completed",
+        "update_check_failed",
+        "update_verification_failed",
+        "update_backup_created",
+        "update_applied",
+        "update_rolled_back",
+        "update_rollback_failed",
+        "update_owner_confirmed",
     }
 )
 

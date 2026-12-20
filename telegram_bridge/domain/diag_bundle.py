@@ -75,6 +75,9 @@ def build_redacted_diag_bundle(
             "probe_min_interval_min",
             "max_wakes_per_day",
             "learned_routine_enabled",
+            "auto_update",
+            "auto_apply",
+            "update_check_interval_hours",
         )
     }
 
@@ -103,6 +106,7 @@ def build_redacted_diag_bundle(
 
     presence_snap = PresenceService(config, store).snapshot(now).to_dict()
     orphan_tmp_n, stale_lock_n = store.list_stale_state_artifacts(now)
+    update_raw = store.read_dict(store.paths.update_state)
     return {
         "bridge_version": __version__,
         "python_version": sys.version.split()[0],
@@ -115,6 +119,12 @@ def build_redacted_diag_bundle(
         "dead_letter_count": store.dead_letter_count(),
         "stale_artifacts": {"orphan_tmp": orphan_tmp_n, "stale_locks": stale_lock_n},
         "presence": presence_snap,
+        "update": {
+            "last_check": update_raw.get("last_check"),
+            "last_update": update_raw.get("last_update"),
+            "last_rollback": update_raw.get("last_rollback"),
+            "backup_owner_confirmed": bool(update_raw.get("backup_owner_confirmed", False)),
+        },
         "config": {
             "owner_id_masked": _mask_id(config.owner_id),
             "bot_id_masked": _mask_id(config.bot_id),

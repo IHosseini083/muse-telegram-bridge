@@ -23,6 +23,10 @@ from telegram_bridge.config import (
 from telegram_bridge.domain.approvals import ApprovalService
 from telegram_bridge.domain.callbacks import CallbackHandler
 from telegram_bridge.domain.commands import CommandHandler
+from telegram_bridge.domain.commands_update import (
+    format_update_available_text,
+    format_update_outcome,
+)
 from telegram_bridge.domain.heartbeat import HeartbeatService
 from telegram_bridge.domain.language import LanguageService
 from telegram_bridge.domain.presence import PresenceService
@@ -30,6 +34,13 @@ from telegram_bridge.domain.reminders import ReminderService
 from telegram_bridge.domain.router import AlbumCollector, UpdateRouter
 from telegram_bridge.domain.security import OwnerFirewall, SecretGuard
 from telegram_bridge.domain.thinking import ThinkingManager
+from telegram_bridge.domain.updater import (
+    ReleaseProvider,
+    UpdateApplyResult,
+    UpdateCheckResult,
+    UpdateRuntimeOps,
+    UpdateService,
+)
 from telegram_bridge.entrypoints.gateway import TelegramGateway
 from telegram_bridge.errors import ErrorClass, classify_exception
 from telegram_bridge.logging_utils import (
@@ -41,7 +52,7 @@ from telegram_bridge.logging_utils import (
 )
 from telegram_bridge.models import InboxItem
 from telegram_bridge.presentation.i18n import bidi_ltr, t
-from telegram_bridge.presentation.keyboards import build_keyboard
+from telegram_bridge.presentation.keyboards import build_keyboard, build_update_buttons
 from telegram_bridge.state.metrics import MetricsStore
 from telegram_bridge.state.store import StateStore
 from telegram_bridge.transport.client import TelegramClient
@@ -86,6 +97,8 @@ class ListenerDaemon:
         sleep_fn: Any = time.sleep,
         mono_fn: Callable[[], float] = time.monotonic,
         exit_fn: Callable[[int], None] = os._exit,
+        release_provider: ReleaseProvider | None = None,
+        update_runtime_ops: UpdateRuntimeOps | None = None,
     ) -> None:
         self.config = config
         self.store = store or StateStore(config)
@@ -139,6 +152,14 @@ class ListenerDaemon:
             language=self.language,
             metrics=self.metrics,
         )
+        self.updater = UpdateService(
+            config,
+            self.store,
+            self.transport,
+            provider=release_provider,
+            runtime_ops=update_runtime_ops,
+            metrics=self.metrics,
+        )
         self.commands = CommandHandler(
             config,
             self.store,
@@ -153,6 +174,7 @@ class ListenerDaemon:
             metrics=self.metrics,
             heartbeat=self.heartbeat,
             presence=self.presence,
+            updater=self.updater,
         )
         self.callbacks = CallbackHandler(
             config,
@@ -179,7 +201,34 @@ class ListenerDaemon:
             self.language,
             metrics=self.metrics,
             heartbeat=self.heartbeat,
+            updater=self.updater,
         )
+
+    def _maybe_auto_update(self, now_ts: float) -> None:
+        def _notify(check_res: UpdateCheckResult, apply_res: UpdateApplyResult | None) -> None:
+            lang = self.language.resolve()
+            if apply_res is not None:
+                self.commands.send_local(
+                    self.config.owner_id,
+                    format_update_outcome(apply_res, lang, auto=True),
+                )
+            else:
+                self.commands.send_local(
+                    self.config.owner_id,
+                    format_update_available_text(check_res, lang, auto_notify=True),
+                    buttons=build_update_buttons(check_res.latest_tag, lang, confirm_step=True),
+                )
+
+        try:
+            self.updater.maybe_auto_check_on_wake(now=now_ts, notify_fn=_notify)
+        except Exception as exc:
+            log_event(
+                _LOGGER,
+                logging.WARNING,
+                "update_check_failed",
+                source="auto_wake",
+                error=scrub_secrets(str(exc))[:200],
+            )
 
     @property
     def last_error(self) -> str:
@@ -286,6 +335,8 @@ class ListenerDaemon:
             return False
 
         self.heartbeat.record_sleep_gap(gap, current_ts, reason="vm_wake", inbox_depth=0)
+        if not self.heartbeat.is_dormant(current_ts):
+            self._maybe_auto_update(current_ts)
         # Never announce "I'm awake" from the listener alone — VM wake does not prove Muse is awake.
         return False
 
@@ -366,6 +417,17 @@ class ListenerDaemon:
 
         # Sync global bot short description ONLY on verified Muse presence transitions.
         self.presence.sync_short_description(self.transport, now=current_ts)
+
+        # Detect stale scheduled wake probe while heartbeat is on (single alert + re-provision).
+        if self.heartbeat.check_probe_health(current_ts):
+            self.commands.send_local(
+                self.config.owner_id,
+                t("hb.probe.stale_alert", self.language.resolve()),
+            )
+
+        # Opt-in auto-update check on verified wake (off by default, interval-gated, quiet errors).
+        if self.presence.snapshot(current_ts).muse_verified_online:
+            self._maybe_auto_update(current_ts)
 
         if current_ts - self._last_rotate_ts > self.config.timing.rotate_interval_s:
             self._last_rotate_ts = current_ts

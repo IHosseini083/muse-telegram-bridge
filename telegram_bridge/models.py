@@ -125,6 +125,7 @@ class InboxItem(TypedDict, total=False):
     active_task_id: str
     active_task_text: str
     prefs: WorkerPrefs
+    probe_action: dict[str, Any]
 
 
 class ThinkingRecord(TypedDict, total=False):
@@ -214,6 +215,9 @@ class UserSettings(TypedDict, total=False):
     max_wakes_per_day: int
     task_no_progress_s: int
     learned_routine_enabled: bool
+    auto_update: bool
+    auto_apply: bool
+    update_check_interval_hours: int
 
 
 class ApiResult(TypedDict, total=False):
@@ -341,6 +345,13 @@ class HeartbeatState(TypedDict, total=False):
     last_watchdog_restart_ts: float
     last_watchdog_reason: str
     live_verified: bool
+    probe_provisioning_state: str
+    probe_id: str
+    probe_schedule: str
+    probe_last_verified_ts: float
+    probe_requested_at: float
+    probe_stale_notified_ts: float
+    probe_reprovision_requested: bool
 
 
 class HeartbeatSnapshot(TypedDict):
@@ -368,6 +379,11 @@ class HeartbeatSnapshot(TypedDict):
     probe_schedule_state: str
     last_probe_check_ts: float
     live_verified: bool
+    probe_provisioning_state: str
+    probe_id: str
+    probe_schedule: str
+    probe_last_verified_ts: float
+    pending_probe_action: dict[str, Any] | None
 
 
 class ProbeResult(TypedDict, total=False):
@@ -383,3 +399,14 @@ class ProbeResult(TypedDict, total=False):
     inbox_depth: int
     loop_hb_age_s: int
     messages: list[InboxItem]
+
+
+class UpdateState(TypedDict, total=False):
+    """Persisted self-update check, apply, rollback, and backup-retention state."""
+
+    last_check: dict[str, Any]
+    last_update: dict[str, Any]
+    last_rollback: dict[str, Any]
+    last_notified_tag: str
+    retained_backup_path: str
+    backup_owner_confirmed: bool

@@ -277,7 +277,7 @@ def test_honest_presence_short_description_and_status_doctor_fields(bridge_env: 
     assert "25.0s" in doc_en
     assert "not_owner:1" in doc_en
     assert "network_timeout:1" in doc_en
-    assert "❌ Heartbeat probe schedule" in doc_en
+    assert "❌ Heartbeat probe (pending provisioning by Muse" in doc_en
 
     # Global short description syncs ONLY on state transitions with cooldown
     bridge_env.transport.clear()
@@ -347,7 +347,7 @@ def test_typing_indicator_follows_active_processing_and_stops(bridge_env: Bridge
 def test_heartbeat_probe_updates_probe_schedule_and_shows_unproven(bridge_env: BridgeEnv) -> None:
     hb = bridge_env.daemon.heartbeat
     bridge_env.store.update_settings({"heartbeat_enabled": True})
-    assert hb.probe_schedule_state()[0] == "inactive"
+    assert hb.probe_schedule_state()[0] == "pending_provision"
 
     # Check-only touches probe.heartbeat without counting against daily wake cap
     hb.run_probe(check_only=True)

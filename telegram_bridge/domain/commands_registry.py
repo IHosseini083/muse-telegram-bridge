@@ -132,6 +132,7 @@ class CommandContext:
     metrics: MetricsStore | None = None
     heartbeat: Any = None
     presence: PresenceService | None = None
+    updater: Any = None
 
 
 CommandFn = Callable[[Mapping[str, Any], int | str, str, str], list[InboxItem]]
