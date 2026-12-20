@@ -30,6 +30,7 @@ class FakeTransport:
         self.albums: list[tuple[int | str, list[dict[str, Any]], list[Path], dict[str, Any]]] = []
         self.downloads: list[tuple[str, Path]] = []
         self.responses: dict[str, list[ApiResponse]] = {}
+        self.bot_commands: dict[str, list[dict[str, Any]]] = {}
         self._msg_seq = 9000
 
     def queue_response(self, method: str, response: ApiResponse) -> None:
@@ -64,6 +65,15 @@ class FakeTransport:
                     "text": body.get("text", ""),
                 },
             }
+        if method == "setMyCommands":
+            key = str(body.get("language_code") or "default")
+            raw_cmds = body.get("commands")
+            if isinstance(raw_cmds, list):
+                self.bot_commands[key] = [dict(c) for c in raw_cmds if isinstance(c, Mapping)]
+            return {"ok": True, "result": True}
+        if method == "getMyCommands":
+            key = str(body.get("language_code") or "default")
+            return {"ok": True, "result": list(self.bot_commands.get(key, []))}
         return {"ok": True, "result": True}
 
     def upload_file(

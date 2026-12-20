@@ -184,6 +184,7 @@ Precedence: **environment variables** > **`TG_CONFIG`** > **`./config.local.json
 | `TG_STATE` | `~/hooks/state/telegram` | Persistent runtime state directory (`0700`) |
 | `TG_HOST` | `api.telegram.org` | Telegram Bot API host |
 | `TG_CRED` | `custom.telegram-bot` | Muse `dynamic_credentials` provider ID |
+| `TG_MUSE_APP_URL` | unset | Optional HTTPS deep link for the Muse app button on approval alerts (omitted if unset; never fabricated) |
 | `TG_NO_STREAM` | unset (`1` disables) | Hard-disables `sendMessageDraft` / `sendRichMessageDraft` streaming (overrides `settings.stream`, indicated in `/settings`) |
 | `TG_NO_RICH` | unset (`1` disables) | Hard-disables Bot API 10.5 `sendRichMessage` / rich edits & rich drafts (overrides `settings.rich`, indicated in `/settings`) |
 | `TG_NO_EPHEMERAL` | unset (`1` disables) | Hard-disables Bot API 10.5 `ephemeral_message_parameters` (overrides `settings.ephemeral`) |
@@ -194,14 +195,14 @@ Precedence: **environment variables** > **`TG_CONFIG`** > **`./config.local.json
 ## Commands
 
 ### Telegram Zero-Token Commands (handled locally by `listener.py`)
-- `/start`, `/menu`, `/help` — interactive localized mode menu and help (`fa` / `en`)
+- `/start`, `/menu`, `/help` — interactive localized mode menu and help generated directly from `COMMAND_CATALOG` (same source as `COMMANDS_BY_LOCALE` / `setMyCommands`, grouped into conversation, modes, files/history, settings, and diagnostics with argument hints in `fa`/`en`)
 - `/panel` — unified hub for status, settings, 2h session grants, heartbeat, diagnostics, and doctor
 - `/status`, `/diag`, `/doctor`, `/test` — plain-language verdicts & fault distinction (`vm_sleep` / `listener_crash` / `telegram_outage` / `hook_stall`), zero-spam doctor checks, redacted `diag:bundle`, and live self-test
 - `/heartbeat [on|off]`, `/awake [2h|off]`, `/timezone [IANA]` — explicit heartbeat status/kill switch, clamped awake lease, and strict owner IANA timezone control
 - `/new` — new conversation marker + revokes session approval grants (max 2h, listed and revocable in `/panel` or `/status`); when `auto_topic` is enabled in `/settings` and invoked in the main private chat, creates a dated private topic and continues there (inside an existing topic, resets within that topic without creating another)
 - `/image`, `/video`, `/code`, `/search` — specialized modes (with 10-min auto-closing prompt if no args)
 - `/settings` — inline toggle panel (language, length, status verbosity, voice lock, actions, suggestions, effects, timer, stream, rich, quiet hours, anim, auto-topic; `max_dispatch_attempts` is configured via `settings.json`, default `5`, range `1..20`)
-- `/verbose [quiet|normal|verbose|log]` — persist status verbosity tier (`quiet`/`off`, `normal`, `verbose`, `log`; unrecognized values fail quiet)
+- `/verbose [quiet|normal|verbose|log]` — persist status verbosity tier (`quiet`/`off`: no status bubble, reply only; `normal`: accumulating status bubble deleted on success and replaced by final reply, kept with stop reason on failure/cancel; `verbose`: includes tool names and keeps the checked sequence + total elapsed time; `log`: rotating `tool_progress.jsonl` only; unrecognized values fail quiet)
 - `/voice [status|on|off]` — inspect or toggle voice lock (refuses unlock if delivery readiness check fails)
 - `/language [auto|fa|en]` — interactive language picker (or direct mode switch)
 - `/files`, `/history`, `/find <query>`, `/export` — file resend, recent history, Persian-normalized search, RTL HTML export
@@ -259,7 +260,8 @@ Implemented in [telegram_bridge/domain/language.py](telegram_bridge/domain/langu
 - **BiDi isolation:** LTR tokens embedded inside RTL Persian UI strings (`@handle`, `PID`, `/commands`, `M:SS` timers, `X / Y` counts) are wrapped in Unicode directional isolates (`\u2066...\u2069`), and HTML exports use `dir='rtl'|'ltr'`, `dir='auto'`, and `unicode-bidi: plaintext`.
 - **Translate button:** On `send --actions`, `tg.py` detects the answer's language and automatically appends `🌐 ترجمه` / `🌐 Translate` (`act:tr:<msg_id>`) when the answer language differs from the active UI language.
 - **Worker integration:** Every queued `inbox.jsonl` item includes `prefs.language` (`"fa"|"en"`) and `prefs.language_mode` (`"auto"|"fa"|"en"`).
-- **Telegram-native localization:** `bin/tg.py set-profile` registers `setMyCommands`, `setMyDescription`, and `setMyShortDescription` for `language_code="fa"`, `language_code="en"`, and default, and verifies them via `getMyCommands`.
+- **Telegram-native localization:** `COMMAND_CATALOG` in `telegram_bridge/presentation/i18n.py` is the single source of truth feeding both `render_help()` (`/help`) and `COMMANDS_BY_LOCALE` (`setMyCommands`). `ListenerDaemon.run_forever()` calls `set_profile()` (best-effort) on startup so the Telegram command menu refreshes after updates; `bin/tg.py set-profile` runs the same sync manually, and `/doctor` verifies live `getMyCommands` counts per locale (`fa`, `en`, `default`).
+- **Muse app approval-card boundary (honest behavior):** Muse's native Allow / secure-entry cards **cannot** be approved inside Telegram — that is a Muse security boundary. When a genuine approval is pending (unexpired `approvals.json` entry without an already-sent Telegram card, or a worker-reported `tg.py phase --waiting-approval --site ... --reason ...`), the bridge sends **one ringing notification** (`disable_notification=False`) naming the waiting site/action and reason and plainly directing the owner to the Muse app (adding an `Open Muse app` URL button only when `TG_MUSE_APP_URL` is configured as a valid `https://` URL). The status bubble shows the wait as its own highlighted line with remaining TTL, updates to approved/denied/expired automatically without extra ringing messages, and never displays approval wording when nothing is pending.
 
 ### How to Add a New Language
 1. Add the locale code to `Locale`, `SUPPORTED_LOCALES`, `normalize_locale()`, and `normalize_language_mode()` in `telegram_bridge/presentation/i18n.py`.

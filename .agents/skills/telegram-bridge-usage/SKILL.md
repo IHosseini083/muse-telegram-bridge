@@ -36,12 +36,12 @@ $TG react --chat "$CHAT_ID" --message-id "$MSG_ID" --emoji 👌
 ```
 Add `--actions` and `--suggest "Q1" "Q2"` on substantial replies (unless disabled in `prefs`). `tg.py` automatically logs history — never manually append to `history.jsonl`.
 
-### Multi-step work with live phases & cooperative cancel
+### Multi-step work with live accumulating phases & cooperative cancel
 ```bash
-$TG phase --chat "$CHAT_ID" --task "$MSG_ID" --text "🔎 Checking logs" --progress 40
+$TG phase --chat "$CHAT_ID" --task "$MSG_ID" --text "🔎 Checking logs" --tool read_file --progress 40
 $TG check-cancel --chat "$CHAT_ID" --message-id "$MSG_ID"
 ```
-If `check-cancel` returns `"cancelled": true` (or any command returns `"cancelled": true`), stop immediately with no further sends. Always finish with `send`, `edit`, or media (never end on `phase` alone — clean finish removes the thinking bubble and `⏹` button automatically).
+Report each real stage change via `tg.py phase` as **one short line in the owner's language** (`prefs.language`). Phases accumulate in the single status bubble (prior steps get `✅`, active step shows `⏳` + elapsed time) and are never overwritten by timer ticks. Never put raw tool arguments, shell commands, or secrets in `--text` or `--tool`. A substantive interim update sent with `--keep-typing` becomes the current phase label. If `check-cancel` returns `"cancelled": true` (or any command returns `"cancelled": true`), stop immediately with no further sends. Always finish with `send`, `edit`, or media (on failure pass `--failed --fail-reason "<short reason>"` so the bubble preserves where it stopped and why; finalization obeys `status_verbosity` automatically).
 
 ### Inline queries (`type: "inline"`)
 Reply **only** via `edit --inline-message-id`:
@@ -59,10 +59,14 @@ $TG download --file-id "$FILE_ID" --out /tmp/tg_in.pdf
 
 ### Non-blocking Approvals, Secure Links, & Reminders
 ```bash
-# Non-blocking: sends approval card and exits immediately; wait for type="approval" item
+# Non-blocking approval card inside Telegram (for consequential bridge actions)
 $TG approve --chat "$CHAT_ID" --reply-to "$MSG_ID" \
   --title "Deploy update" --details "Restart service" --plan "Full self-contained plan" \
   --category deploy --risk medium --ttl 300
+
+# Muse app Allow / secure-entry card (cannot be approved inside Telegram — rings ONCE)
+$TG phase --chat "$CHAT_ID" --task "$MSG_ID" --waiting-approval \
+  --site "github.com" --reason "Read pull request status" --ttl 300
 
 # Secure credential capture link (strict https://)
 $TG secure-link --chat "$CHAT_ID" --url "https://..." --service "GitHub" --provider "github"

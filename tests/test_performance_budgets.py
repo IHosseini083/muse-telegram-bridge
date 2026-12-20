@@ -36,10 +36,10 @@ def test_local_commands_send_single_reply_only(bridge_env: BridgeEnv) -> None:
     for idx, cmd in enumerate(
         (
             "/menu",
+            "/help",
             "/status",
             "/panel",
             "/diag",
-            "/doctor",
             "/heartbeat",
             "/timezone",
             "/verbose",
@@ -61,6 +61,24 @@ def test_local_commands_send_single_reply_only(bridge_env: BridgeEnv) -> None:
         assert out == []
         assert len(bridge_env.transport.calls) == 1
         assert bridge_env.transport.calls[0][0] == "sendMessage"
+
+    # /doctor sends exactly 1 reply plus read-only getMyCommands verification calls.
+    bridge_env.transport.clear()
+    out = bridge_env.daemon.router.dispatch(
+        {
+            "update_id": 450,
+            "message": {
+                "message_id": 450,
+                "from": {"id": owner},
+                "chat": {"id": owner, "type": "private"},
+                "text": "/doctor",
+            },
+        }
+    )
+    assert out == []
+    methods = [m for m, _ in bridge_env.transport.calls]
+    assert methods.count("sendMessage") == 1
+    assert set(methods) == {"sendMessage", "getMyCommands"}
 
 
 def test_draft_rate_limiter_enforces_two_per_sec_ceiling(tmp_path: Path) -> None:

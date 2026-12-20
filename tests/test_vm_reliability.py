@@ -198,20 +198,21 @@ def test_rich_capability_latch_and_transient_no_duplicate(bridge_env: BridgeEnv)
     assert not any(m == "sendRichMessage" for m, _ in bridge_env.transport.calls)
 
 
-def test_bubble_edit_transient_error_does_not_duplicate_send(bridge_env: BridgeEnv) -> None:
+def test_normal_finalization_deletes_bubble_and_sends_reply_once(bridge_env: BridgeEnv) -> None:
     owner = bridge_env.config.owner_id
     bridge_env.store.update_settings({"stream": False, "status_verbosity": "normal"})
     bid = bridge_env.daemon.thinking.start(owner, 60, bridge_env.daemon.commands.send_local)
     assert bid is not None
 
     bridge_env.transport.clear()
-    bridge_env.transport.queue_response(
-        "editMessageText",
-        {"ok": False, "error_class": "network_timeout", "description": "timed out"},
-    )
     res = bridge_env.gateway.send_text(owner, "Final answer", reply_to=60)
-    assert res["ok"] is False
-    assert not any(m == "sendMessage" for m, _ in bridge_env.transport.calls)
+    assert res["ok"] is True
+    assert any(
+        m == "deleteMessage" and p.get("message_id") == bid for m, p in bridge_env.transport.calls
+    )
+    send_calls = [p for m, p in bridge_env.transport.calls if m == "sendMessage"]
+    assert len(send_calls) == 1
+    assert send_calls[0]["text"] == "Final answer"
 
 
 def test_poll_loop_watchdog_triggers_exit_75_after_three_strikes(tmp_path: Path) -> None:

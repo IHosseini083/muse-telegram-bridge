@@ -151,8 +151,13 @@ class ModeCommands:
         src = target_key.split(":")[-1]
         was_active = target_key in pending
         self.ctx.store.record_cancel(target_key)
-        bubble_id, _ = self.ctx.thinking.consume(chat_id, src)
-        self.ctx.thinking.cleanup_bubble(chat_id, bubble_id)
+        th_state = self.ctx.thinking.consume_state(chat_id, src)
+        self.ctx.thinking.finalize_bubble(
+            chat_id,
+            th_state,
+            outcome="cancelled",
+            reason=t("status.reason.cancelled_by_owner", lang),
+        )
         self.ctx.store.clear_pending(chat_id, src)
 
         if was_active:

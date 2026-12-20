@@ -168,6 +168,15 @@ def test_stranger_firewall_zero_calls_all_update_types(bridge_env: BridgeEnv) ->
             },
         },
         {
+            "update_id": 119,
+            "message": {
+                "message_id": 19,
+                "from": {"id": STRANGER},
+                "chat": {"id": STRANGER, "type": "private"},
+                "text": "/save foo | bar",
+            },
+        },
+        {
             "update_id": 116,
             "callback_query": {
                 "id": "cb_p",

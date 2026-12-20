@@ -360,6 +360,7 @@ class ListenerDaemon:
                 self.thinking.refresh_task_status(cid, rec.get("reply_to"), now=current_ts)
                 log_event(_LOGGER, logging.INFO, "approval_expired", approval_id=rec.get("id"))
 
+        self.thinking.expire_worker_approvals(current_ts)
         self.commands.expire_mode_prompts(current_ts)
         self.reminders.tick(current_ts, self.commands.send_local)
 
@@ -387,7 +388,7 @@ class ListenerDaemon:
                 chat_str = str(self.config.owner_id)
                 chat_target = self.config.owner_id
                 src = key
-            if self.approvals.get_pending_for(chat_target, src, now=current_ts) is not None:
+            if self.thinking.has_active_approval(chat_target, src, now=current_ts):
                 continue
             th_rec = thinking_snap.get(key) if isinstance(thinking_snap.get(key), dict) else {}
             if (
@@ -742,6 +743,36 @@ class ListenerDaemon:
         """Signal the daemon loop and background threads to exit gracefully."""
         self._stop_event.set()
 
+    def sync_profile_on_startup(self) -> bool:
+        """Best-effort refresh of Telegram commands and profile metadata on startup."""
+        try:
+            res = self.gateway.set_profile()
+        except Exception as exc:
+            log_event(
+                _LOGGER,
+                logging.WARNING,
+                "profile_sync_failed",
+                error_class=classify_exception(exc).value,
+                error=scrub_secrets(str(exc)),
+            )
+            return False
+
+        counts: dict[str, int] = {}
+        verified = res.get("verified")
+        if isinstance(verified, dict):
+            for locale_key, resp in verified.items():
+                if isinstance(resp, dict) and isinstance(resp.get("result"), list):
+                    counts[str(locale_key)] = len(resp["result"])
+        ok = bool(res.get("ok"))
+        log_event(
+            _LOGGER,
+            logging.INFO if ok else logging.WARNING,
+            "profile_synced" if ok else "profile_sync_failed",
+            ok=ok,
+            counts=counts,
+        )
+        return ok
+
     def run_forever(self) -> None:
         """Start background maintenance threads and run the sole getUpdates loop."""
         self.config.validate_runtime()
@@ -768,6 +799,7 @@ class ListenerDaemon:
         threading.Thread(target=self._thinker_loop, name="tg-thinker", daemon=True).start()
         sd_notify("READY=1")
         self.transport.call("deleteWebhook", {"drop_pending_updates": False}, no_log=True)
+        self.sync_profile_on_startup()
 
         backoff = self.config.timing.backoff_initial_s
         try:

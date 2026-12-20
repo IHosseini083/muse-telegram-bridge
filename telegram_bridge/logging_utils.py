@@ -69,7 +69,11 @@ EVENT_TAXONOMY: frozenset[str] = frozenset(
         "poll_loop_wedged",
         "rich_capability_latched_off",
         "approval_expired",
+        "approval_notified",
+        "approval_resolved",
         "startup_reconciled",
+        "profile_synced",
+        "profile_sync_failed",
     }
 )
 

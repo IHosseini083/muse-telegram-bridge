@@ -105,6 +105,29 @@ class ApprovalService:
 
         self.store.update_dict(self.store.paths.approvals, _apply)
 
+    def mark_notified(self, aid: str, now: float | None = None) -> bool:
+        """Atomically mark an approval as notified once.
+
+        Returns True strictly on the first call for an unexpired approval that has no
+        Telegram card (`card_message_id`) already sent.
+        """
+        current_ts = now if now is not None else time.time()
+        marked = [False]
+
+        def _apply(cur: dict[str, Any]) -> dict[str, Any]:
+            rec = cur.get(aid)
+            if not isinstance(rec, dict):
+                return cur
+            if float(rec.get("expires") or 0.0) <= current_ts:
+                return cur
+            if rec.get("notified") or isinstance(rec.get("card_message_id"), int):
+                return cur
+            marked[0] = True
+            return {**cur, aid: {**rec, "notified": True, "notified_at": current_ts}}
+
+        self.store.update_dict(self.store.paths.approvals, _apply)
+        return marked[0]
+
     def create(
         self,
         *,

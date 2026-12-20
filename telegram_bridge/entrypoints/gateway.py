@@ -134,6 +134,8 @@ class TelegramGateway:
         suggest: Sequence[str] | None = None,
         rich: bool = False,
         idempotency_key: str | None = None,
+        failed: bool = False,
+        fail_reason: str | None = None,
     ) -> ApiResponse:
         """Deliver an HTML message with auto-splitting, thinking cleanup, and clean finish."""
         return self.sender.send_text(
@@ -159,6 +161,8 @@ class TelegramGateway:
             suggest=suggest,
             rich=rich,
             idempotency_key=idempotency_key,
+            failed=failed,
+            fail_reason=fail_reason,
         )
 
     def send_media(
