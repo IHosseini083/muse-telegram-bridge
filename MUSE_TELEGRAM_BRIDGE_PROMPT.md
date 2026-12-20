@@ -405,6 +405,8 @@ SECRET_RE = re.compile(
 | `/later`, `/remind`, `/reminders` | Local reminder system (§4.11) |
 | `/summary`, `/recap` | Queued to worker with `mode: summary\|recap` |
 | `/panel` | Status card + quick action buttons |
+| `/verbose [quiet\|normal\|verbose\|log]` | Set status-bubble verbosity tier (unrecognized values fail quiet; `log` writes scrubbed `tool_progress.jsonl` with zero chat bubbles) |
+| `/voice [status\|on\|off]` | Inspect or toggle voice lock (refuses unlock when delivery readiness fails) |
 | `/diag` | Live health diagnostics: uptime, PID, heartbeats, inbox queue, active tasks, strangers dropped (24 h), scrubbed last error + `🔄 Refresh` |
 | `/test` | Runs live self-test (§9.2) |
 | `👎` reaction | Instant offer `🔄 Again` / `📖 More detail` |
@@ -859,7 +861,7 @@ Deliver a clear report in `<USER_LANGUAGE>` covering: bot handle, verified worki
 
 ## Appendix B — Callback-Data Namespaces (All Must Be Handled; ≤ 64 UTF-8 Bytes)
 
-`cmd:<name>` menu · `act:<regen|short|long|file|tr|cont>:<src>` · `stop:<key>` · `sug:<id>` · `save:0` · `sv:<id>` / `svd:<id>` saved · `pr:<idx>` / `prd:<idx>` prompts · `set:<key>` settings · `lang:<auto|fa|en>` language picker · `mode:cancel` · `file:<i>` resend · `jump:<mid>` · `undo:<mid|0>` · `img:<desc|ocr|edit|like|no>:<mid>` · `rem:<done|snz|del|close>:<id>` · `appr:<once|session|deny>:<id>` · `cred_done:<slug>` · `cron_cancel:<id>` · `pick:<n>` (worker-handled) · `noop`.
+`cmd:<name>` menu · `act:<regen|short|long|file|tr|cont>:<src>` · `stop:<key>` · `sug:<id>` · `save:0` · `sv:<id>` / `svd:<id>` saved · `pr:<idx>` / `prd:<idx>` prompts · `set:<key>` settings · `lang:<auto|fa|en>` language picker · `verb:<quiet|normal|verbose|log>` status verbosity picker · `mode:cancel` · `file:<i>` resend · `jump:<mid>` · `undo:<mid|0>` · `img:<desc|ocr|edit|like|no>:<mid>` · `rem:<done|snz|del|close>:<id>` · `appr:<once|session|deny>:<id>` · `cred_done:<slug>` · `cron_cancel:<id>` · `pick:<n>` (worker-handled) · `noop`.
 
 ## Appendix C — Mandatory Phased Build Order
 
