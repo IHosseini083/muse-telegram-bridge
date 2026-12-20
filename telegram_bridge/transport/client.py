@@ -231,9 +231,14 @@ class TelegramClient:
                 )
         elif not policy.circuit_break and method != "getUpdates" and self.breaker.record_success():
             log_event(_LOGGER, logging.INFO, "circuit_closed", method=method)
+        log_level = (
+            logging.DEBUG
+            if method == "getUpdates" and err_class == ErrorClass.NETWORK_TIMEOUT
+            else logging.WARNING
+        )
         log_event(
             _LOGGER,
-            logging.WARNING,
+            log_level,
             "api_error",
             method=method,
             error_class=err_class.value,
@@ -297,15 +302,6 @@ class TelegramClient:
             }
         except Exception as exc:
             err_class = classify_exception(exc)
-            log_event(
-                _LOGGER,
-                logging.WARNING,
-                "api_error",
-                method=method,
-                error_class=err_class.value,
-                error=str(exc),
-                exc_info=True,
-            )
             return {
                 "ok": False,
                 "error_class": err_class.value,

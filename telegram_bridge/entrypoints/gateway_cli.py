@@ -83,9 +83,13 @@ def build_arg_parser(default_owner_id: int) -> argparse.ArgumentParser:
 
     ph = sub.add_parser("phase")
     ph.add_argument("--text", required=True)
+    ph.add_argument("--tool")
     ph.add_argument("--progress", type=int)
     ph.add_argument("--task")
     ph.add_argument("--chat", default=str(default_owner_id))
+
+    mp = sub.add_parser("muse-ping")
+    mp.add_argument("--source", default="worker")
 
     r = sub.add_parser("react")
     r.add_argument("--chat", required=True)
@@ -235,6 +239,31 @@ def dispatch_cli(gateway: TelegramGateway, args: argparse.Namespace) -> ApiRespo
     """Execute a parsed CLI subcommand through the gateway."""
     cmd = str(args.cmd)
 
+    # Record verified Muse-side activity ONLY for real worker actions (never probes/status reads).
+    if cmd in (
+        "send",
+        "edit",
+        "phase",
+        "react",
+        "photo",
+        "video",
+        "animation",
+        "document",
+        "album",
+        "code",
+        "poll",
+        "approve",
+        "download",
+        "typing",
+        "ephemeral-send",
+        "ephemeral-edit",
+    ):
+        gateway.store.record_muse_activity(source=f"cli:{cmd}")
+
+    if cmd == "muse-ping":
+        rec = gateway.store.record_muse_activity(source=str(args.source or "worker"))
+        return {"ok": True, "presence": rec}
+
     if cmd == "send":
         preview: dict[str, Any] | None = None
         if args.no_preview:
@@ -287,7 +316,13 @@ def dispatch_cli(gateway: TelegramGateway, args: argparse.Namespace) -> ApiRespo
         )
 
     if cmd == "phase":
-        gateway.thinking.update_phase(args.chat, args.task, args.text, progress=args.progress)
+        gateway.thinking.update_phase(
+            args.chat,
+            args.task,
+            args.text,
+            progress=args.progress,
+            tool=getattr(args, "tool", None),
+        )
         return {"ok": True}
 
     if cmd == "react":
@@ -378,7 +413,7 @@ def dispatch_cli(gateway: TelegramGateway, args: argparse.Namespace) -> ApiRespo
     if cmd == "approve":
         if gateway.approvals.is_granted(args.category):
             return {"ok": True, "auto": True}
-        rec = gateway.approvals.create(
+        appr_rec = gateway.approvals.create(
             chat_id=args.chat,
             reply_to=args.reply_to,
             title=args.title,
@@ -388,7 +423,7 @@ def dispatch_cli(gateway: TelegramGateway, args: argparse.Namespace) -> ApiRespo
             risk=args.risk,
             ttl=args.ttl,
         )
-        aid = rec["id"]
+        aid = appr_rec["id"]
         ui_lang = gateway.language.resolve()
         risk_label = (
             t(f"approval.risk.{args.risk}", ui_lang)
@@ -402,11 +437,12 @@ def dispatch_cli(gateway: TelegramGateway, args: argparse.Namespace) -> ApiRespo
             details=html.escape(args.details),
             risk=html.escape(risk_label),
         )
-        return gateway.send_text(
+        res = gateway.send_text(
             args.chat,
             body,
             reply_to=args.reply_to,
             no_thinking=True,
+            silent=False,
             buttons=[
                 [
                     {"text": t("approval.btn.once", ui_lang), "data": f"appr:once:{aid}"},
@@ -415,6 +451,11 @@ def dispatch_cli(gateway: TelegramGateway, args: argparse.Namespace) -> ApiRespo
                 [{"text": t("approval.btn.deny", ui_lang), "data": f"appr:deny:{aid}"}],
             ],
         )
+        result = res.get("result")
+        if isinstance(result, dict) and isinstance(result.get("message_id"), int):
+            gateway.approvals.set_card_message_id(aid, int(result["message_id"]))
+        gateway.thinking.refresh_task_status(args.chat, args.reply_to)
+        return res
 
     if cmd == "check-grant":
         return {"ok": True, "granted": gateway.approvals.is_granted(args.category)}

@@ -22,7 +22,7 @@ from telegram_bridge.domain.language import LanguageService, detect_language
 from telegram_bridge.domain.security import sanitize_temp_filename
 from telegram_bridge.domain.streaming import derive_draft_id
 from telegram_bridge.domain.thinking import ThinkingManager
-from telegram_bridge.errors import ValidationError
+from telegram_bridge.errors import ErrorClass, ValidationError, classify_api_error
 from telegram_bridge.logging_utils import correlation_scope, get_logger, log_event
 from telegram_bridge.presentation.html_render import (
     build_typewriter_frames,
@@ -87,6 +87,7 @@ class GatewaySender:
         self._sleep = sleep_fn
         self._clock = clock_fn
         self.metrics = metrics
+        self._rich_latched_off = False
 
     def resolve_thread(
         self,
@@ -354,17 +355,26 @@ class GatewaySender:
                         "reply_markup": payload.get("reply_markup", build_keyboard([])),
                     }
                     res = self.transport.call("editMessageText", edit_payload, no_log=no_log)
-                    if res.get("ok"):
-                        last = res
+                    err_desc = str(res.get("description") or "").lower()
+                    if res.get("ok") or "message is not modified" in err_desc:
+                        last = res if res.get("ok") else {**res, "ok": True}
                         if idempotency_key:
                             self.store.record_sent_idempotency(
                                 idempotency_key,
                                 chunks_sent=idx + 1,
                                 total_chunks=len(chunks),
-                                last_result=res,
+                                last_result=last,
                                 now=self._clock(),
                             )
                         continue
+                    if classify_api_error(res) in (
+                        ErrorClass.NETWORK_TIMEOUT,
+                        ErrorClass.TELEGRAM_5XX,
+                        ErrorClass.RATE_LIMIT,
+                    ):
+                        # Transient failure: do NOT risk duplicate delivery with sendMessage.
+                        last = res
+                        break
                     self.thinking.cleanup_bubble(chat_id, bubble_id)
 
                 res = self.transport.call("sendMessage", payload, no_log=no_log)
@@ -442,7 +452,9 @@ class GatewaySender:
         user_settings: Mapping[str, Any],
         no_log: bool,
     ) -> ApiResponse | None:
-        """Attempt Bot API 10.5 `sendRichMessage` (with optional rich draft reveal)."""
+        """Attempt Bot API 10.5 `sendRichMessage` (with capability latch and safe fallback)."""
+        if self._rich_latched_off:
+            return None
         rich_chunks = split_rich_html(html_text, limits=self.config.limits)
         if not rich_chunks:
             return None
@@ -517,6 +529,32 @@ class GatewaySender:
                 res = self.transport.call("sendRichMessage", payload, no_log=no_log)
 
             if not res.get("ok"):
+                err_cls = classify_api_error(res)
+                if err_cls in (
+                    ErrorClass.NETWORK_TIMEOUT,
+                    ErrorClass.TELEGRAM_5XX,
+                    ErrorClass.RATE_LIMIT,
+                ):
+                    # Transient failure: do NOT fall back to plain sendMessage (duplicate risk).
+                    return res
+                desc_low = str(res.get("description") or "").lower()
+                if res.get("error_code") == 404 or any(
+                    tok in desc_low
+                    for tok in (
+                        "method not found",
+                        "not supported",
+                        "not implemented",
+                        "unknown method",
+                    )
+                ):
+                    self._rich_latched_off = True
+                    log_event(
+                        _LOGGER,
+                        logging.INFO,
+                        "rich_capability_latched_off",
+                        error_code=res.get("error_code"),
+                        description=desc_low[:120],
+                    )
                 if idx == 0:
                     return None
                 return res
