@@ -96,14 +96,23 @@ def test_diag_fault_distinction_and_doctor_no_test_spam(bridge_env: BridgeEnv) -
     assert "409" in bridge_env.daemon.commands.diag_text()
 
     # /doctor runs locally with zero test spam and zero queued items
+    bridge_env.gateway.set_profile()
     bridge_env.daemon.set_last_error("")
     bridge_env.transport.clear()
     out = router.dispatch(_owner_msg(bridge_env, "/doctor", mid=21))
     assert out == []
-    assert len(bridge_env.transport.calls) == 1
-    doc_text = bridge_env.transport.calls[0][1]["text"]
+    send_calls = [p for m, p in bridge_env.transport.calls if m == "sendMessage"]
+    assert len(send_calls) == 1
+    get_cmd_langs = {
+        p.get("language_code") for m, p in bridge_env.transport.calls if m == "getMyCommands"
+    }
+    assert get_cmd_langs == {"fa", "en", None}
+    doc_text = send_calls[0]["text"]
     assert "Bridge Doctor" in doc_text
     assert "✅" in doc_text
+    assert "fa=" in doc_text
+    assert "en=" in doc_text
+    assert "default=" in doc_text
 
 
 def test_error_response_contract_all_classes_bilingual() -> None:
