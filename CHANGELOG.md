@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-20
+
 ### Fixed
 - **Status verbosity & real-stage single-bubble updates (`telegram_bridge/domain/thinking.py`, `domain/approvals.py`, `domain/commands_settings.py`, `domain/callbacks.py`, `presentation/keyboards.py`, `presentation/i18n.py`, `config.py`):**
   - Added persisted `status_verbosity` setting with 4 tiers (`quiet | normal | verbose | log`; `off` aliases `quiet`; unrecognized values fail quiet), exposed via `/verbose`, `/settings`, and `/panel` with 100% `fa`/`en` parity.
