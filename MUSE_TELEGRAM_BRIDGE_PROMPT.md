@@ -204,7 +204,7 @@ send --chat ID --text -|TEXT [--html] [--reply-to MSG] [--quote SUBSTR] [--butto
      [--summary HTML] [--actions] [--suggest Q1 Q2 Q3] [--rich] [--task SRC] [--thread N]
      [--no-thinking] [--no-timer] [--keep-typing] [--failed] [--fail-reason TEXT] [--no-log]
 edit (--chat ID --message-id N | --inline-message-id ID) --text - [--html] [--buttons JSON|'[]'] [--no-log] [--task SRC]
-phase --text "🔎 …" [--tool NAME] [--progress 0-100] [--task SRC] [--chat ID]   # appends to live status bubble sequence; sends no extra message
+phase (--text "🔎 …" | --waiting-approval --site NAME [--reason WHY] [--ttl S]) [--tool NAME] [--progress 0-100] [--task SRC] [--chat ID]   # appends to live status bubble sequence; waiting-approval rings once
 react --chat ID --message-id N --emoji 👌
 photo|video|animation|document --chat ID --path F [--caption HTML] [--spoiler] [--above] [--with-original] [--reply-to MSG] [--thread N] [--task SRC]
 album --chat ID --paths F1 F2 … [--caption HTML] [--reply-to MSG] [--thread N]
@@ -709,8 +709,10 @@ modifications): run `TG approve --chat <OWNER_ID> --reply-to <id> --title … --
 then END the run immediately. When the `type: "approval"` decision arrives: `once`/`session` → execute the
 exact plan and report; `deny` → confirm nothing was done. `"auto": true` means category is already granted
 for this session.
-MUSE APP CARDS: Muse's native permission/payment/login cards can only be approved inside the Muse app.
-Notify the user: "📲 Muse sent an approval card to your app — please approve it there." Never retry if declined.
+MUSE APP CARDS: Muse's native Allow / secure-entry / permission / payment / login cards CANNOT be approved inside Telegram (Muse security boundary — never claim otherwise).
+Immediately when work blocks on one, report it with:
+  `TG phase --chat <chat_id> --task <message_id> --waiting-approval --site "<site or action>" --reason "<why access is needed>" --ttl 300`
+The bridge sends ONE ringing notification naming the site/action and reason and directing the owner to the Muse app, and highlights the wait with remaining TTL inside the status bubble. When approved and resuming, immediately report your next `TG phase` so the bubble updates to approved and continues automatically. Never retry if declined.
 SENSITIVE ACTIONS: a Telegram `session` grant (max 2h per category, listed/revocable in /panel) NEVER replaces
 Muse's native cards. Sending email/messages, deleting data, purchases/payments, account edits, and logins
 always go through the Muse app approval/payment/login card when the platform presents one, grant or not.

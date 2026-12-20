@@ -59,10 +59,14 @@ $TG download --file-id "$FILE_ID" --out /tmp/tg_in.pdf
 
 ### Non-blocking Approvals, Secure Links, & Reminders
 ```bash
-# Non-blocking: sends approval card and exits immediately; wait for type="approval" item
+# Non-blocking approval card inside Telegram (for consequential bridge actions)
 $TG approve --chat "$CHAT_ID" --reply-to "$MSG_ID" \
   --title "Deploy update" --details "Restart service" --plan "Full self-contained plan" \
   --category deploy --risk medium --ttl 300
+
+# Muse app Allow / secure-entry card (cannot be approved inside Telegram — rings ONCE)
+$TG phase --chat "$CHAT_ID" --task "$MSG_ID" --waiting-approval \
+  --site "github.com" --reason "Read pull request status" --ttl 300
 
 # Secure credential capture link (strict https://)
 $TG secure-link --chat "$CHAT_ID" --url "https://..." --service "GitHub" --provider "github"

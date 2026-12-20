@@ -19,6 +19,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Preserved English contractions in `sanitize_status_detail` while continuing to strip CLI flags, quoted shell arguments, shell tails, and secrets.
   - Finalized turn-end bubbles strictly by `status_verbosity`: `quiet` (no bubble, reply only), `normal` (delete bubble and send reply; if delete fails, edit into a short completed line), `verbose` (include tool names and keep all-checked sequence with total elapsed time before the reply), `log` (rotating `tool_progress.jsonl` only). Failure (`send --failed --fail-reason`), timeout, and cancellation preserve and edit the sequence bubble (except `quiet`) instead of silently deleting it.
   - Updated worker prompt (`MUSE_TELEGRAM_BRIDGE_PROMPT.md` §3.8 & §7) and usage skill (`.agents/skills/telegram-bridge-usage/SKILL.md`); substantive interim messages via `tg.py send --keep-typing` update the active phase label directly.
+- **Precise Muse approval-card notifications (`telegram_bridge/domain/approvals.py`, `domain/thinking.py`, `domain/callbacks.py`, `entrypoints/daemon.py`, `entrypoints/gateway_cli.py`, `config.py`, `models.py`, `logging_utils.py`, `presentation/i18n.py`):**
+  - Added single-fire ringing notification (`disable_notification=False`) whenever a genuine approval is pending (unexpired `approvals.json` record without an already-sent card, or worker-reported `tg.py phase --waiting-approval --site ... --reason ...`), naming the site/action, reason, and stating clearly that approval happens in the Muse app (never inside Telegram).
+  - Added optional `TG_MUSE_APP_URL` / `muse_app_url` HTTPS deep-link button (omitted when unset; never fabricated).
+  - Updated the accumulating status bubble to highlight pending approvals with remaining TTL, automatically clear and record `Approved` / `Denied` / `Expired unanswered` lines on resolve or expiry (with zero extra ringing messages on expiry), and continue the sequence seamlessly. Fires once even in `quiet`/`log` verbosity tiers while creating zero status bubbles.
+  - Updated worker prompt (`MUSE_TELEGRAM_BRIDGE_PROMPT.md`), usage skill, and `README.md` to document the Muse app approval security boundary honestly.
 
 ## [1.3.0] - 2026-12-20
 

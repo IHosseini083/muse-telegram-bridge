@@ -184,6 +184,7 @@ Precedence: **environment variables** > **`TG_CONFIG`** > **`./config.local.json
 | `TG_STATE` | `~/hooks/state/telegram` | Persistent runtime state directory (`0700`) |
 | `TG_HOST` | `api.telegram.org` | Telegram Bot API host |
 | `TG_CRED` | `custom.telegram-bot` | Muse `dynamic_credentials` provider ID |
+| `TG_MUSE_APP_URL` | unset | Optional HTTPS deep link for the Muse app button on approval alerts (omitted if unset; never fabricated) |
 | `TG_NO_STREAM` | unset (`1` disables) | Hard-disables `sendMessageDraft` / `sendRichMessageDraft` streaming (overrides `settings.stream`, indicated in `/settings`) |
 | `TG_NO_RICH` | unset (`1` disables) | Hard-disables Bot API 10.5 `sendRichMessage` / rich edits & rich drafts (overrides `settings.rich`, indicated in `/settings`) |
 | `TG_NO_EPHEMERAL` | unset (`1` disables) | Hard-disables Bot API 10.5 `ephemeral_message_parameters` (overrides `settings.ephemeral`) |
@@ -260,6 +261,7 @@ Implemented in [telegram_bridge/domain/language.py](telegram_bridge/domain/langu
 - **Translate button:** On `send --actions`, `tg.py` detects the answer's language and automatically appends `🌐 ترجمه` / `🌐 Translate` (`act:tr:<msg_id>`) when the answer language differs from the active UI language.
 - **Worker integration:** Every queued `inbox.jsonl` item includes `prefs.language` (`"fa"|"en"`) and `prefs.language_mode` (`"auto"|"fa"|"en"`).
 - **Telegram-native localization:** `COMMAND_CATALOG` in `telegram_bridge/presentation/i18n.py` is the single source of truth feeding both `render_help()` (`/help`) and `COMMANDS_BY_LOCALE` (`setMyCommands`). `ListenerDaemon.run_forever()` calls `set_profile()` (best-effort) on startup so the Telegram command menu refreshes after updates; `bin/tg.py set-profile` runs the same sync manually, and `/doctor` verifies live `getMyCommands` counts per locale (`fa`, `en`, `default`).
+- **Muse app approval-card boundary (honest behavior):** Muse's native Allow / secure-entry cards **cannot** be approved inside Telegram — that is a Muse security boundary. When a genuine approval is pending (unexpired `approvals.json` entry without an already-sent Telegram card, or a worker-reported `tg.py phase --waiting-approval --site ... --reason ...`), the bridge sends **one ringing notification** (`disable_notification=False`) naming the waiting site/action and reason and plainly directing the owner to the Muse app (adding an `Open Muse app` URL button only when `TG_MUSE_APP_URL` is configured as a valid `https://` URL). The status bubble shows the wait as its own highlighted line with remaining TTL, updates to approved/denied/expired automatically without extra ringing messages, and never displays approval wording when nothing is pending.
 
 ### How to Add a New Language
 1. Add the locale code to `Locale`, `SUPPORTED_LOCALES`, `normalize_locale()`, and `normalize_language_mode()` in `telegram_bridge/presentation/i18n.py`.
