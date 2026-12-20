@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import html
 import logging
+import os
 import re
 import time
 from collections.abc import Mapping
@@ -16,7 +17,7 @@ from typing import Any
 from telegram_bridge.config import BridgeConfig
 from telegram_bridge.domain.approvals import ApprovalService
 from telegram_bridge.domain.reminders import ReminderService
-from telegram_bridge.errors import ErrorClass
+from telegram_bridge.errors import ErrorClass, ValidationError
 from telegram_bridge.logging_utils import get_logger, log_event
 from telegram_bridge.models import (
     HeartbeatSnapshot,
@@ -272,6 +273,8 @@ class HeartbeatService:
 
         updated = self._update_hb(_apply)
         if was_dormant:
+            if settings.get("heartbeat_enabled"):
+                self._request_probe_provision(now, reason="dormancy_rearm")
             log_event(_LOGGER, logging.INFO, "heartbeat_rearmed", trigger="owner_interaction")
         return updated
 
@@ -329,10 +332,12 @@ class HeartbeatService:
         requested = max(60.0, float(duration_s))
         clamped_flag = [False]
         expiry_out = [now]
+        was_dormant_awake = [False]
         boot_id = _read_boot_id()
 
         def _apply(cur: dict[str, Any]) -> dict[str, Any]:
             out = dict(cur)
+            was_dormant_awake[0] = bool(cur.get("dormant"))
             last_owner = float(cur.get("last_owner_interaction_ts") or 0.0)
             elapsed = self._elapsed_since_owner(cur, now, mono)
             if bool(cur.get("dormant")) or last_owner <= 0.0 or elapsed >= cutoff_s:
@@ -361,6 +366,9 @@ class HeartbeatService:
             return out
 
         self._update_hb(_apply)
+        if was_dormant_awake[0] and settings.get("heartbeat_enabled"):
+            self._request_probe_provision(now, reason="dormancy_rearm")
+            log_event(_LOGGER, logging.INFO, "heartbeat_rearmed", trigger="explicit_awake")
         return expiry_out[0], clamped_flag[0]
 
     def clear_awake_lease(
@@ -379,21 +387,203 @@ class HeartbeatService:
 
         self._update_hb(_clear)
 
+    def _stale_threshold_s(self, settings: Mapping[str, Any]) -> float:
+        base_min = max(5, int(settings.get("probe_min_interval_min") or 15))
+        return max(1800.0, float(base_min * 60) * 3.0)
+
+    def _best_probe_ts(self, hb: Mapping[str, Any]) -> float:
+        last_probe_ts = float(hb.get("last_probe_ts") or 0.0)
+        last_verified_ts = float(hb.get("probe_last_verified_ts") or 0.0)
+        check_ts = 0.0
+        with contextlib.suppress(OSError):
+            check_ts = float(self.store.paths.probe_heartbeat.stat().st_mtime)
+        return max(check_ts, last_probe_ts, last_verified_ts)
+
+    def _request_probe_provision(self, now: float, *, reason: str) -> HeartbeatState:
+        def _req(cur: dict[str, Any]) -> dict[str, Any]:
+            out = dict(cur)
+            out["probe_provisioning_state"] = "pending_provision"
+            out["probe_requested_at"] = now
+            out["probe_stale_notified_ts"] = 0.0
+            out["probe_reprovision_requested"] = False
+            return out
+
+        res = self._update_hb(_req)
+        log_event(_LOGGER, logging.INFO, "heartbeat_probe_provision_requested", reason=reason)
+        return res
+
     def set_enabled(self, enabled: bool, now_utc: float | None = None) -> HeartbeatState:
-        """Immediate kill switch (`/heartbeat off` or enable)."""
+        """Immediate kill switch (`/heartbeat off` or enable) with durable probe lifecycle."""
         now = self._now_utc(now_utc)
-        self.store.update_settings({"heartbeat_enabled": bool(enabled)})
+        prev_enabled = bool(self.store.get_settings().get("heartbeat_enabled", False))
+        settings = self.store.update_settings({"heartbeat_enabled": bool(enabled)})
+        stale_thr = self._stale_threshold_s(settings)
         log_event(_LOGGER, logging.INFO, "heartbeat_kill_switch", enabled=bool(enabled))
+        requested_event: list[str] = []
 
         def _mark(cur: dict[str, Any]) -> dict[str, Any]:
             out = dict(cur)
-            if not enabled:
+            prov_state = str(cur.get("probe_provisioning_state") or "none")
+            probe_id = str(cur.get("probe_id") or "")
+            best_ts = self._best_probe_ts(cur)
+            is_fresh_active = (
+                prov_state == "verified_active" and best_ts > 0.0 and (now - best_ts) <= stale_thr
+            )
+            if enabled:
+                if not is_fresh_active:
+                    out["probe_provisioning_state"] = "pending_provision"
+                    out["probe_requested_at"] = now
+                    out["probe_stale_notified_ts"] = 0.0
+                    out["probe_reprovision_requested"] = False
+                    requested_event.append("provision")
+            else:
                 out["state"] = PresenceState.AWAKE.value
                 out["state_reason"] = "kill_switch"
                 out["state_since_ts"] = now
+                out["probe_stale_notified_ts"] = 0.0
+                out["probe_reprovision_requested"] = False
+                if (
+                    prev_enabled
+                    or probe_id
+                    or prov_state in ("verified_active", "stale", "pending_provision")
+                ):
+                    out["probe_provisioning_state"] = "pending_removal"
+                    out["probe_requested_at"] = now
+                    requested_event.append("removal")
             return out
 
-        return self._update_hb(_mark)
+        res = self._update_hb(_mark)
+        if "provision" in requested_event:
+            log_event(
+                _LOGGER, logging.INFO, "heartbeat_probe_provision_requested", reason="enabled"
+            )
+        elif "removal" in requested_event:
+            log_event(_LOGGER, logging.INFO, "heartbeat_probe_removal_requested", reason="disabled")
+        return res
+
+    def record_probe_provisioned(
+        self,
+        probe_id: str,
+        schedule: str,
+        now_utc: float | None = None,
+    ) -> HeartbeatState:
+        """Record worker-verified creation/check of the external scheduled wake probe."""
+        pid = probe_id.strip()[:128]
+        sched = schedule.strip()[:128]
+        if not pid:
+            raise ValidationError("probe_id must be non-empty")
+        if not sched:
+            raise ValidationError("schedule must be non-empty")
+        now = self._now_utc(now_utc)
+
+        def _apply(cur: dict[str, Any]) -> dict[str, Any]:
+            out = dict(cur)
+            out["probe_provisioning_state"] = "verified_active"
+            out["probe_id"] = pid
+            out["probe_schedule"] = sched
+            out["probe_last_verified_ts"] = now
+            out["probe_stale_notified_ts"] = 0.0
+            out["probe_reprovision_requested"] = False
+            return out
+
+        updated = self._update_hb(_apply)
+        self.store.touch_heartbeat(self.store.paths.probe_heartbeat, now)
+        with contextlib.suppress(OSError):
+            os.utime(self.store.paths.probe_heartbeat, (now, now))
+        self.store.record_muse_activity(source="probe_provisioned", now=now)
+        log_event(
+            _LOGGER,
+            logging.INFO,
+            "heartbeat_probe_provisioned",
+            probe_id=pid,
+            schedule=sched,
+        )
+        return updated
+
+    def record_probe_removed(
+        self,
+        probe_id: str = "",
+        now_utc: float | None = None,
+    ) -> HeartbeatState:
+        """Record worker-verified removal/disabling of the external scheduled wake probe."""
+        now = self._now_utc(now_utc)
+        removed_id = probe_id.strip()[:128]
+
+        def _apply(cur: dict[str, Any]) -> dict[str, Any]:
+            out = dict(cur)
+            out["probe_provisioning_state"] = "removed"
+            out["probe_id"] = ""
+            out["probe_schedule"] = ""
+            out["probe_last_verified_ts"] = now
+            out["probe_stale_notified_ts"] = 0.0
+            out["probe_reprovision_requested"] = False
+            return out
+
+        updated = self._update_hb(_apply)
+        with contextlib.suppress(OSError):
+            self.store.paths.probe_heartbeat.unlink(missing_ok=True)
+        self.store.record_muse_activity(source="probe_removed", now=now)
+        log_event(_LOGGER, logging.INFO, "heartbeat_probe_removed", probe_id=removed_id)
+        return updated
+
+    def pending_probe_action(self, now_utc: float | None = None) -> dict[str, Any] | None:
+        """Return durable probe provisioning/removal directive for the next worker wake."""
+        now = self._now_utc(now_utc)
+        settings = self.store.get_settings()
+        hb = self._read_hb()
+        enabled = bool(settings.get("heartbeat_enabled", False))
+        state, _best_ts = self.probe_schedule_state(now)
+        base_min = max(5, int(settings.get("probe_min_interval_min") or 15))
+        if enabled and (
+            state in ("pending_provision", "stale") or bool(hb.get("probe_reprovision_requested"))
+        ):
+            return {
+                "action": "provision",
+                "reason": "stale_repair" if state == "stale" else "requested",
+                "probe_id": str(hb.get("probe_id") or ""),
+                "interval_min": base_min,
+            }
+        if not enabled and state == "pending_removal":
+            return {
+                "action": "remove",
+                "probe_id": str(hb.get("probe_id") or ""),
+            }
+        return None
+
+    def check_probe_health(self, now_utc: float | None = None) -> bool:
+        """Detect stale probe while heartbeat is on; alerts ONCE and re-requests provisioning."""
+        now = self._now_utc(now_utc)
+        settings = self.store.get_settings()
+        if not settings.get("heartbeat_enabled", False):
+            return False
+        state, best_ts = self.probe_schedule_state(now)
+        if state != "stale":
+            return False
+        should_notify = [False]
+
+        def _mark_stale(cur: dict[str, Any]) -> dict[str, Any]:
+            out = dict(cur)
+            out["probe_provisioning_state"] = "stale"
+            out["probe_reprovision_requested"] = True
+            prev_req = float(cur.get("probe_requested_at") or 0.0)
+            if best_ts is None or prev_req <= best_ts:
+                out["probe_requested_at"] = now
+            if float(cur.get("probe_stale_notified_ts") or 0.0) <= 0.0:
+                out["probe_stale_notified_ts"] = now
+                should_notify[0] = True
+            return out
+
+        self._update_hb(_mark_stale)
+        if should_notify[0]:
+            self.metrics.inc("probe_stale_alerts")
+            log_event(
+                _LOGGER,
+                logging.WARNING,
+                "heartbeat_probe_stale",
+                last_probe_ts=round(best_ts or 0.0, 1),
+            )
+            return True
+        return False
 
     def _inspect_work_state(self, now: float, settings: Mapping[str, Any]) -> tuple[bool, bool]:
         """Return `(has_progressing_work, has_degraded_task)`."""
@@ -852,22 +1042,45 @@ class HeartbeatService:
         return out_res
 
     def probe_schedule_state(self, now_utc: float | None = None) -> tuple[str, float | None]:
-        """Return `('active' | 'stale' | 'inactive', last_check_ts)` for the probe cron."""
+        """Return effective probe lifecycle state and latest timestamp."""
         now = self._now_utc(now_utc)
-        hb = self._read_hb()
-        last_probe_ts = float(hb.get("last_probe_ts") or 0.0)
-        check_ts = 0.0
-        with contextlib.suppress(OSError):
-            check_ts = float(self.store.paths.probe_heartbeat.stat().st_mtime)
-        best_ts = max(check_ts, last_probe_ts)
-        if best_ts <= 0.0:
-            return "inactive", None
         settings = self.store.get_settings()
-        base_min = max(5, int(settings.get("probe_min_interval_min") or 15))
-        stale_threshold_s = max(1800.0, float(base_min * 60) * 3.0)
-        if (now - best_ts) <= stale_threshold_s:
-            return "active", best_ts
-        return "stale", best_ts
+        enabled = bool(settings.get("heartbeat_enabled", False))
+        hb = self._read_hb()
+        prov_state = str(hb.get("probe_provisioning_state") or "none")
+        probe_id = str(hb.get("probe_id") or "")
+        req_at = float(hb.get("probe_requested_at") or 0.0)
+        best_ts = self._best_probe_ts(hb)
+        stale_threshold_s = self._stale_threshold_s(settings)
+
+        if not enabled:
+            if prov_state == "pending_removal":
+                return "pending_removal", (best_ts if best_ts > 0.0 else None)
+            if prov_state == "removed":
+                return "removed", (best_ts if best_ts > 0.0 else None)
+            return "inactive", (best_ts if best_ts > 0.0 else None)
+
+        if prov_state == "pending_provision":
+            if probe_id and best_ts >= req_at and (now - best_ts) <= stale_threshold_s:
+                return "active", best_ts
+            return "pending_provision", (best_ts if best_ts > 0.0 else None)
+
+        if prov_state == "verified_active":
+            if best_ts > 0.0 and (now - best_ts) <= stale_threshold_s:
+                return "active", best_ts
+            return "stale", (best_ts if best_ts > 0.0 else None)
+
+        if prov_state == "stale":
+            if best_ts > req_at and (now - best_ts) <= stale_threshold_s:
+                return "active", best_ts
+            return "stale", (best_ts if best_ts > 0.0 else None)
+
+        # Legacy / none / removed while heartbeat is enabled.
+        if best_ts > 0.0:
+            if (now - best_ts) <= stale_threshold_s:
+                return "active", best_ts
+            return "stale", best_ts
+        return "pending_provision", None
 
     def is_dormant(self, now_utc: float | None = None, now_mono: float | None = None) -> bool:
         """Return True when the heartbeat is disarmed in `DORMANT_MANUAL_WAKE`."""
@@ -1002,6 +1215,11 @@ class HeartbeatService:
             "probe_schedule_state": probe_state,
             "last_probe_check_ts": probe_ts or 0.0,
             "live_verified": bool(hb.get("live_verified", False)),
+            "probe_provisioning_state": str(hb.get("probe_provisioning_state") or "none"),
+            "probe_id": str(hb.get("probe_id") or ""),
+            "probe_schedule": str(hb.get("probe_schedule") or ""),
+            "probe_last_verified_ts": float(hb.get("probe_last_verified_ts") or 0.0),
+            "pending_probe_action": self.pending_probe_action(now),
         }
 
     def render_report(
@@ -1019,7 +1237,15 @@ class HeartbeatService:
         settings = self.store.get_settings()
         zone, tz_name, tz_err = resolve_owner_timezone(settings, self.config.timezone)
         enabled = bool(snap["enabled"])
-        mode_key = "hb.mode.off" if not enabled else f"hb.mode.{snap['state']}"
+        probe_state = str(snap.get("probe_schedule_state") or "inactive")
+        if not enabled:
+            mode_key = "hb.mode.off"
+        elif probe_state == "stale":
+            mode_key = "hb.mode.probe_broken"
+        elif probe_state == "pending_provision":
+            mode_key = "hb.mode.provisioning_pending"
+        else:
+            mode_key = f"hb.mode.{snap['state']}"
         mode_label = t(mode_key, ui_lang)
         reason_label = t(f"hb.reason.{snap['reason']}", ui_lang, threshold=snap["threshold_min"])
 
@@ -1050,15 +1276,24 @@ class HeartbeatService:
             if isinstance(next_at, (int, float))
             else "—"
         )
-        probe_state = str(snap.get("probe_schedule_state") or "inactive")
         probe_label = t(f"probe.state.{probe_state}", ui_lang)
+        probe_id = str(snap.get("probe_id") or "")
+        probe_sched = str(snap.get("probe_schedule") or "")
+        if probe_state == "active" and probe_id:
+            sched_part = f" ({probe_sched})" if probe_sched else ""
+            probe_label = f"{probe_label} — " + t(
+                "hb.probe.meta",
+                ui_lang,
+                probe_id=bidi_ltr(html.escape(probe_id)),
+                schedule=bidi_ltr(html.escape(sched_part.strip() or "—")),
+            )
         _ = format_language_mode_label  # keep import symmetry if needed
         report = t(
             "hb.title",
             ui_lang,
             mode=html.escape(mode_label),
             reason=reason_label,
-            probe_state=html.escape(probe_label),
+            probe_state=probe_label,
             tz=bidi_ltr(html.escape(tz_name)),
             local_time=bidi_ltr(str(snap["local_time"])),
             lease_expiry=lease_str,
@@ -1072,6 +1307,8 @@ class HeartbeatService:
             last_err_class=bidi_ltr(html.escape(str(snap["last_error_class"]))),
             next_probe=next_probe_str,
         )
+        if enabled and probe_state == "stale":
+            report += "\n" + t("hb.probe.broken_fix", ui_lang)
         if not snap.get("live_verified"):
             report += "\n" + t("hb.unproven_notice", ui_lang)
         if tz_err:

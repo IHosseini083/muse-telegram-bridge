@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Heartbeat probe provisioning lifecycle (`telegram_bridge/domain/heartbeat.py`, `domain/router.py`, `domain/commands_status.py`, `entrypoints/daemon.py`, `entrypoints/gateway_cli.py`, `models.py`, `logging_utils.py`, `presentation/i18n.py`):**
+  - Enabling `/heartbeat` or re-arming after 12 h dormancy records durable `pending_provision` state in `heartbeat.json`; disabling records `pending_removal`. Pending directives are surfaced to workers via `probe_action` in `inbox.jsonl` and `bin/tg.py probe-status`.
+  - Added `bin/tg.py probe-provisioned --probe-id ID --schedule SCHEDULE`, `probe-removed [--probe-id ID]`, and `probe-status` so workers record verified probe state (`probe_id`, `probe_schedule`, `probe_last_verified_ts`) without resetting the 12 h owner clock.
+  - Updated `/heartbeat` and `/doctor` to plainly distinguish (a) on + probe verified active, (b) on + provisioning pending, and (c) on + probe stale/stopped — broken (never presenting lease as working wake coverage while stale or pending).
+  - Added single-fire stale-probe owner alert and automatic re-provisioning request in `ListenerDaemon.health_tick()`, keeping the unproven-live-wake honesty notice intact.
+- **Safe self-update service & `/update` command (`telegram_bridge/domain/updater.py`, `domain/commands_update.py`, `domain/callbacks.py`, `domain/commands_status.py`, `domain/diag_bundle.py`, `entrypoints/daemon.py`, `presentation/keyboards.py`, `presentation/i18n.py`, `config.py`, `models.py`, `logging_utils.py`):**
+  - Added `/update` (`[apply]`) to the single `COMMAND_CATALOG` (auto-synced to Telegram menu and `/help`) with owner-only firewall enforcement and inline confirmation buttons (`upd:` namespace).
+  - Added opt-in settings (`auto_update: false`, `auto_apply: false`, `update_check_interval_hours: 24`) with fail-safe normalizers in `/settings`, `/panel`, and diagnostic bundles.
+  - Isolated release fetching/downloading behind `ReleaseProvider` (stdlib `GitHubReleaseProvider` with allowlisted HTTPS GitHub hosts, zero credentials, size cap, safe tarball extraction, and tag commit dereferencing) and runtime steps behind `UpdateRuntimeOps` (`LocalUpdateRuntimeOps` preferring `pytest` with explicit `compile_import` fallback).
+  - Enforced the 6-step apply sequence (download → verify SHA, versions, and tests → timestamped backup → swap excluding local config/runtime state → restart → bounded health check), automatic rollback on post-swap failure, backup retention until health check plus one owner interaction, major-version confirmation gate, downgrade refusal, quiet auto-check network failures, and offline `/doctor` state reporting (`last_check`, `last_update`, `last_rollback`, retained backup).
+
 ## [1.4.0] - 2026-12-20
 
 ### Fixed

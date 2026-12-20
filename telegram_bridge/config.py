@@ -28,6 +28,13 @@ DEFAULT_CONNECTOR_BIN_DIR: str = "/opt/muse/skills/custom-connector-setup/bin"
 DEFAULT_MAX_DISPATCH_ATTEMPTS: int = 5
 MIN_DISPATCH_ATTEMPTS: int = 1
 MAX_DISPATCH_ATTEMPTS_BOUND: int = 20
+DEFAULT_UPDATE_REPO: str = "IHosseini083/muse-telegram-bridge"
+DEFAULT_UPDATE_CHECK_INTERVAL_HOURS: int = 24
+MIN_UPDATE_CHECK_INTERVAL_HOURS: int = 1
+MAX_UPDATE_CHECK_INTERVAL_HOURS: int = 168
+UPDATE_CHECK_INTERVAL_CHOICES: tuple[int, ...] = (6, 12, 24, 72, 168)
+UPDATE_HEALTH_CHECK_TIMEOUT_S: float = 30.0
+UPDATE_TARBALL_MAX_BYTES: int = 25 * 1024 * 1024
 
 ALLOWED_UPDATES: tuple[str, ...] = (
     "message",
@@ -365,6 +372,14 @@ class BridgePaths:
     def voice_dir(self) -> Path:
         return self.state_dir / "voice"
 
+    @property
+    def update_state(self) -> Path:
+        return self.state_dir / "update_state.json"
+
+    @property
+    def update_backups_dir(self) -> Path:
+        return self.state_dir / "update_backups"
+
 
 @dataclass(frozen=True, slots=True)
 class BridgeConfig:
@@ -377,6 +392,8 @@ class BridgeConfig:
     api_host: str = DEFAULT_API_HOST
     credential_id: str = DEFAULT_CREDENTIAL_ID
     muse_app_url: str = ""
+    update_repo: str = DEFAULT_UPDATE_REPO
+    install_dir: Path = field(default_factory=lambda: Path(__file__).resolve().parent.parent)
     state_dir: Path = field(default_factory=lambda: Path(os.path.expanduser(DEFAULT_STATE_DIR)))
     sync_bg: bool = False
     cli_mode: bool = False
@@ -468,6 +485,9 @@ class BridgeConfig:
             "max_wakes_per_day": 32,
             "task_no_progress_s": 900,
             "learned_routine_enabled": False,
+            "auto_update": False,
+            "auto_apply": False,
+            "update_check_interval_hours": DEFAULT_UPDATE_CHECK_INTERVAL_HOURS,
         }
 
     def default_settings(self) -> dict[str, Any]:
@@ -517,6 +537,17 @@ class BridgeConfig:
         muse_app_url = (
             os.environ.get("TG_MUSE_APP_URL") or str(local.get("muse_app_url") or "")
         ).strip()
+        update_repo = (
+            os.environ.get("TG_UPDATE_REPO") or str(local.get("update_repo") or DEFAULT_UPDATE_REPO)
+        ).strip()
+        raw_install_dir = (
+            os.environ.get("TG_INSTALL_DIR") or str(local.get("install_dir") or "")
+        ).strip()
+        install_dir = (
+            Path(os.path.expanduser(raw_install_dir))
+            if raw_install_dir
+            else Path(__file__).resolve().parent.parent
+        )
         sync_bg = os.environ.get("TG_SYNC_BG", "") == "1"
         return cls(
             owner_id=owner_id,
@@ -526,6 +557,8 @@ class BridgeConfig:
             api_host=api_host,
             credential_id=credential_id,
             muse_app_url=muse_app_url,
+            update_repo=update_repo,
+            install_dir=install_dir,
             state_dir=Path(os.path.expanduser(final_state_raw)),
             sync_bg=sync_bg,
             cli_mode=cli_mode,
@@ -665,3 +698,28 @@ def resolve_max_dispatch_attempts(settings: Mapping[str, Any]) -> int:
     else:
         return DEFAULT_MAX_DISPATCH_ATTEMPTS
     return max(MIN_DISPATCH_ATTEMPTS, min(MAX_DISPATCH_ATTEMPTS_BOUND, val))
+
+
+def normalize_bool_setting(value: Any, default: bool = False) -> bool:
+    """Return True only when value is literally True; unrecognized values fail safe to default."""
+    if value is True:
+        return True
+    if value is False:
+        return False
+    return default
+
+
+def normalize_update_check_interval_hours(value: Any) -> int:
+    """Normalize auto-update check interval hours; invalid values fall back to default."""
+    if isinstance(value, bool):
+        return DEFAULT_UPDATE_CHECK_INTERVAL_HOURS
+    if isinstance(value, int):
+        val = value
+    elif isinstance(value, str) and value.strip():
+        try:
+            val = int(value.strip())
+        except ValueError:
+            return DEFAULT_UPDATE_CHECK_INTERVAL_HOURS
+    else:
+        return DEFAULT_UPDATE_CHECK_INTERVAL_HOURS
+    return max(MIN_UPDATE_CHECK_INTERVAL_HOURS, min(MAX_UPDATE_CHECK_INTERVAL_HOURS, val))

@@ -234,6 +234,12 @@ def build_arg_parser(default_owner_id: int) -> argparse.ArgumentParser:
     hp.add_argument("--check-only", action="store_true")
     hp.add_argument("--drain", action="store_true")
     sub.add_parser("heartbeat-status")
+    pp = sub.add_parser("probe-provisioned")
+    pp.add_argument("--probe-id", required=True)
+    pp.add_argument("--schedule", required=True)
+    prem = sub.add_parser("probe-removed")
+    prem.add_argument("--probe-id", default="")
+    sub.add_parser("probe-status")
     dll = sub.add_parser("dead-letter-list")
     dll.add_argument("--include-replayed", action="store_true")
     dlr = sub.add_parser("dead-letter-replay")
@@ -679,6 +685,58 @@ def dispatch_cli(gateway: TelegramGateway, args: argparse.Namespace) -> ApiRespo
             metrics=gateway.metrics,
         )
         return {"ok": True, "heartbeat": hb.status_snapshot()}
+
+    if cmd == "probe-provisioned":
+        hb = HeartbeatService(
+            gateway.config,
+            gateway.store,
+            reminders=gateway.reminders,
+            approvals=gateway.approvals,
+            metrics=gateway.metrics,
+        )
+        state = hb.record_probe_provisioned(str(args.probe_id), str(args.schedule))
+        return {
+            "ok": True,
+            "probe_provisioning_state": state.get("probe_provisioning_state"),
+            "probe_id": state.get("probe_id"),
+            "probe_schedule": state.get("probe_schedule"),
+            "probe_last_verified_ts": state.get("probe_last_verified_ts"),
+        }
+
+    if cmd == "probe-removed":
+        hb = HeartbeatService(
+            gateway.config,
+            gateway.store,
+            reminders=gateway.reminders,
+            approvals=gateway.approvals,
+            metrics=gateway.metrics,
+        )
+        state = hb.record_probe_removed(str(getattr(args, "probe_id", "") or ""))
+        return {
+            "ok": True,
+            "probe_provisioning_state": state.get("probe_provisioning_state"),
+            "probe_id": state.get("probe_id"),
+        }
+
+    if cmd == "probe-status":
+        hb = HeartbeatService(
+            gateway.config,
+            gateway.store,
+            reminders=gateway.reminders,
+            approvals=gateway.approvals,
+            metrics=gateway.metrics,
+        )
+        snap = hb.status_snapshot()
+        return {
+            "ok": True,
+            "heartbeat_enabled": bool(snap["enabled"]),
+            "probe_schedule_state": snap["probe_schedule_state"],
+            "probe_provisioning_state": snap["probe_provisioning_state"],
+            "probe_id": snap["probe_id"],
+            "probe_schedule": snap["probe_schedule"],
+            "probe_last_verified_ts": snap["probe_last_verified_ts"],
+            "pending_probe_action": snap["pending_probe_action"],
+        }
 
     if cmd == "dead-letter-list":
         entries = gateway.store.list_dead_letters(

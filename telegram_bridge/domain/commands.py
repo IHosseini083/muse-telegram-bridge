@@ -22,6 +22,7 @@ from telegram_bridge.domain.commands_registry import (
 from telegram_bridge.domain.commands_reminders import ReminderCommands
 from telegram_bridge.domain.commands_settings import SettingsCommands
 from telegram_bridge.domain.commands_status import StatusCommands
+from telegram_bridge.domain.commands_update import UpdateCommands
 from telegram_bridge.domain.heartbeat import HeartbeatService
 from telegram_bridge.domain.language import LanguageService
 from telegram_bridge.domain.presence import PresenceService
@@ -67,6 +68,7 @@ class CommandHandler:
         metrics: MetricsStore | None = None,
         heartbeat: Any = None,
         presence: PresenceService | None = None,
+        updater: Any = None,
     ) -> None:
         self.config = config
         self.store = store
@@ -103,13 +105,16 @@ class CommandHandler:
             metrics=self.metrics,
             heartbeat=self.heartbeat,
             presence=self.presence,
+            updater=updater,
         )
+        self.updater = updater
         self.registry = CommandRegistry()
         self.status_cmds = StatusCommands(self.ctx)
         self.history_cmds = HistoryCommands(self.ctx)
         self.settings_cmds = SettingsCommands(self.ctx)
         self.reminder_cmds = ReminderCommands(self.ctx)
         self.mode_cmds = ModeCommands(self.ctx)
+        self.update_cmds = UpdateCommands(self.ctx)
 
         for group in (
             self.status_cmds,
@@ -117,6 +122,7 @@ class CommandHandler:
             self.settings_cmds,
             self.reminder_cmds,
             self.mode_cmds,
+            self.update_cmds,
         ):
             group.register(self.registry)
 

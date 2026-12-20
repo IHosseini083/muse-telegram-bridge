@@ -133,7 +133,10 @@ FA_CATALOG: dict[str, str] = {
     "status.muse_unverified": "تأیید نشده — ممکن است خواب باشد",
     "status.queue_summary": "ورودی {inbox_n} · سرریز {overflow_n} · فعال {pending_n}",
     "probe.state.active": "فعال ✅",
-    "probe.state.stale": "قدیمی / متوقف ⚠️",
+    "probe.state.pending_provision": "در انتظار راه‌اندازی توسط Muse ⏳",
+    "probe.state.stale": "قدیمی / متوقف — خراب ⚠️",
+    "probe.state.pending_removal": "در انتظار حذف توسط Muse ⏳",
+    "probe.state.removed": "حذف‌شده (تأییدشده) ⏹",
     "probe.state.inactive": "غیرفعال (زمان‌بندی نشده) ⏸",
     "status.btn.refresh": "🔄 تازه‌سازی",
     "status.btn.diag": "🩺 عیب‌یابی",
@@ -210,6 +213,18 @@ FA_CATALOG: dict[str, str] = {
     "doctor.fix.probe": (
         f"برای بیداری خودکار، کران زمان‌بندی‌شده {LRI}heartbeat-probe.sh{PDI} را فعال کن."
     ),
+    "doctor.chk.probe_pending": "پایش ضربان ({probe_state})",
+    "doctor.fix.probe_pending": ("منتظر بیداری بعدی Muse بمان تا زمان‌بندی پایش ساخته و تأیید شود."),
+    "doctor.chk.probe_stale": "پایش ضربان متوقف است — پوشش بیداری فعال نیست ({probe_state})",
+    "doctor.fix.probe_stale": (
+        f"بیداری بعدی Muse باید زمان‌بندی را تعمیر و با {LRI}bin/tg.py probe-provisioned{PDI} "
+        "ثبت کند."
+    ),
+    "doctor.chk.probe_remove": "حذف پایش ضربان در انتظار تأیید ({probe_state})",
+    "doctor.fix.probe_remove": (
+        f"در بیداری بعدی Muse، پایش زمان‌بندی‌شده حذف و با {LRI}bin/tg.py probe-removed{PDI} "
+        "ثبت می‌شود."
+    ),
     "doctor.chk.commands": "منوی دستورات تلگرام ({counts})",
     "doctor.fix.commands": (
         f"با {LRI}bin/tg.py set-profile{PDI} یا ری‌استارت شنونده، منوی دستورات را به‌روزرسانی کن."
@@ -228,6 +243,15 @@ FA_CATALOG: dict[str, str] = {
         "خطاهای API: {api_errors}"
     ),
     "doctor.watchdog_note": "⚠️ آخرین بازراه‌اندازی خودکار دیده‌بان حلقه: {reason}",
+    "doctor.update.summary": (
+        "⬆️ <b>وضعیت به‌روزرسانی خودکار</b>\n"
+        "نسخه فعلی: {current_version}\n"
+        "بررسی خودکار: {auto_mode} (هر {interval_h} ساعت)\n"
+        "آخرین بررسی: {last_check}\n"
+        "آخرین به‌روزرسانی: {last_update}\n"
+        "آخرین بازگشت (Rollback): {last_rollback}\n"
+        "نسخه پشتیبان محفوظ: {backup_state}"
+    ),
     "tz.current": "🕒 منطقه زمانی فعلی: {tz}\nساعت محلی: {local_time}",
     "tz.updated": "✅ منطقه زمانی به {tz} تغییر کرد (ساعت محلی: {local_time}).",
     "tz.invalid": "❌ منطقه زمانی {tz} معتبر نیست. آخرین مقدار معتبر ({current}) حفظ شد.",
@@ -284,6 +308,18 @@ FA_CATALOG: dict[str, str] = {
     "hb.mode.probing": "در حال پایش",
     "hb.mode.degraded": "کار بدون پیشرفت (نیاز به بررسی)",
     "hb.mode.dormant_manual_wake": "غیرفعال ۱۲ ساعته (نیاز به بیداری دستی)",
+    "hb.mode.provisioning_pending": "روشن — در انتظار راه‌اندازی پایش توسط Muse",
+    "hb.mode.probe_broken": "روشن — پایش متوقف/خراب (پوشش بیداری کار نمی‌کند)",
+    "hb.probe.meta": "شناسه: {probe_id} · برنامه: {schedule}",
+    "hb.probe.broken_fix": (
+        "⚠️ <b>اقدام لازم:</b> پایش زمان‌بندی‌شده متوقف است؛ تا وقتی Muse دوباره بیدار نشود "
+        f"و آن را تعمیر و با {LRI}probe-provisioned{PDI} ثبت نکند، پوشش بیداری فعال نیست."
+    ),
+    "hb.probe.stale_alert": (
+        "⚠️ <b>پایش ضربان متوقف شد</b>\n"
+        "ضربان روشن است، اما زمان‌بندی پایش کهنه/متوقف شده است و پوشش بیداری الان کار نمی‌کند.\n"
+        "درخواست تعمیر خودکار ثبت شد؛ با بیداری بعدی Muse دوباره ساخته و تأیید می‌شود."
+    ),
     "hb.reason.kill_switch": "ضربان با دستور خاموش شده است",
     "hb.reason.dormant_cutoff": "بیش از ۱۲ ساعت بدون تعامل مالک",
     "hb.reason.explicit_awake": f"اجاره دستی {LRI}/awake{PDI} فعال است",
@@ -342,6 +378,9 @@ FA_CATALOG: dict[str, str] = {
     "settings.quiet": "{on} 🌙 سکوت شب",
     "settings.anim": "{on} ایموجی",
     "settings.auto_topic": "{on} 🗂 موضوع خودکار",
+    "settings.auto_update": "{on} ⬆️ بررسی خودکار آپدیت",
+    "settings.auto_apply": "{on} ⚡️ نصب خودکار آپدیت",
+    "settings.update_interval": "⏱ فاصله بررسی آپدیت: {hours} ساعت",
     "settings.verbosity": "📢 جزئیات وضعیت: {value}",
     "settings.verbosity.quiet": "ساکت",
     "settings.verbosity.normal": "عادی",
@@ -556,6 +595,77 @@ FA_CATALOG: dict[str, str] = {
     "profile.short.online": "Muse خصوصی — آنلاین (تأییدشده، جهانی)",
     "profile.short.offline": "Muse خصوصی — آفلاین/نامشخص (جهانی)",
     "selftest.btn.rerun": "🔄 اجرای دوباره",
+    # Safe self-update
+    "update.up_to_date": "✅ پل به‌روز است (نسخه فعلی: {current} · آخرین نسخه: {latest}).",
+    "update.already_latest": (
+        "نسخه فعلی ({current}) جدیدتر یا برابر با نسخه منتشرشده ({latest}) است."
+    ),
+    "update.downgrade_refused": (
+        "⛔️ بازگشت به نسخه قدیمی‌تر ({target} ← {current}) به‌صورت خودکار انجام نمی‌شود."
+    ),
+    "update.available": (
+        "⬆️ <b>نسخه جدید در دسترس است</b>\n"
+        "فعلی: {current}\n"
+        "جدید: {latest} ({tag})\n\n"
+        "<b>خلاصه تغییرات:</b>\n{changelog}"
+    ),
+    "update.major_warning": (
+        "\n\n⚠️ <b>تغییر نسخه اصلی (Major):</b> این ارتقا هرگز خودکار نصب نمی‌شود "
+        "و نیاز به تأیید مستقیم تو دارد."
+    ),
+    "update.confirm_prompt": (
+        "❓ <b>تأیید نصب به‌روزرسانی</b>\n"
+        "نسخه فعلی: {current}\n"
+        "نسخه هدف: {latest} ({tag})\n\n"
+        "<b>خلاصه تغییرات:</b>\n{changelog}{warning}\n\n"
+        "مراحل امن: دانلود ← بررسی هش و تست‌ها ← پشتیبان‌گیری ← جایگزینی ← "
+        "راه‌اندازی مجدد ← بررسی سلامت (با بازگشت خودکار در صورت خطا)."
+    ),
+    "update.check_failed": "⚠️ بررسی به‌روزرسانی ناموفق بود: {error}",
+    "update.applying": "⏳ در حال دریافت، بررسی و نصب نسخه {tag}…",
+    "update.applied": (
+        "✅ <b>به‌روزرسانی انجام شد</b>\n"
+        "از {from_ver} به {to_ver}\n"
+        "راستی‌آزمایی: {verify_mode} ({verify_detail})\n"
+        "نسخه پشتیبان تا اولین تعامل موفق بعد از بررسی سلامت نگه داشته می‌شود."
+    ),
+    "update.aborted": (
+        "⚠️ <b>به‌روزرسانی پیش از تغییر کد متوقف شد</b>\n"
+        "نسخه فعلی ({from_ver}) دست‌نخورده ماند.\n"
+        "دلیل: {error}"
+    ),
+    "update.rolled_back": (
+        "↩️ <b>به‌روزرسانی ناموفق بود و خودکار به نسخه قبل بازگشت داده شد</b>\n"
+        "نسخه فعال: {from_ver} (هدف: {to_ver})\n"
+        "دلیل: {error}"
+    ),
+    "update.rollback_failed": (
+        "🔴 <b>خطای بحرانی در بازگشت خودکار</b>\n"
+        "نسخه قبلی: {from_ver} · هدف: {to_ver}\n"
+        "جزئیات: {error}"
+    ),
+    "update.auto_notify": (
+        "⬆️ <b>به‌روزرسانی جدید پیدا شد</b>\n"
+        "فعلی: {current}\n"
+        "جدید: {latest} ({tag})\n\n"
+        "<b>خلاصه تغییرات:</b>\n{changelog}{warning}"
+    ),
+    "update.auto_applied": (
+        "✅ <b>به‌روزرسانی خودکار انجام شد</b>\n"
+        "از {from_ver} به {to_ver}\n"
+        "راستی‌آزمایی: {verify_mode}"
+    ),
+    "update.auto_rolled_back": (
+        "↩️ <b>به‌روزرسانی خودکار شکست خورد و بازگشت داده شد</b>\n"
+        "نسخه فعال: {from_ver} (هدف: {to_ver})\n"
+        "دلیل: {error}"
+    ),
+    "update.cancelled": "❌ به‌روزرسانی لغو شد.",
+    "update.dismissed": "👌 باشه، فعلاً بررسی شد.",
+    "update.btn.apply": "⬆️ نصب {tag}",
+    "update.btn.confirm": "✅ تأیید و نصب {tag}",
+    "update.btn.cancel": "❌ لغو",
+    "update.btn.later": "🕒 فعلاً نه",
 }
 
 EN_CATALOG: dict[str, str] = {
@@ -623,7 +733,10 @@ EN_CATALOG: dict[str, str] = {
     "status.muse_unverified": "unverified — may be asleep",
     "status.queue_summary": "inbox {inbox_n} · overflow {overflow_n} · active {pending_n}",
     "probe.state.active": "active ✅",
-    "probe.state.stale": "stale / stopped ⚠️",
+    "probe.state.pending_provision": "pending provisioning by Muse ⏳",
+    "probe.state.stale": "stale / stopped — broken ⚠️",
+    "probe.state.pending_removal": "pending removal by Muse ⏳",
+    "probe.state.removed": "removed (verified) ⏹",
     "probe.state.inactive": "inactive (not scheduled) ⏸",
     "status.btn.refresh": "🔄 Refresh",
     "status.btn.diag": "🩺 Diagnostics",
@@ -700,6 +813,19 @@ EN_CATALOG: dict[str, str] = {
     "doctor.fix.probe": (
         "Schedule hooks/heartbeat-probe.sh in Muse cron so wake probing actually runs."
     ),
+    "doctor.chk.probe_pending": "Heartbeat probe ({probe_state})",
+    "doctor.fix.probe_pending": (
+        "Wait for Muse's next wake so the scheduled probe is created and verified."
+    ),
+    "doctor.chk.probe_stale": "Heartbeat probe broken — wake coverage NOT active ({probe_state})",
+    "doctor.fix.probe_stale": (
+        "Repair the scheduled probe on next Muse wake and record it with "
+        "bin/tg.py probe-provisioned."
+    ),
+    "doctor.chk.probe_remove": "Heartbeat probe removal pending ({probe_state})",
+    "doctor.fix.probe_remove": (
+        "On next Muse wake, remove/disable the scheduled probe and run bin/tg.py probe-removed."
+    ),
     "doctor.chk.commands": "Telegram command menu ({counts})",
     "doctor.fix.commands": (
         "Run bin/tg.py set-profile or restart the listener to refresh setMyCommands."
@@ -718,6 +844,15 @@ EN_CATALOG: dict[str, str] = {
         "API errors: {api_errors}"
     ),
     "doctor.watchdog_note": "⚠️ Last loop watchdog restart reason: {reason}",
+    "doctor.update.summary": (
+        "⬆️ <b>Self-Update Status</b>\n"
+        "Current version: {current_version}\n"
+        "Auto-update: {auto_mode} (every {interval_h}h)\n"
+        "Last check: {last_check}\n"
+        "Last update: {last_update}\n"
+        "Last rollback: {last_rollback}\n"
+        "Retained backup: {backup_state}"
+    ),
     "tz.current": "🕒 Current timezone: {tz}\nLocal time: {local_time}",
     "tz.updated": "✅ Timezone updated to {tz} (local time: {local_time}).",
     "tz.invalid": "❌ Invalid timezone {tz}. Kept last valid value ({current}).",
@@ -774,6 +909,19 @@ EN_CATALOG: dict[str, str] = {
     "hb.mode.probing": "Probing",
     "hb.mode.degraded": "Degraded (task stalled)",
     "hb.mode.dormant_manual_wake": "Dormant (12h cutoff — manual wake required)",
+    "hb.mode.provisioning_pending": "On — probe provisioning pending (waiting for Muse)",
+    "hb.mode.probe_broken": "On — probe stale/stopped (wake coverage NOT working)",
+    "hb.probe.meta": "id: {probe_id} · schedule: {schedule}",
+    "hb.probe.broken_fix": (
+        "⚠️ <b>Fix required:</b> The scheduled probe is stale/stopped, so wake coverage is NOT "
+        "working. Repair will run on Muse's next wake via probe-provisioned."
+    ),
+    "hb.probe.stale_alert": (
+        "⚠️ <b>Heartbeat probe stopped</b>\n"
+        "Heartbeat is enabled, but the scheduled wake probe went stale/stopped, so wake coverage "
+        "is NOT working right now.\n"
+        "Re-provisioning has been requested and will run automatically on Muse's next wake."
+    ),
     "hb.reason.kill_switch": "Heartbeat disabled via kill switch",
     "hb.reason.dormant_cutoff": "12+ hours with no owner interaction",
     "hb.reason.explicit_awake": "Explicit /awake lease is active",
@@ -834,6 +982,9 @@ EN_CATALOG: dict[str, str] = {
     "settings.quiet": "{on} 🌙 Quiet",
     "settings.anim": "{on} Emoji",
     "settings.auto_topic": "{on} 🗂 Auto topic",
+    "settings.auto_update": "{on} ⬆️ Auto-update check",
+    "settings.auto_apply": "{on} ⚡️ Auto-apply updates",
+    "settings.update_interval": "⏱ Update check interval: {hours}h",
     "settings.verbosity": "📢 Status verbosity: {value}",
     "settings.verbosity.quiet": "quiet",
     "settings.verbosity.normal": "normal",
@@ -1050,6 +1201,73 @@ EN_CATALOG: dict[str, str] = {
     "profile.short.online": "Private Muse — online (verified, global)",
     "profile.short.offline": "Private Muse — offline/unverified (global)",
     "selftest.btn.rerun": "🔄 Re-run",
+    # Safe self-update
+    "update.up_to_date": "✅ Bridge is up to date (current: {current} · latest: {latest}).",
+    "update.already_latest": "Current version ({current}) is already at or newer than {latest}.",
+    "update.downgrade_refused": (
+        "⛔️ Downgrades ({current} → {target}) are never applied automatically."
+    ),
+    "update.available": (
+        "⬆️ <b>Update available</b>\n"
+        "Current: {current}\n"
+        "Latest: {latest} ({tag})\n\n"
+        "<b>Changelog:</b>\n{changelog}"
+    ),
+    "update.major_warning": (
+        "\n\n⚠️ <b>Major version jump:</b> This upgrade is never auto-applied and requires "
+        "explicit owner confirmation."
+    ),
+    "update.confirm_prompt": (
+        "❓ <b>Confirm update</b>\n"
+        "Current version: {current}\n"
+        "Target version: {latest} ({tag})\n\n"
+        "<b>Changelog:</b>\n{changelog}{warning}\n\n"
+        "Safe sequence: download → verify SHA &amp; tests → backup → swap → restart → "
+        "health check (auto-rollback on any failure)."
+    ),
+    "update.check_failed": "⚠️ Update check failed: {error}",
+    "update.applying": "⏳ Downloading, verifying, and applying {tag}…",
+    "update.applied": (
+        "✅ <b>Update applied</b>\n"
+        "From {from_ver} to {to_ver}\n"
+        "Verification: {verify_mode} ({verify_detail})\n"
+        "Backup is retained until one post-update owner interaction confirms stability."
+    ),
+    "update.aborted": (
+        "⚠️ <b>Update aborted before swap</b>\n"
+        "Running version ({from_ver}) was left untouched.\n"
+        "Reason: {error}"
+    ),
+    "update.rolled_back": (
+        "↩️ <b>Update failed and rolled back automatically</b>\n"
+        "Active version: {from_ver} (attempted: {to_ver})\n"
+        "Reason: {error}"
+    ),
+    "update.rollback_failed": (
+        "🔴 <b>Critical rollback failure</b>\n"
+        "Previous version: {from_ver} · Attempted: {to_ver}\n"
+        "Details: {error}"
+    ),
+    "update.auto_notify": (
+        "⬆️ <b>New release found</b>\n"
+        "Current: {current}\n"
+        "Latest: {latest} ({tag})\n\n"
+        "<b>Changelog:</b>\n{changelog}{warning}"
+    ),
+    "update.auto_applied": (
+        "✅ <b>Auto-update applied</b>\nFrom {from_ver} to {to_ver}\nVerification: {verify_mode}"
+    ),
+    "update.auto_rolled_back": (
+        "↩️ <b>Auto-update failed and rolled back</b>\n"
+        "Active version: {from_ver} (attempted: {to_ver})\n"
+        "Reason: {error}"
+    ),
+    "update.cancelled": "❌ Update cancelled.",
+    "update.dismissed": "👌 Dismissed for now.",
+    "update.btn.apply": "⬆️ Install {tag}",
+    "update.btn.confirm": "✅ Confirm install {tag}",
+    "update.btn.cancel": "❌ Cancel",
+    "update.btn.later": "🕒 Not now",
 }
 
 CATALOGS: dict[Locale, dict[str, str]] = {
@@ -1318,6 +1536,14 @@ COMMAND_CATALOG: tuple[CommandMeta, ...] = (
         group="diagnostics",
         desc_fa="🧪 خودآزمایی",
         desc_en="🧪 Self-test",
+    ),
+    CommandMeta(
+        name="update",
+        group="diagnostics",
+        desc_fa="⬆️ بررسی و نصب نسخه جدید",
+        desc_en="⬆️ Check/apply bridge updates",
+        args_fa="[apply]",
+        args_en="[apply]",
     ),
 )
 

@@ -127,6 +127,7 @@ class UpdateRouter:
         *,
         metrics: MetricsStore | None = None,
         heartbeat: Any = None,
+        updater: Any = None,
     ) -> None:
         self.config = config
         self.store = store
@@ -142,11 +143,14 @@ class UpdateRouter:
         self.language = language or LanguageService(store)
         self.metrics = metrics
         self.heartbeat = heartbeat
+        self.updater = updater
         self._last_overflow_alert_ts = 0.0
 
     def _record_owner_interaction(self) -> None:
         if self.heartbeat is not None:
             self.heartbeat.record_owner_interaction()
+        if self.updater is not None:
+            self.updater.record_owner_interaction_confirmed()
 
     def settings_subset(self) -> WorkerPrefs:
         """Return compact user preference flags (including resolved language) for workers."""
@@ -637,9 +641,12 @@ class UpdateRouter:
             return
         tagged = self.mark_concurrent(items)
         prefs = self.settings_subset()
+        probe_action = self.heartbeat.pending_probe_action() if self.heartbeat is not None else None
         now = time.time()
         for item in tagged:
             item["prefs"] = prefs
+            if probe_action is not None:
+                item["probe_action"] = probe_action
             item.setdefault("queued_at", now)
             cid = item.get("chat_id")
             mid = item.get("message_id")

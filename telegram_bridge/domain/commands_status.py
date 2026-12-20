@@ -302,9 +302,17 @@ class StatusCommands:
             muse_state = t("status.muse_unverified", lang)
 
         hb_enabled = bool(hb_snap["enabled"])
-        hb_mode_key = "hb.mode.off" if not hb_enabled else f"hb.mode.{hb_snap['state']}"
+        probe_raw = str(hb_snap.get("probe_schedule_state") or "inactive")
+        if not hb_enabled:
+            hb_mode_key = "hb.mode.off"
+        elif probe_raw == "stale":
+            hb_mode_key = "hb.mode.probe_broken"
+        elif probe_raw == "pending_provision":
+            hb_mode_key = "hb.mode.provisioning_pending"
+        else:
+            hb_mode_key = f"hb.mode.{hb_snap['state']}"
         hb_state = t(hb_mode_key, lang)
-        probe_state = t(f"probe.state.{hb_snap.get('probe_schedule_state', 'inactive')}", lang)
+        probe_state = t(f"probe.state.{probe_raw}", lang)
 
         inbox_n = len(self.ctx.store.read_jsonl(self.ctx.store.paths.inbox))
         overflow_n = self.ctx.store.overflow_count()
@@ -533,12 +541,27 @@ class StatusCommands:
 
         hb_enabled = bool(settings.get("heartbeat_enabled", False))
         probe_state, _probe_ts = self._heartbeat_svc().probe_schedule_state(now)
-        probe_ok = (not hb_enabled) or probe_state == "active"
+        probe_label = t(f"probe.state.{probe_state}", lang)
+        if hb_enabled and probe_state == "active":
+            probe_ok = True
+            probe_chk_key, probe_fix_key = "doctor.chk.probe", "doctor.fix.probe"
+        elif hb_enabled and probe_state == "pending_provision":
+            probe_ok = False
+            probe_chk_key, probe_fix_key = "doctor.chk.probe_pending", "doctor.fix.probe_pending"
+        elif hb_enabled and probe_state == "stale":
+            probe_ok = False
+            probe_chk_key, probe_fix_key = "doctor.chk.probe_stale", "doctor.fix.probe_stale"
+        elif (not hb_enabled) and probe_state == "pending_removal":
+            probe_ok = False
+            probe_chk_key, probe_fix_key = "doctor.chk.probe_remove", "doctor.fix.probe_remove"
+        else:
+            probe_ok = not hb_enabled
+            probe_chk_key, probe_fix_key = "doctor.chk.probe", "doctor.fix.probe"
         checks.append(
             (
                 probe_ok,
-                t("doctor.chk.probe", lang, probe_state=t(f"probe.state.{probe_state}", lang)),
-                t("doctor.fix.probe", lang),
+                t(probe_chk_key, lang, probe_state=probe_label),
+                t(probe_fix_key, lang),
             )
         )
 
@@ -614,7 +637,85 @@ class StatusCommands:
                 lang,
                 reason=bidi_ltr(html.escape(str(hb_raw.get("last_watchdog_reason") or "wedged"))),
             )
-        return t("doctor.title", lang, lines="\n".join(lines)) + "\n\n" + summary
+        upd_summary = self._render_update_summary(lang)
+        return (
+            t("doctor.title", lang, lines="\n".join(lines))
+            + "\n\n"
+            + summary
+            + "\n\n"
+            + upd_summary
+        )
+
+    def _render_update_summary(self, lang: str) -> str:
+        from telegram_bridge import __version__
+        from telegram_bridge.config import (
+            normalize_bool_setting,
+            normalize_update_check_interval_hours,
+        )
+
+        settings = self.ctx.store.get_settings()
+        upd_state = self.ctx.store.read_dict(self.ctx.store.paths.update_state)
+        auto_upd = normalize_bool_setting(settings.get("auto_update"), False)
+        auto_app = normalize_bool_setting(settings.get("auto_apply"), False)
+        interval_h = normalize_update_check_interval_hours(
+            settings.get("update_check_interval_hours")
+        )
+        if auto_upd and auto_app:
+            auto_mode = "auto-apply" if lang == "en" else "نصب خودکار"
+        elif auto_upd:
+            auto_mode = "notify" if lang == "en" else "فقط اعلان"
+        else:
+            auto_mode = "off" if lang == "en" else "خاموش"
+
+        lc = upd_state.get("last_check") if isinstance(upd_state.get("last_check"), dict) else {}
+        if lc:
+            lc_status = str(lc.get("status") or "ok")
+            lc_ver = str(lc.get("latest_version") or "—")
+            lc_str = bidi_ltr(f"{lc_status} ({lc_ver})")
+        else:
+            lc_str = "—"
+
+        lu = upd_state.get("last_update") if isinstance(upd_state.get("last_update"), dict) else {}
+        if lu:
+            lu_from = str(lu.get("from_version") or "?")
+            lu_to = str(lu.get("to_version") or "?")
+            lu_vm = str(lu.get("verification_mode") or "?")
+            lu_str = bidi_ltr(f"{lu_from}->{lu_to} [{lu_vm}]")
+        else:
+            lu_str = "—"
+
+        lr = (
+            upd_state.get("last_rollback")
+            if isinstance(upd_state.get("last_rollback"), dict)
+            else {}
+        )
+        if lr:
+            lr_from = str(lr.get("from_version") or "?")
+            lr_to = str(lr.get("to_version") or "?")
+            lr_reason = html.escape(str(lr.get("reason") or "")[:80])
+            lr_str = bidi_ltr(f"{lr_from}->{lr_to} ({lr_reason})")
+        else:
+            lr_str = "—"
+
+        retained = str(upd_state.get("retained_backup_path") or "")
+        confirmed = bool(upd_state.get("backup_owner_confirmed", False))
+        if retained:
+            backup_name = bidi_ltr(html.escape(Path(retained).name))
+            backup_state = f"{backup_name} ({'confirmed' if confirmed else 'held'})"
+        else:
+            backup_state = "—"
+
+        return t(
+            "doctor.update.summary",
+            lang,
+            current_version=bidi_ltr(html.escape(__version__)),
+            auto_mode=auto_mode,
+            interval_h=interval_h,
+            last_check=lc_str,
+            last_update=lu_str,
+            last_rollback=lr_str,
+            backup_state=backup_state,
+        )
 
     def export_diag_bundle(self) -> Path:
         """Write a redacted diagnostic bundle JSON file and return its path."""

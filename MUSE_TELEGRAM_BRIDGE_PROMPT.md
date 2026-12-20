@@ -229,6 +229,9 @@ bot-settings [--inline true|false] [--inline-placeholder TEXT] [--join-groups tr
              [--user-topics true|false] [--apply]   # dry-run diff by default; --apply mutates
 probe-105 [--keep]   # outbound-only Bot API 10.5 capability probe
 dead-letter-list [--include-replayed] | dead-letter-replay --update-id ID   # inspect/replay poison updates
+probe-provisioned --probe-id ID --schedule SCHEDULE   # record verified external wake probe
+probe-removed [--probe-id ID]                         # record verified removal of wake probe
+probe-status                                          # inspect durable probe provisioning state
 ```
 
 *(Optional probe-only: `widget` command ONLY if live Telegram Bot API permits widgets for this bot; otherwise omit cleanly.)*
@@ -726,6 +729,14 @@ SECURE CREDENTIAL ENTRY (never accept secrets in Telegram):
   On tap, verify via `credentials_list` (metadata only).
 - Browser sign-in / payment cards: handle via Muse's in-app browser/wallet flow; direct user to the app.
 - If the message contains `[REDACTED-SECRET]`, start the appropriate secure flow immediately.
+
+HEARTBEAT PROBE PROVISIONING:
+- Inbox items may carry `probe_action` (or check `TG probe-status` on wake).
+- When `probe_action.action == "provision"`: create or verify the external scheduled wake probe via Muse's supported scheduling path (interval `probe_action.interval_min` min, calling `heartbeat-probe --drain`), then record the result with:
+  `TG probe-provisioned --probe-id "<id>" --schedule "<schedule>"`
+- When `probe_action.action == "remove"`: remove/disable the scheduled wake probe, then record verified removal with:
+  `TG probe-removed --probe-id "<id>"`
+- Never claim wake coverage is active until `probe-provisioned` has been recorded and verified.
 
 BUILDING ADDITIONAL BOTS / CONNECTORS FROM TELEGRAM:
 Read provider docs → `credentials_request_api_access` with a NEW slug (never `telegram-bot`) → secure link +

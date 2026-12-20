@@ -75,8 +75,11 @@ $TG secure-link --chat "$CHAT_ID" --url "https://..." --service "GitHub" --provi
 $TG remind --when "10m" --text "Check build" --reply-to "$MSG_ID"
 ```
 
-### Topics & History
+### Topics, Heartbeat Probe Provisioning, & History
 - When `message_thread_id` is present on a private-chat item, pass `--thread "$THREAD_ID"` to every `send`/media call and read scoped context with `$TG history --thread "$THREAD_ID" --last 20`. Pass `--thread 0` to force main chat.
+- If an inbox item includes `probe_action` (or check `$TG probe-status`):
+  - `provision`: create/verify the scheduled wake probe via Muse's scheduling path, then run `$TG probe-provisioned --probe-id "$PROBE_ID" --schedule "$SCHEDULE"`.
+  - `remove`: remove/disable the scheduled wake probe, then run `$TG probe-removed --probe-id "$PROBE_ID"`.
 
 ## 4. Clean Finish Checklist
 
