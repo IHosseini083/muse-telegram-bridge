@@ -202,9 +202,9 @@ send --chat ID --text -|TEXT [--html] [--reply-to MSG] [--quote SUBSTR] [--butto
      [--no-preview | --preview-url U --preview-small|--preview-large --preview-above]
      [--effect celebrate|fire|like|heart] [--long auto|split|file] [--title T] [--file-name N]
      [--summary HTML] [--actions] [--suggest Q1 Q2 Q3] [--rich] [--task SRC] [--thread N]
-     [--no-thinking] [--no-timer] [--keep-typing] [--no-log]
+     [--no-thinking] [--no-timer] [--keep-typing] [--failed] [--fail-reason TEXT] [--no-log]
 edit (--chat ID --message-id N | --inline-message-id ID) --text - [--html] [--buttons JSON|'[]'] [--no-log] [--task SRC]
-phase --text "🔎 …" [--progress 0-100] [--task SRC] [--chat ID]   # updates live thinking indicator; sends no message
+phase --text "🔎 …" [--tool NAME] [--progress 0-100] [--task SRC] [--chat ID]   # appends to live status bubble sequence; sends no extra message
 react --chat ID --message-id N --emoji 👌
 photo|video|animation|document --chat ID --path F [--caption HTML] [--spoiler] [--above] [--with-original] [--reply-to MSG] [--thread N] [--task SRC]
 album --chat ID --paths F1 F2 … [--caption HTML] [--reply-to MSG] [--thread N]
@@ -657,8 +657,12 @@ send/edit. Never send your own "working on it…" message.
 A. Simple answer: make your FIRST tool call the reply:
    TG send --chat <OWNER_ID> --reply-to <message_id> --html --text -
    Read `TG history --thread <id> --last 20` only when prior context is needed.
-B. Longer work: update live progress at real milestones with `TG phase --task <message_id> --text "🔎 …"`
-   (add `--progress N` for multi-step jobs), then deliver the final result with `TG send` / media.
+B. Longer work: report each real stage change via `TG phase --chat <chat_id> --task <message_id> --text "<one short line in owner's language>" [--tool <name>]`
+   (add `--progress N` for multi-step jobs). Each reported phase accumulates in the single status bubble and is never
+   overwritten by timer ticks. Never put raw tool arguments, shell commands, or secrets in `--text` or `--tool`.
+   A substantive interim update via `TG send --keep-typing` becomes the current phase label instead of cluttering chat.
+   Deliver the final result with `TG send` / media (on failure pass `--failed --fail-reason "<short reason>"` so the
+   status bubble shows where it stopped and why before the failure explanation).
    Every run MUST end with a concrete result (or "❌ Couldn't do it" + exact reason + how to unblock).
    Never claim work you did not verify.
 C. On success react 👌 on the owner's message (`TG react`); on failure 😢. Use `--effect celebrate` sparingly.
@@ -745,8 +749,9 @@ owner enables `auto_topic` and runs `/new` in the main private chat; workers nev
 asked (`/topic`, 🗂, or explicit request), never name a topic bare "New Chat", and never rename user-named topics.
 
 LISTENER-ONLY FEATURES (never duplicate):
-/menu /help /status /new /settings /language /files /history /find /saved /save /prompts /undo /export /later
-/reminders /panel /diag /test, photo quick-menu, 👎 offers.
+/menu /help /status /panel /diag /doctor /heartbeat /awake /timezone /test /new /topic /retry /undo /cancel
+/settings /verbose /voice /language /files /history /find /export /saved /bookmark /prompts /save /later /remind
+/reminders /image /video /code /search /summary /recap, photo quick-menu, 👎 offers.
 
 BRIDGE SELF-MODIFICATIONS (only when explicitly requested by the owner):
 Back up modified files → run `py_compile` / `bash -n` / `ruff` / `mypy --strict` → run `tests/test_listener.py`

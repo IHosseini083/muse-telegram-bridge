@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Command discoverability & menu sync (`telegram_bridge/presentation/i18n.py`, `presentation/keyboards.py`, `domain/commands_status.py`, `entrypoints/daemon.py`, `logging_utils.py`):**
+  - Unified all 33 canonical commands (including `/save`) into a single `COMMAND_CATALOG` source of truth grouped into conversation, modes, files/history, settings, and diagnostics with `fa`/`en` descriptions, argument hints, and aliases.
+  - Replaced the hand-maintained `help.body` with `render_help(lang)` generated from `COMMAND_CATALOG` and derived `COMMANDS_FA` / `COMMANDS_EN` / `COMMANDS_BY_LOCALE` from the same catalog (zero duplicate lists; slash commands remain clickable outside `<code>` tags).
+  - Added best-effort `ListenerDaemon.sync_profile_on_startup()` in `run_forever()` so `set_profile()` refreshes Telegram's command menu after deploys/restarts, and added a live `getMyCommands` count & name check per locale (`fa`, `en`, `default`) in `/doctor`.
+- **Accumulating status bubble sequence & verbosity-tier finalization (`telegram_bridge/domain/thinking.py`, `domain/commands_modes.py`, `entrypoints/gateway_send.py`, `entrypoints/gateway_media.py`, `entrypoints/gateway.py`, `entrypoints/gateway_cli.py`, `presentation/i18n.py`):**
+  - Replaced replace-in-place bubble edits with accumulate-in-place sequences: each reported phase appends a line, completed steps get `✅`, the active step shows `⏳` with elapsed `MM:SS`, and timer ticks update elapsed time only (never overwriting or downgrading a reported specific phase).
+  - Enforced strict priority: `waiting_approval` (highlighted line with remaining TTL, cleared when resolved/expired) > specific reported phase/tool > queued/asleep-queued > generic `worker_running` / elapsed thinking phases (shown only while no specific phase has been reported).
+  - Capped visible lines at the last 6 phases, collapsing earlier ones into `+{count} earlier steps` / `+{count} مرحله‌ی قبلی` with full `fa`/`en` parity.
+  - Preserved English contractions in `sanitize_status_detail` while continuing to strip CLI flags, quoted shell arguments, shell tails, and secrets.
+  - Finalized turn-end bubbles strictly by `status_verbosity`: `quiet` (no bubble, reply only), `normal` (delete bubble and send reply; if delete fails, edit into a short completed line), `verbose` (include tool names and keep all-checked sequence with total elapsed time before the reply), `log` (rotating `tool_progress.jsonl` only). Failure (`send --failed --fail-reason`), timeout, and cancellation preserve and edit the sequence bubble (except `quiet`) instead of silently deleting it.
+  - Updated worker prompt (`MUSE_TELEGRAM_BRIDGE_PROMPT.md` §3.8 & §7) and usage skill (`.agents/skills/telegram-bridge-usage/SKILL.md`); substantive interim messages via `tg.py send --keep-typing` update the active phase label directly.
+
 ## [1.3.0] - 2026-12-20
 
 ### Fixed
