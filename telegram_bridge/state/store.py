@@ -1155,6 +1155,198 @@ class StateStore:
             self.paths.exports_dir, self.config.timing.export_retention_s, current_ts
         )
         self._prune_temp_tg_files(current_ts)
+        self.cleanup_stale_state_files(current_ts)
+
+    def _pid_is_dead(self, pid: int) -> bool:
+        """Return True only when a POSIX PID is definitively not running."""
+        if pid <= 0 or os.name != "posix":
+            return False
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            return False
+        except OSError:
+            return False
+        return False
+
+    def _extract_tmp_pid(self, name: str) -> int | None:
+        marker = ".tmp."
+        idx = name.rfind(marker)
+        if idx < 0:
+            return None
+        tail = name[idx + len(marker) :]
+        pid_str = tail.split(".", 1)[0]
+        return int(pid_str) if pid_str.isdigit() else None
+
+    def _active_bubble_lock_names(self) -> set[str]:
+        active: set[str] = set()
+        if not self.paths.thinking.exists():
+            return active
+        with contextlib.suppress(OSError):
+            thinking = self.read_dict(self.paths.thinking)
+            for key, rec in thinking.items():
+                if isinstance(rec, dict) and not rec.get("done"):
+                    safe = str(key).replace(":", "_").replace("/", "_")
+                    active.add(f"bubble_{safe}.lock")
+        return active
+
+    def cleanup_stale_state_files(
+        self,
+        now: float | None = None,
+        *,
+        startup: bool = False,
+    ) -> dict[str, int]:
+        """Remove orphaned `.tmp.*` files, stale `bubble_*.lock` files, and old voice files."""
+        current_ts = now if now is not None else time.time()
+        removed_tmp = 0
+        removed_locks = 0
+        removed_voice = 0
+        if not self.paths.state_dir.exists():
+            return {"tmp": 0, "locks": 0, "voice": 0}
+
+        tmp_max_age = self.config.timing.stale_tmp_age_s
+        lock_max_age = 10.0 if startup else self.config.timing.stale_lock_age_s
+        active_locks = self._active_bubble_lock_names()
+
+        try:
+            children = list(self.paths.state_dir.iterdir())
+        except OSError:
+            children = []
+
+        for child in children:
+            if not child.is_file():
+                continue
+            name = child.name
+            try:
+                age = current_ts - child.stat().st_mtime
+            except OSError:
+                continue
+
+            if ".tmp." in name:
+                pid = self._extract_tmp_pid(name)
+                dead_pid = pid is not None and pid != os.getpid() and self._pid_is_dead(pid)
+                if age > tmp_max_age or (dead_pid and age >= 1.0):
+                    with contextlib.suppress(OSError):
+                        child.unlink(missing_ok=True)
+                        removed_tmp += 1
+                continue
+
+            if name.startswith("bubble_") and name.endswith(".lock"):
+                if name in active_locks or age <= lock_max_age:
+                    continue
+                try:
+                    with try_file_lock(child) as acquired:
+                        if acquired:
+                            child.unlink(missing_ok=True)
+                            removed_locks += 1
+                except OSError:
+                    pass
+
+        if self.paths.voice_dir.exists():
+            max_voice_age = self.config.timing.tmp_file_retention_s
+            try:
+                for child in self.paths.voice_dir.iterdir():
+                    if child.is_file():
+                        with contextlib.suppress(OSError):
+                            if current_ts - child.stat().st_mtime > max_voice_age:
+                                child.unlink(missing_ok=True)
+                                removed_voice += 1
+            except OSError:
+                pass
+
+        if removed_tmp or removed_locks or removed_voice:
+            log_event(
+                _LOGGER,
+                logging.INFO,
+                "state_cleanup",
+                startup=startup,
+                removed_tmp=removed_tmp,
+                removed_locks=removed_locks,
+                removed_voice=removed_voice,
+            )
+        return {"tmp": removed_tmp, "locks": removed_locks, "voice": removed_voice}
+
+    def list_stale_state_artifacts(self, now: float | None = None) -> tuple[int, int]:
+        """Return `(orphan_tmp_count, stale_lock_count)` without deleting anything."""
+        current_ts = now if now is not None else time.time()
+        if not self.paths.state_dir.exists():
+            return 0, 0
+        tmp_count = 0
+        lock_count = 0
+        tmp_max_age = self.config.timing.stale_tmp_age_s
+        lock_max_age = self.config.timing.stale_lock_age_s
+        active_locks = self._active_bubble_lock_names()
+        try:
+            for child in self.paths.state_dir.iterdir():
+                if not child.is_file():
+                    continue
+                try:
+                    age = current_ts - child.stat().st_mtime
+                except OSError:
+                    continue
+                name = child.name
+                if ".tmp." in name:
+                    pid = self._extract_tmp_pid(name)
+                    dead_pid = pid is not None and pid != os.getpid() and self._pid_is_dead(pid)
+                    if age > tmp_max_age or (dead_pid and age >= 1.0):
+                        tmp_count += 1
+                elif (
+                    name.startswith("bubble_")
+                    and name.endswith(".lock")
+                    and name not in active_locks
+                    and age > lock_max_age
+                ):
+                    lock_count += 1
+        except OSError:
+            pass
+        return tmp_count, lock_count
+
+    def is_task_in_inbox(self, chat_id: int | str, message_id: int | str) -> bool:
+        """Return True if `chat_id:message_id` is still waiting in inbox or overflow queue."""
+        target_chat = str(chat_id)
+        target_msg = str(message_id)
+        for path in (self.paths.inbox, self.paths.inbox_overflow):
+            if not path.exists():
+                continue
+            for row in self.read_jsonl(path):
+                if str(row.get("chat_id")) == target_chat and (
+                    str(row.get("message_id")) == target_msg
+                ):
+                    return True
+        return False
+
+    def read_muse_presence(self) -> dict[str, Any]:
+        """Read verified Muse-side presence metadata from `muse_presence.json`."""
+        return self.read_dict(self.paths.muse_presence)
+
+    def record_muse_activity(self, *, source: str, now: float | None = None) -> dict[str, Any]:
+        """Atomically record a verified Muse-side activity timestamp and source."""
+        current_ts = float(now) if now is not None else time.time()
+
+        def _apply(cur: dict[str, Any]) -> dict[str, Any]:
+            out = dict(cur)
+            prev_ts = float(out.get("last_verified_muse_ts") or 0.0)
+            if current_ts >= prev_ts:
+                out["last_verified_muse_ts"] = current_ts
+                out["last_verified_source"] = str(source or "unknown")[:64]
+            return out
+
+        return self.update_dict(self.paths.muse_presence, _apply)
+
+    def mark_busy_tip_shown(self) -> bool:
+        """Latch the one-time busy-ack tip; returns True only on the first call."""
+        shown_now = [False]
+
+        def _apply(cur: dict[str, Any]) -> dict[str, Any]:
+            if cur.get("busy_tip_shown"):
+                return cur
+            shown_now[0] = True
+            return {**cur, "busy_tip_shown": True}
+
+        self.update_dict(self.paths.muse_presence, _apply)
+        return shown_now[0]
 
     def _prune_ttl_map(self, path: Path, ttl: float, now: float) -> None:
         if not path.exists():

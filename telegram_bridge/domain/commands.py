@@ -24,6 +24,7 @@ from telegram_bridge.domain.commands_settings import SettingsCommands
 from telegram_bridge.domain.commands_status import StatusCommands
 from telegram_bridge.domain.heartbeat import HeartbeatService
 from telegram_bridge.domain.language import LanguageService
+from telegram_bridge.domain.presence import PresenceService
 from telegram_bridge.domain.reminders import ReminderService
 from telegram_bridge.domain.thinking import ThinkingManager
 from telegram_bridge.errors import (
@@ -65,6 +66,7 @@ class CommandHandler:
         send_media_fn: Callable[..., ApiResponse] | None = None,
         metrics: MetricsStore | None = None,
         heartbeat: Any = None,
+        presence: PresenceService | None = None,
     ) -> None:
         self.config = config
         self.store = store
@@ -78,6 +80,7 @@ class CommandHandler:
         self._send_media_fn = send_media_fn
 
         self.metrics = metrics or MetricsStore(store)
+        self.presence = presence or PresenceService(config, store)
         self.heartbeat = heartbeat or HeartbeatService(
             config,
             store,
@@ -99,6 +102,7 @@ class CommandHandler:
             send_local=self.send_local,
             metrics=self.metrics,
             heartbeat=self.heartbeat,
+            presence=self.presence,
         )
         self.registry = CommandRegistry()
         self.status_cmds = StatusCommands(self.ctx)

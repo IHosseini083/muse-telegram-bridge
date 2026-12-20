@@ -8,7 +8,12 @@ import time
 from collections.abc import Mapping
 from typing import Any
 
+from telegram_bridge.config import (
+    STATUS_VERBOSITY_LEVELS,
+    normalize_status_verbosity,
+)
 from telegram_bridge.domain.commands_registry import CommandContext, CommandRegistry
+from telegram_bridge.domain.voice import check_voice_delivery_ready
 from telegram_bridge.errors import ValidationError
 from telegram_bridge.logging_utils import get_logger, log_event
 from telegram_bridge.models import InboxItem
@@ -18,7 +23,11 @@ from telegram_bridge.presentation.i18n import (
     format_language_mode_label,
     t,
 )
-from telegram_bridge.presentation.keyboards import build_language_buttons, build_settings_buttons
+from telegram_bridge.presentation.keyboards import (
+    build_language_buttons,
+    build_settings_buttons,
+    build_verbosity_buttons,
+)
 from telegram_bridge.tz import format_local_time, resolve_owner_timezone, validate_timezone
 
 _LOGGER = get_logger("telegram_bridge.settings")
@@ -34,6 +43,8 @@ class SettingsCommands:
         registry.register(("/settings",), group="settings", handler=self._cmd_settings)
         registry.register(("/language",), group="settings", handler=self._cmd_language)
         registry.register(("/timezone",), group="settings", handler=self._cmd_timezone)
+        registry.register(("/verbose",), group="settings", handler=self._cmd_verbose)
+        registry.register(("/voice",), group="settings", handler=self._cmd_voice)
 
     def _cmd_settings(
         self, _msg: Mapping[str, Any], chat_id: int | str, _args: str, lang: str
@@ -114,4 +125,68 @@ class SettingsCommands:
                     current=bidi_ltr(html.escape(cur_tz)),
                 ),
             )
+        return []
+
+    def _cmd_verbose(
+        self, _msg: Mapping[str, Any], chat_id: int | str, args: str, lang: str
+    ) -> list[InboxItem]:
+        arg = args.strip().lower()
+        if arg:
+            if arg in (*STATUS_VERBOSITY_LEVELS, "off"):
+                chosen = normalize_status_verbosity(arg)
+                self.ctx.store.update_settings({"status_verbosity": chosen})
+                label = t(f"settings.verbosity.{chosen}", lang)
+                self.ctx.send_local(chat_id, t("verbose.updated", lang, value=label))
+            else:
+                self.ctx.send_local(chat_id, t("verbose.usage", lang))
+            return []
+        cur = normalize_status_verbosity(
+            self.ctx.store.get_settings().get("status_verbosity", "normal")
+        )
+        cur_label = t(f"settings.verbosity.{cur}", lang)
+        self.ctx.send_local(
+            chat_id,
+            t("verbose.title", lang, current=cur_label),
+            buttons=build_verbosity_buttons(cur, lang),
+        )
+        return []
+
+    def _cmd_voice(
+        self, _msg: Mapping[str, Any], chat_id: int | str, args: str, lang: str
+    ) -> list[InboxItem]:
+        arg = args.strip().lower()
+        settings = self.ctx.store.get_settings()
+        locked = bool(settings.get("voice_lock", True))
+        ready, reason = check_voice_delivery_ready(
+            self.ctx.config, self.ctx.store, self.ctx.transport
+        )
+        if arg in ("off", "lock"):
+            self.ctx.store.update_settings({"voice_lock": True})
+            self.ctx.send_local(chat_id, t("voice.locked_set", lang))
+            return []
+        if arg in ("on", "unlock"):
+            if not ready:
+                self.ctx.store.update_settings({"voice_lock": True})
+                self.ctx.send_local(
+                    chat_id,
+                    t("voice.unlock_failed", lang, reason=bidi_ltr(html.escape(reason))),
+                )
+                return []
+            self.ctx.store.update_settings({"voice_lock": False})
+            self.ctx.send_local(chat_id, t("voice.unlocked", lang))
+            return []
+        if arg and arg != "status":
+            self.ctx.send_local(chat_id, t("voice.usage", lang))
+            return []
+        state_key = "voice.state.locked" if locked else "voice.state.unlocked"
+        ready_key = "voice.ready.yes" if ready else "voice.ready.no"
+        self.ctx.send_local(
+            chat_id,
+            t(
+                "voice.status",
+                lang,
+                state=t(state_key, lang),
+                ready=t(ready_key, lang, reason=bidi_ltr(html.escape(reason))),
+            ),
+        )
         return []

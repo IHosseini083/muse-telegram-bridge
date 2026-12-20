@@ -7,9 +7,11 @@ import os
 import re
 import signal
 import socket
+import sys
 import threading
 import time
-from collections.abc import Sequence
+import traceback
+from collections.abc import Callable, Sequence
 from contextlib import suppress
 from typing import Any
 
@@ -23,12 +25,13 @@ from telegram_bridge.domain.callbacks import CallbackHandler
 from telegram_bridge.domain.commands import CommandHandler
 from telegram_bridge.domain.heartbeat import HeartbeatService
 from telegram_bridge.domain.language import LanguageService
+from telegram_bridge.domain.presence import PresenceService
 from telegram_bridge.domain.reminders import ReminderService
 from telegram_bridge.domain.router import AlbumCollector, UpdateRouter
 from telegram_bridge.domain.security import OwnerFirewall, SecretGuard
 from telegram_bridge.domain.thinking import ThinkingManager
 from telegram_bridge.entrypoints.gateway import TelegramGateway
-from telegram_bridge.errors import classify_exception
+from telegram_bridge.errors import ErrorClass, classify_exception
 from telegram_bridge.logging_utils import (
     PollSuppressionTracker,
     configure_logging,
@@ -38,6 +41,7 @@ from telegram_bridge.logging_utils import (
 )
 from telegram_bridge.models import InboxItem
 from telegram_bridge.presentation.i18n import bidi_ltr, t
+from telegram_bridge.presentation.keyboards import build_keyboard
 from telegram_bridge.state.metrics import MetricsStore
 from telegram_bridge.state.store import StateStore
 from telegram_bridge.transport.client import TelegramClient
@@ -80,6 +84,8 @@ class ListenerDaemon:
         transport: TelegramTransport | None = None,
         *,
         sleep_fn: Any = time.sleep,
+        mono_fn: Callable[[], float] = time.monotonic,
+        exit_fn: Callable[[int], None] = os._exit,
     ) -> None:
         self.config = config
         self.store = store or StateStore(config)
@@ -88,12 +94,19 @@ class ListenerDaemon:
             config, self.store, metrics=self.metrics
         )
         self._sleep = sleep_fn
+        self._mono = mono_fn
+        self._exit_fn = exit_fn
         self.start_ts = time.time()
         self._last_error = ""
         self._last_error_class = ""
+        self._consecutive_poll_timeouts = 0
+        self._poll_loop_mono = float(self._mono())
+        self._poll_in_flight = False
+        self._watchdog_last_probe_mono = float(self._mono())
+        self._watchdog_strikes = 0
         self._stop_event = threading.Event()
         self._last_rotate_ts = 0.0
-        self._last_typing_ts = 0.0
+        self._last_typing_by_chat: dict[str, float] = {}
         self._poll_tracker = PollSuppressionTracker()
 
         self.firewall = OwnerFirewall(config)
@@ -101,6 +114,7 @@ class ListenerDaemon:
         self.language = LanguageService(self.store)
         self.reminders = ReminderService(config, self.store)
         self.approvals = ApprovalService(config, self.store)
+        self.presence = PresenceService(config, self.store)
         self.heartbeat = HeartbeatService(
             config,
             self.store,
@@ -108,7 +122,13 @@ class ListenerDaemon:
             approvals=self.approvals,
             metrics=self.metrics,
         )
-        self.thinking = ThinkingManager(config, self.store, self.transport)
+        self.thinking = ThinkingManager(
+            config,
+            self.store,
+            self.transport,
+            approvals=self.approvals,
+            presence=self.presence,
+        )
         self.gateway = TelegramGateway(
             config,
             self.store,
@@ -132,6 +152,7 @@ class ListenerDaemon:
             send_media_fn=self.gateway.send_media,
             metrics=self.metrics,
             heartbeat=self.heartbeat,
+            presence=self.presence,
         )
         self.callbacks = CallbackHandler(
             config,
@@ -265,62 +286,125 @@ class ListenerDaemon:
             return False
 
         self.heartbeat.record_sleep_gap(gap, current_ts, reason="vm_wake", inbox_depth=0)
-        return bool(self.store.get_settings().get("wake_notice", False))
+        # Never announce "I'm awake" from the listener alone — VM wake does not prove Muse is awake.
+        return False
+
+    def _check_poll_watchdog(self, now_utc: float) -> None:
+        now_mono = float(self._mono())
+        if (
+            now_mono - self._watchdog_last_probe_mono
+        ) < self.config.timing.watchdog_probe_interval_s:
+            return
+        self._watchdog_last_probe_mono = now_mono
+        stalled_s = now_mono - self._poll_loop_mono
+        if stalled_s <= self.config.timing.poll_wedge_threshold_s:
+            self._watchdog_strikes = 0
+            return
+        self._watchdog_strikes += 1
+        if self._watchdog_strikes < self.config.timing.watchdog_max_strikes:
+            return
+
+        stack_parts: list[str] = []
+        frames = sys._current_frames()
+        for tid, frame in frames.items():
+            stack_parts.append(f"thread={tid}: " + " | ".join(traceback.format_stack(frame)[-4:]))
+        scrubbed_stacks = scrub_secrets(" ; ".join(stack_parts))[:1500]
+        self.store.update_dict(
+            self.store.paths.heartbeat,
+            lambda cur: {
+                **cur,
+                "last_watchdog_restart_ts": now_utc,
+                "last_watchdog_reason": "poll_loop_wedged",
+            },
+        )
+        log_event(
+            _LOGGER,
+            logging.ERROR,
+            "poll_loop_wedged",
+            stalled_s=round(stalled_s, 1),
+            strikes=self._watchdog_strikes,
+            stacks=scrubbed_stacks,
+        )
+        self.request_stop()
+        self._exit_fn(75)
 
     def health_tick(self, now: float | None = None) -> None:
-        """Run one maintenance cycle: watchdog, approvals, modes, reminders, nudges, rotation."""
+        """Run one maintenance cycle: watchdog, approvals, modes, reminders, typing, rotation."""
         current_ts = now if now is not None else time.time()
         hb_age = self.store.file_age(self.store.paths.loop_heartbeat, current_ts)
         if hb_age is not None and hb_age < self.config.timing.loop_hb_stale_s:
             sd_notify("WATCHDOG=1")
             self.store.touch_heartbeat(self.store.paths.listener_heartbeat, current_ts)
 
-        self.approvals.expire(current_ts)
+        self._check_poll_watchdog(current_ts)
+
+        # Auto-expire approval cards cleanly (strip buttons and refresh active task bubbles).
+        expired_approvals = self.approvals.expire_and_list(current_ts)
+        if expired_approvals:
+            ui_lang = self.language.resolve()
+            for rec in expired_approvals:
+                card_mid = rec.get("card_message_id")
+                cid = rec.get("chat_id", self.config.owner_id)
+                if isinstance(card_mid, int):
+                    self.transport.call(
+                        "editMessageText",
+                        {
+                            "chat_id": cid,
+                            "message_id": card_mid,
+                            "text": t("approval.expired", ui_lang),
+                            "parse_mode": "HTML",
+                            "reply_markup": build_keyboard([]),
+                        },
+                        no_log=True,
+                    )
+                self.thinking.refresh_task_status(cid, rec.get("reply_to"), now=current_ts)
+                log_event(_LOGGER, logging.INFO, "approval_expired", approval_id=rec.get("id"))
+
         self.commands.expire_mode_prompts(current_ts)
         self.reminders.tick(current_ts, self.commands.send_local)
 
-        # Permission nudge (at most once per task when 60-900 s old and no CLI send since start).
-        pending = self.store.read_pending()
-        last_send = self.store.read_last_send()
-        nudged_list = self.store.read_list(self.store.paths.nudged)
-        nudged_set = {str(x) for x in nudged_list}
-        newly_nudged: list[str] = []
-        if newly_nudged_needed := [
-            key
-            for key, start_ts in pending.items()
-            if self.config.timing.nudge_min_age_s
-            <= (current_ts - start_ts)
-            <= self.config.timing.nudge_max_age_s
-            and last_send < start_ts
-            and key not in nudged_set
-        ]:
-            ui_lang = self.language.resolve()
-            for key in newly_nudged_needed:
-                self.commands.send_local(self.config.owner_id, t("nudge.allow", ui_lang))
-                newly_nudged.append(key)
-        if newly_nudged:
-            cap = self.config.limits.nudged_max_items
-            self.store.update_list(
-                self.store.paths.nudged,
-                lambda cur: [*cur, *[k for k in newly_nudged if k not in cur]][-cap:],
-            )
+        # Sync global bot short description ONLY on verified Muse presence transitions.
+        self.presence.sync_short_description(self.transport, now=current_ts)
 
         if current_ts - self._last_rotate_ts > self.config.timing.rotate_interval_s:
             self._last_rotate_ts = current_ts
             self.store.rotate_all(current_ts)
         self.metrics.flush()
 
-        fresh = [
-            k
-            for k, start_ts in pending.items()
-            if current_ts - start_ts < self.config.timing.pending_fresh_s
-        ]
-        if fresh and current_ts - self._last_typing_ts >= self.config.timing.typing_interval_s:
-            self._last_typing_ts = current_ts
-            self.transport.call(
-                "sendChatAction",
-                {"chat_id": self.config.owner_id, "action": "typing"},
-            )
+        # Show typing indicator per active processing chat (stop when done, waiting on approval,
+        # or sitting asleep in the queue past wake grace).
+        pending = self.store.read_pending()
+        thinking_snap = self.store.read_dict(self.store.paths.thinking)
+        for key, start_ts in pending.items():
+            if (current_ts - start_ts) >= self.config.timing.pending_fresh_s:
+                continue
+            if ":" in key:
+                chat_str, src = key.rsplit(":", 1)
+                chat_target: int | str = (
+                    int(chat_str) if chat_str.lstrip("-").isdigit() else chat_str
+                )
+            else:
+                chat_str = str(self.config.owner_id)
+                chat_target = self.config.owner_id
+                src = key
+            if self.approvals.get_pending_for(chat_target, src, now=current_ts) is not None:
+                continue
+            th_rec = thinking_snap.get(key) if isinstance(thinking_snap.get(key), dict) else {}
+            if (
+                self.store.is_task_in_inbox(chat_target, src)
+                and not self.presence.snapshot(current_ts).muse_verified_online
+                and (current_ts - start_ts) >= self.config.timing.wake_grace_s
+            ):
+                continue
+            last_t = self._last_typing_by_chat.get(chat_str, 0.0)
+            if (current_ts - last_t) < self.config.timing.typing_interval_s:
+                continue
+            self._last_typing_by_chat[chat_str] = current_ts
+            typing_payload: dict[str, Any] = {"chat_id": chat_target, "action": "typing"}
+            raw_tid = th_rec.get("thread_id") if isinstance(th_rec, dict) else None
+            if isinstance(raw_tid, int) and raw_tid > 0:
+                typing_payload["message_thread_id"] = raw_tid
+            self.transport.call("sendChatAction", typing_payload, no_log=True)
 
     def _health_loop(self) -> None:
         while not self._stop_event.is_set():
@@ -358,65 +442,62 @@ class ListenerDaemon:
 
     def poll_once(self, *, notice_due: bool = False) -> tuple[bool, float | None]:
         """Execute a single getUpdates cycle. Returns `(new_notice_due, suggested_error_sleep)`."""
+        _ = notice_due
+        self._poll_loop_mono = float(self._mono())
+        self._poll_in_flight = True
         self.store.touch_heartbeat(self.store.paths.loop_heartbeat)
         timeout = (
-            0
-            if notice_due
-            else (
-                self.config.timing.poll_album_timeout_s
-                if self.albums.has_pending
-                else self.config.timing.poll_timeout_s
-            )
+            self.config.timing.poll_album_timeout_s
+            if self.albums.has_pending
+            else self.config.timing.poll_timeout_s
         )
         current_offset = self.store.read_offset()
-        resp = self.transport.call(
-            "getUpdates",
-            {
-                "timeout": timeout,
-                "allowed_updates": list(ALLOWED_UPDATES),
-                "offset": current_offset,
-            },
-            timeout=self.config.timing.poll_http_timeout_s,
-            no_log=True,
-        )
+        try:
+            resp = self.transport.call(
+                "getUpdates",
+                {
+                    "timeout": timeout,
+                    "allowed_updates": list(ALLOWED_UPDATES),
+                    "offset": current_offset,
+                },
+                timeout=self.config.timing.poll_http_timeout_s,
+                no_log=True,
+            )
+        finally:
+            self._poll_in_flight = False
+            self._poll_loop_mono = float(self._mono())
+
         if not resp.get("ok"):
             desc = str(resp.get("description") or "getUpdates failed")
             code = resp.get("error_code")
             err_class = str(resp.get("error_class") or "")
-            self.set_last_error(f"getUpdates ({code}): {desc}", error_class=err_class)
             if code == 401:
-                log_event(
-                    _LOGGER,
-                    logging.ERROR,
-                    "api_error",
-                    method="getUpdates",
-                    error_class="auth",
-                    error_code=401,
-                )
-                return notice_due, self.config.timing.auth_error_sleep_s
+                self.set_last_error(f"getUpdates (401): {desc}", error_class="auth")
+                return False, self.config.timing.auth_error_sleep_s
             if code == 409:
-                log_event(
-                    _LOGGER,
-                    logging.ERROR,
-                    "api_error",
-                    method="getUpdates",
-                    error_class="conflict",
-                    error_code=409,
-                )
-                return notice_due, self.config.timing.conflict_error_sleep_s
+                self.set_last_error(f"getUpdates (409): {desc}", error_class="conflict")
+                return False, self.config.timing.conflict_error_sleep_s
             params = resp.get("parameters")
             if code == 429 and isinstance(params, dict) and params.get("retry_after") is not None:
-                return notice_due, max(1.0, float(params["retry_after"]))
-            log_event(
-                _LOGGER,
-                logging.WARNING,
-                "api_error",
-                method="getUpdates",
-                error_class=err_class or "unknown",
-                error_code=code,
-                description=desc,
-            )
-            return notice_due, None
+                self.set_last_error(f"getUpdates (429): {desc}", error_class="rate_limit")
+                return False, max(1.0, float(params["retry_after"]))
+            if err_class == ErrorClass.NETWORK_TIMEOUT.value:
+                self._consecutive_poll_timeouts += 1
+                if self._consecutive_poll_timeouts >= 3:
+                    self.set_last_error(f"getUpdates ({code}): {desc}", error_class=err_class)
+                return False, None
+            self.set_last_error(f"getUpdates ({code}): {desc}", error_class=err_class)
+            return False, None
+
+        self._consecutive_poll_timeouts = 0
+        self._watchdog_strikes = 0
+        if self._last_error_class in (
+            ErrorClass.NETWORK_TIMEOUT.value,
+            ErrorClass.TELEGRAM_5XX.value,
+            ErrorClass.RATE_LIMIT.value,
+        ):
+            self._last_error = ""
+            self._last_error_class = ""
 
         raw_updates = resp.get("result")
         updates = raw_updates if isinstance(raw_updates, list) else []
@@ -425,19 +506,7 @@ class ListenerDaemon:
             if suppressed is not None:
                 log_event(_LOGGER, logging.DEBUG, "poll_suppressed", empty_polls=suppressed)
 
-        next_notice_due = notice_due
-        if notice_due:
-            next_notice_due = False
-            owner_updates = [
-                u
-                for u in updates
-                if isinstance(u, dict)
-                and self.firewall.is_owner(self.firewall.extract_sender(u)[0])
-            ]
-            if not owner_updates:
-                self.commands.send_local(
-                    self.config.owner_id, t("wake.notice", self.language.resolve())
-                )
+        next_notice_due = False
 
         items: list[InboxItem] = []
         succeeded_uids: list[int] = []
@@ -683,6 +752,8 @@ class ListenerDaemon:
             max_bytes=self.config.limits.log_max_bytes,
             backup_count=self.config.limits.log_backup_count,
         )
+        self.store.cleanup_stale_state_files(startup=True)
+        self.thinking.reconcile_on_startup()
         notice_due = self.wake_check()
         self.store.touch_heartbeat(self.store.paths.loop_heartbeat)
 
@@ -716,6 +787,8 @@ class ListenerDaemon:
             if flushed:
                 self.router.queue_items(flushed)
             self.metrics.flush()
+            with suppress(Exception):
+                self.presence.sync_short_description(self.transport, force_offline=True)
 
 
 def run_daemon(config: BridgeConfig | None = None) -> None:

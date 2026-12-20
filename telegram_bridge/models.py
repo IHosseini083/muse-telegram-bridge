@@ -21,11 +21,38 @@ class VideoMeta(TypedDict, total=False):
     file_id: str
 
 
+class VoiceMeta(TypedDict, total=False):
+    """Normalized Telegram voice, audio, or video_note metadata."""
+
+    kind: str
+    file_id: str
+    file_unique_id: str | None
+    mime_type: str | None
+    duration: int | None
+    file_size: int | None
+    file_name: str | None
+    title: str | None
+    performer: str | None
+    local_path: str | None
+    download_error: str | None
+
+
+class MusePresenceState(TypedDict, total=False):
+    """Persisted verified Muse-side presence and global short-description sync state."""
+
+    last_verified_muse_ts: float
+    last_verified_source: str
+    last_short_desc_state: str
+    last_short_desc_ts: float
+    busy_tip_shown: bool
+
+
 class WorkerPrefs(TypedDict, total=False):
     """Resolved user preferences embedded into queued inbox items."""
 
     length: str
     voice_lock: bool
+    status_verbosity: str
     actions: bool
     suggest: bool
     timer: bool
@@ -54,6 +81,12 @@ class InboxItem(TypedDict, total=False):
     photo_file_id: str | None
     document: DocumentMeta
     video: VideoMeta
+    voice: VoiceMeta
+    audio: VoiceMeta
+    video_note: VoiceMeta
+    voice_media: VoiceMeta
+    reply_voice: VoiceMeta
+    forwarded_voice: bool
     animation_file_id: str | None
     sticker_emoji: str | None
     location: dict[str, Any]
@@ -98,7 +131,7 @@ class ThinkingRecord(TypedDict, total=False):
     """Per-task entry persisted in `thinking.json`."""
 
     chat_id: int | str
-    mode: Literal["draft", "bubble"] | str
+    mode: Literal["draft", "bubble", "silent"] | str
     draft_id: int | None
     bubble_id: int | None
     thread_id: int | None
@@ -107,6 +140,12 @@ class ThinkingRecord(TypedDict, total=False):
     last_edit: float
     last_phase: str
     phase: str
+    stage: str
+    tool: str
+    steps: list[str]
+    verbosity: str
+    worker_active: bool
+    busy_ack_shown: bool
     retry_until: float
     lang: str
 
@@ -135,6 +174,7 @@ class ApprovalRecord(TypedDict, total=False):
     expires: float
     reply_to: int | str | None
     chat_id: int | str
+    card_message_id: int | None
 
 
 class UserSettings(TypedDict, total=False):
@@ -157,6 +197,9 @@ class UserSettings(TypedDict, total=False):
     auto_topic: bool
     max_dispatch_attempts: int
     voice_lock: bool
+    status_verbosity: str
+    busy_ack: bool
+    presence_short_desc: bool
     wake_notice: bool
     heartbeat_enabled: bool
     lease_duration_min: int
@@ -293,6 +336,9 @@ class HeartbeatState(TypedDict, total=False):
     learned_quiet_to: str
     learned_idle_day_min: int
     learned_idle_night_min: int
+    last_watchdog_restart_ts: float
+    last_watchdog_reason: str
+    live_verified: bool
 
 
 class HeartbeatSnapshot(TypedDict):
@@ -317,6 +363,9 @@ class HeartbeatSnapshot(TypedDict):
     learned_routine_enabled: bool
     owner_hour_histogram: dict[str, int]
     inbox_overflow_count: int
+    probe_schedule_state: str
+    last_probe_check_ts: float
+    live_verified: bool
 
 
 class ProbeResult(TypedDict, total=False):

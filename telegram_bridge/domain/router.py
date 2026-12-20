@@ -13,6 +13,8 @@ from telegram_bridge.config import (
     BridgeConfig,
     is_rich_enabled,
     is_streaming_enabled,
+    is_voice_env_disabled,
+    normalize_status_verbosity,
     task_key,
 )
 from telegram_bridge.domain.approvals import ApprovalService
@@ -22,6 +24,7 @@ from telegram_bridge.domain.language import LanguageService
 from telegram_bridge.domain.reminders import ReminderService, parse_when
 from telegram_bridge.domain.security import OwnerFirewall, SecretGuard
 from telegram_bridge.domain.thinking import ThinkingManager
+from telegram_bridge.domain.voice import download_voice_media, extract_voice_media
 from telegram_bridge.logging_utils import (
     correlation_id,
     correlation_scope,
@@ -30,7 +33,7 @@ from telegram_bridge.logging_utils import (
     log_event,
 )
 from telegram_bridge.models import InboxItem, WorkerPrefs
-from telegram_bridge.presentation.i18n import t
+from telegram_bridge.presentation.i18n import bidi_ltr, t
 from telegram_bridge.presentation.keyboards import build_keyboard
 from telegram_bridge.state.metrics import MetricsStore
 from telegram_bridge.state.store import StateStore
@@ -150,7 +153,10 @@ class UpdateRouter:
         settings = self.store.get_settings()
         subset: WorkerPrefs = {
             "length": str(settings.get("length") or "normal"),
-            "voice_lock": bool(settings.get("voice_lock", True)),
+            "voice_lock": bool(settings.get("voice_lock", True)) or is_voice_env_disabled(),
+            "status_verbosity": normalize_status_verbosity(
+                settings.get("status_verbosity", "normal")
+            ),
             "actions": bool(settings.get("actions", True)),
             "suggest": bool(settings.get("suggest", True)),
             "timer": bool(settings.get("timer", True)),
@@ -340,16 +346,46 @@ class UpdateRouter:
         # Auto language detection (no-op in manual mode, or for commands/short/code text).
         lang = self.language.observe_owner_text(combined_text)
 
-        # Voice lock
-        if self.store.get_settings().get("voice_lock") and (
-            message.get("voice") or message.get("audio") or message.get("video_note")
-        ):
-            self.commands.send_local(
+        # Voice / audio / video_note handling (lock check + end-to-end download when unlocked)
+        voice_kind, voice_meta, voice_forwarded = extract_voice_media(message)
+        if voice_kind is not None and voice_meta is not None:
+            if self.store.get_settings().get("voice_lock", True) or is_voice_env_disabled():
+                self.commands.send_local(
+                    chat_id,
+                    t("voice.locked", lang),
+                    reply_to=message.get("message_id"),
+                )
+                return []
+            item = message_to_item(message)
+            downloaded = download_voice_media(
+                self.config,
+                self.store,
+                self.transport,
                 chat_id,
-                t("voice.locked", lang),
-                reply_to=message.get("message_id"),
+                message.get("message_id"),
+                voice_meta,
+                forwarded=voice_forwarded,
             )
-            return []
+            if voice_kind == "voice":
+                item["voice"] = downloaded
+            elif voice_kind == "audio":
+                item["audio"] = downloaded
+            elif voice_kind == "video_note":
+                item["video_note"] = downloaded
+            item["voice_media"] = dict(downloaded)  # type: ignore[typeddict-item]
+            if downloaded.get("download_error"):
+                reason = bidi_ltr(str(downloaded["download_error"])[:80])
+                err_key = (
+                    "voice.forwarded_unavailable" if voice_forwarded else "voice.download_failed"
+                )
+                self.commands.send_local(
+                    chat_id,
+                    t(err_key, lang, reason=reason),
+                    reply_to=message.get("message_id"),
+                )
+                if not combined_text.strip():
+                    return []
+            return [item]
 
         # Slash commands
         if text.startswith("/"):
@@ -700,5 +736,7 @@ class UpdateRouter:
             self.commands.send_local,
             lang=ui_lang,
             thread_id=thread_id,
+            concurrent=bool(item.get("concurrent")),
         )
-        self.transport.call("sendChatAction", {"chat_id": cid, "action": "typing"})
+        if self.approvals.get_pending_for(cid, mid) is None:
+            self.transport.call("sendChatAction", {"chat_id": cid, "action": "typing"})

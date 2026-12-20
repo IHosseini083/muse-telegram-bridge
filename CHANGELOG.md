@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Status verbosity & real-stage single-bubble updates (`telegram_bridge/domain/thinking.py`, `domain/approvals.py`, `domain/commands_settings.py`, `domain/callbacks.py`, `presentation/keyboards.py`, `presentation/i18n.py`, `config.py`):**
+  - Added persisted `status_verbosity` setting with 4 tiers (`quiet | normal | verbose | log`; `off` aliases `quiet`; unrecognized values fail quiet), exposed via `/verbose`, `/settings`, and `/panel` with 100% `fa`/`en` parity.
+  - Replaced timer-based `"still working / Allow card"` nudge spam (deleted the blind 60 s `nudge.allow` loop) with a single silent (`disable_notification=True`) status bubble edited in place via Hermes-style `send_or_update_status` (with `(chat_id, status_key) -> message_id` cache and drop-on-permanent-edit-failure).
+  - Grounded `"Allow"` / approval wording strictly in unexpired records inside `approvals.json`, showing remaining TTL and auto-clearing expired approval cards and status bubbles.
+  - Stripped raw tool arguments, CLI flags, quoted arguments, shell tails, and secrets before interpolating into status text (`sanitize_status_detail`); `log` mode writes scrubbed entries to rotating `tool_progress.jsonl` with zero chat bubbles.
+  - Changed default `stream` setting to `false` (single edited status bubble default; draft streaming remains opt-in). Added configurable busy-ack with one-time tip latch and per-chat typing indicator that stops when done, waiting on approval, or asleep-queued past wake grace.
+- **Honest presence & global bot short description (`telegram_bridge/domain/presence.py`, `domain/commands_status.py`, `domain/heartbeat.py`, `entrypoints/daemon.py`, `hooks/telegram-inbox.sh`):**
+  - Separated listener liveness (`loop.heartbeat`) from verified Muse-side activity (`muse_presence.json`, `last_send`, `muse.heartbeat`). Listener-up alone never claims Muse is awake, and neither listener nor probes emit `"I'm awake"` announcements.
+  - Added global `setMyShortDescription` online/offline sync on verified state transitions and graceful shutdown (with cooldown deduplication and documented as global, not per-chat).
+  - Updated `/status` and `/doctor` to plainly report listener state, last verified Muse activity, heartbeat state, probe schedule state (`active | stale | inactive`), queue depth, last owner interaction, plus telemetry metrics (sleep gaps, wake latency, dropped reasons, API errors, watchdog restarts) and unproven-live heartbeat notice.
+- **End-to-end voice delivery (`telegram_bridge/domain/voice.py`, `domain/commands_registry.py`, `domain/router.py`, `bin/ensure-listener.sh`):**
+  - Extracted `file_id`, `file_unique_id`, `mime_type`, `duration`, `file_size` (and audio metadata / reply voice / forwarded origin) for `voice`, `audio`, and `video_note` messages when building inbox items.
+  - Downloaded unlocked owner voice/audio/video_note files (≤ 20 MB cap) into `state/voice/` via `transport.download_file()` for worker transcription, reporting clearly on protected/unfetchable forwarded messages instead of queuing empty items.
+  - Added `/voice [status|on|off]` and readiness check (`check_voice_delivery_ready`, honoring `TG_NO_VOICE=1`) so unlocking fails closed when delivery isn't ready. Preserved strict zero-call owner-only firewall for stranger voice messages even when unlocked.
+- **VM reliability edge cases (`telegram_bridge/state/store.py`, `transport/client.py`, `entrypoints/daemon.py`, `entrypoints/gateway_send.py`, `entrypoints/gateway_cli.py`):**
+  - Added startup/periodic cleanup (`cleanup_stale_state_files`) removing orphaned `.tmp.*` files (dead PID or aged past `stale_tmp_age_s`) and stale `bubble_*.lock` files while preserving live ones, plus `/doctor` visibility.
+  - Added `ThinkingManager.reconcile_on_startup()` to hydrate active bubbles and clean up stale/cancelled/replied `⏹` buttons across listener restarts.
+  - Deduplicated `getUpdates` `network_timeout` logging (single `DEBUG` record in transport, no repeated `WARNING` spam, transient recovery clears `_last_error`) and tightened `bridge.log` rotation cap to 512 KB.
+  - Added process-lifetime `sendRichMessage` capability latch and transient-vs-permanent error handling (no duplicate `sendMessage` fallback on transient failures for both rich messages and single-chunk bubble edits).
+  - Added lightweight poll-loop watchdog stamping `heartbeat.json` and exiting `75` for supervisor restart after 3 consecutive wedged monotonic probes.
+  - Updated `heartbeat-probe` to touch `probe.heartbeat` (without counting `--check-only` toward `max_wakes_per_day` or resetting the 12 h owner clock) so `/status`, `/heartbeat`, and `/doctor` detect deleted/inactive cron schedules.
+  - Added `tg.py phase --tool <name>` and `tg.py muse-ping --source <name>`.
+
+### Unproven / Pending Live Verification on Muse VM
+- Controlled heartbeat wake test (heartbeat ON, Muse app closed, wait, send message, confirm reply).
+- Live voice and forwarded voice download + transcription round-trip.
+- Live long-task single edited status bubble across verbosity tiers and real approval-card transition.
+- Live `setMyShortDescription` online/offline indicator sync and `/status` while VM sleeps.
+
 ## [1.2.1] - 2026-12-18
 
 ### Fixed

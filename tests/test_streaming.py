@@ -62,6 +62,7 @@ def _make_clocked_env(
         cli_mode=False,
     )
     store = StateStore(cfg)
+    store.update_settings({"stream": True})
     transport = FakeTransport()
     daemon = ListenerDaemon(cfg, store=store, transport=transport)
     daemon.thinking = ThinkingManager(cfg, store, transport, clock_fn=clock)
@@ -278,26 +279,27 @@ def test_stopped_message_generation_matches_draft_id_and_tiebreaker(tmp_path: Pa
 
 
 def test_keepalive_10s_cadence_and_immediate_phase_updates(tmp_path: Path) -> None:
-    cfg, _store, transport, clock, daemon, _gateway = _make_clocked_env(tmp_path)
+    cfg, store, transport, clock, daemon, _gateway = _make_clocked_env(tmp_path)
     owner = cfg.owner_id
 
+    store.append_inbox_locked([{"chat_id": owner, "message_id": 90, "text": "task"}])
     daemon.thinking.start(owner, 90, daemon.commands.send_local, lang="en", now=clock())
     assert len([m for m, _ in transport.calls if m == "sendMessageDraft"]) == 1
 
-    # +3s: same phase, <10s keepalive -> zero draft calls
+    # +3s: same stage (still queued), <10s keepalive -> zero draft calls
     transport.clear()
     clock.advance(3.0)
     daemon.thinking.tick(now=clock())
     assert transport.calls == []
 
-    # +4.5s (elapsed 7.5s): phase transitions to Checking -> emits 1 draft call
-    clock.advance(4.5)
+    # +8s (elapsed 11s): >=10s keepalive -> refreshes draft before 30s expiry
+    clock.advance(8.0)
     daemon.thinking.tick(now=clock())
     drafts = [p for m, p in transport.calls if m == "sendMessageDraft"]
     assert len(drafts) == 1
-    assert "Checking" in drafts[0]["text"]
+    assert "working" in drafts[0]["text"].lower() or "queued" in drafts[0]["text"].lower()
 
-    # +10.5s (elapsed 18s): same phase, >=10s keepalive -> refreshes draft before 30s expiry
+    # +10.5s (elapsed 21.5s): same phase, >=10s keepalive -> refreshes draft before 30s expiry
     transport.clear()
     clock.advance(10.5)
     daemon.thinking.tick(now=clock())
@@ -509,5 +511,7 @@ def test_draft_clean_finish_on_timeout_and_media_abandonment(tmp_path: Path) -> 
     assert store.read_dict(store.paths.thinking)[f"{owner}:201"]["done"] is True
     send_calls = [p for m, p in transport.calls if m == "sendMessage"]
     assert len(send_calls) == 1
+    assert send_calls[0].get("disable_notification") is True
+    assert "allow" not in str(send_calls[0].get("text", "")).lower()
     assert "reply_markup" not in send_calls[0]
     assert not any(m == "sendMessageDraft" for m, _ in transport.calls)

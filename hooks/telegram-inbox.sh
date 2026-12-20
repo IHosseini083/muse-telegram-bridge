@@ -72,4 +72,9 @@ fi
 )
 rm -f "$work"
 
+tmp_mhb="$STATE/muse.heartbeat.tmp.$$"
+date +%s > "$tmp_mhb"
+chmod 600 "$tmp_mhb" 2>/dev/null || true
+mv -f "$tmp_mhb" "$STATE/muse.heartbeat"
+
 wake "new telegram message from owner" "$(jq -nc --argjson m "$msgs" '{messages:$m}')"

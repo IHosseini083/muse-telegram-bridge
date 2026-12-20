@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import html
 import logging
 import re
@@ -739,6 +740,9 @@ class HeartbeatService:
         """Minimal silent probe body; counts every executed probe toward the daily wake cap."""
         now = self._now_utc(now_utc)
         mono = self._now_mono(now_mono, now_utc)
+        # Touch probe.heartbeat so /status, /heartbeat, and /doctor can detect an active cron
+        # (never resets the 12h owner clock and never counts check-only against daily wake cap).
+        self.store.touch_heartbeat(self.store.paths.probe_heartbeat, now)
         decision = self.should_probe(now, mono)
         if check_only:
             return {
@@ -846,6 +850,24 @@ class HeartbeatService:
         if drain:
             out_res["messages"] = drained_msgs
         return out_res
+
+    def probe_schedule_state(self, now_utc: float | None = None) -> tuple[str, float | None]:
+        """Return `('active' | 'stale' | 'inactive', last_check_ts)` for the probe cron."""
+        now = self._now_utc(now_utc)
+        hb = self._read_hb()
+        last_probe_ts = float(hb.get("last_probe_ts") or 0.0)
+        check_ts = 0.0
+        with contextlib.suppress(OSError):
+            check_ts = float(self.store.paths.probe_heartbeat.stat().st_mtime)
+        best_ts = max(check_ts, last_probe_ts)
+        if best_ts <= 0.0:
+            return "inactive", None
+        settings = self.store.get_settings()
+        base_min = max(5, int(settings.get("probe_min_interval_min") or 15))
+        stale_threshold_s = max(1800.0, float(base_min * 60) * 3.0)
+        if (now - best_ts) <= stale_threshold_s:
+            return "active", best_ts
+        return "stale", best_ts
 
     def is_dormant(self, now_utc: float | None = None, now_mono: float | None = None) -> bool:
         """Return True when the heartbeat is disarmed in `DORMANT_MANUAL_WAKE`."""
@@ -956,6 +978,7 @@ class HeartbeatService:
             else {}
         )
 
+        probe_state, probe_ts = self.probe_schedule_state(now)
         return {
             "enabled": bool(settings.get("heartbeat_enabled", False)),
             "state": decision.state.value,
@@ -976,6 +999,9 @@ class HeartbeatService:
             "learned_routine_enabled": bool(settings.get("learned_routine_enabled", False)),
             "owner_hour_histogram": hist,
             "inbox_overflow_count": self.store.overflow_count(),
+            "probe_schedule_state": probe_state,
+            "last_probe_check_ts": probe_ts or 0.0,
+            "live_verified": bool(hb.get("live_verified", False)),
         }
 
     def render_report(
@@ -1024,12 +1050,15 @@ class HeartbeatService:
             if isinstance(next_at, (int, float))
             else "—"
         )
+        probe_state = str(snap.get("probe_schedule_state") or "inactive")
+        probe_label = t(f"probe.state.{probe_state}", ui_lang)
         _ = format_language_mode_label  # keep import symmetry if needed
         report = t(
             "hb.title",
             ui_lang,
             mode=html.escape(mode_label),
             reason=reason_label,
+            probe_state=html.escape(probe_label),
             tz=bidi_ltr(html.escape(tz_name)),
             local_time=bidi_ltr(str(snap["local_time"])),
             lease_expiry=lease_str,
@@ -1043,6 +1072,8 @@ class HeartbeatService:
             last_err_class=bidi_ltr(html.escape(str(snap["last_error_class"]))),
             next_probe=next_probe_str,
         )
+        if not snap.get("live_verified"):
+            report += "\n" + t("hb.unproven_notice", ui_lang)
         if tz_err:
             report += "\n" + t("hb.tz_warning", ui_lang, err=bidi_ltr(html.escape(tz_err)))
         return report
