@@ -59,6 +59,17 @@ EVENT_TAXONOMY: frozenset[str] = frozenset(
         "heartbeat_kill_switch",
         "heartbeat_task_degraded",
         "wake_resume_skipped",
+        "tool_progress",
+        "status_updated",
+        "presence_changed",
+        "short_desc_updated",
+        "voice_downloaded",
+        "voice_download_failed",
+        "state_cleanup",
+        "poll_loop_wedged",
+        "rich_capability_latched_off",
+        "approval_expired",
+        "startup_reconciled",
     }
 )
 

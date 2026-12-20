@@ -66,6 +66,45 @@ class ApprovalService:
             for rec in approvals.values()
         )
 
+    def get_pending_for(
+        self,
+        chat_id: int | str,
+        task_id: int | str | None = None,
+        now: float | None = None,
+    ) -> ApprovalRecord | None:
+        """Return the soonest-expiring unexpired approval for `chat_id` (optionally `task_id`)."""
+        current_ts = now if now is not None else time.time()
+        approvals = self.store.read_dict(self.store.paths.approvals)
+        target_chat = str(chat_id)
+        target_task = str(task_id) if task_id is not None and str(task_id) != "" else None
+        matches: list[ApprovalRecord] = []
+        for rec in approvals.values():
+            if not isinstance(rec, dict):
+                continue
+            expires = rec.get("expires")
+            if not isinstance(expires, (int, float)) or float(expires) <= current_ts:
+                continue
+            if str(rec.get("chat_id", "")) != target_chat:
+                continue
+            rec_reply = rec.get("reply_to")
+            if target_task is not None and rec_reply is not None and str(rec_reply) != target_task:
+                continue
+            matches.append(cast(ApprovalRecord, dict(rec)))
+        if not matches:
+            return None
+        return min(matches, key=lambda r: float(r.get("expires") or 0.0))
+
+    def set_card_message_id(self, aid: str, message_id: int) -> None:
+        """Attach the Telegram message_id of the rendered approval card for expiry cleanup."""
+
+        def _apply(cur: dict[str, Any]) -> dict[str, Any]:
+            rec = cur.get(aid)
+            if not isinstance(rec, dict):
+                return cur
+            return {**cur, aid: {**rec, "card_message_id": int(message_id)}}
+
+        self.store.update_dict(self.store.paths.approvals, _apply)
+
     def create(
         self,
         *,
@@ -138,20 +177,23 @@ class ApprovalService:
                 )
         return rec
 
-    def expire(self, now: float | None = None) -> int:
-        """Atomically prune expired approval records without clobbering live ones."""
+    def expire_and_list(self, now: float | None = None) -> list[ApprovalRecord]:
+        """Atomically prune expired approval records and return the removed entries."""
         current_ts = now if now is not None else time.time()
-        removed = 0
+        expired: list[ApprovalRecord] = []
 
         def _prune(cur: dict[str, Any]) -> dict[str, Any]:
-            nonlocal removed
             live: dict[str, Any] = {}
             for k, v in cur.items():
                 if isinstance(v, dict) and float(v.get("expires", 0)) > current_ts:
                     live[k] = v
-                else:
-                    removed += 1
+                elif isinstance(v, dict):
+                    expired.append(cast(ApprovalRecord, dict(v)))
             return live
 
         self.store.update_dict(self.store.paths.approvals, _prune)
-        return removed
+        return expired
+
+    def expire(self, now: float | None = None) -> int:
+        """Atomically prune expired approval records without clobbering live ones."""
+        return len(self.expire_and_list(now))

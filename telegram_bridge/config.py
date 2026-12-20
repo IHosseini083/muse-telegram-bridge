@@ -7,7 +7,7 @@ import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 from telegram_bridge.errors import SecurityError, ValidationError
 from telegram_bridge.models import UserSettings
@@ -70,9 +70,13 @@ ROTATION_CAPS: dict[str, int] = {
     "threads.jsonl": 6000,
     "topics.jsonl": 500,
     "sent_files.jsonl": 500,
+    "tool_progress.jsonl": 1000,
 }
 
 GZIP_ARCHIVE_LOGS: frozenset[str] = frozenset({"history.jsonl", "inbox.archive.jsonl"})
+
+StatusVerbosity = Literal["quiet", "normal", "verbose", "log"]
+STATUS_VERBOSITY_LEVELS: tuple[StatusVerbosity, ...] = ("quiet", "normal", "verbose", "log")
 
 
 @dataclass(frozen=True, slots=True)
@@ -105,7 +109,7 @@ class TelegramLimits:
     processed_updates_max: int = 2000
     sent_idempotency_max: int = 500
     topic_name_max: int = 128
-    log_max_bytes: int = 2 * 1024 * 1024
+    log_max_bytes: int = 512 * 1024
     log_backup_count: int = 3
 
 
@@ -159,6 +163,14 @@ class BridgeTiming:
     timer_threshold_s: float = 45.0
     export_retention_s: float = 7 * 86400.0
     tmp_file_retention_s: float = 86400.0
+    muse_online_fresh_s: float = 300.0
+    wake_grace_s: float = 20.0
+    short_desc_cooldown_s: float = 60.0
+    stale_tmp_age_s: float = 300.0
+    stale_lock_age_s: float = 300.0
+    poll_wedge_threshold_s: float = 95.0
+    watchdog_probe_interval_s: float = 30.0
+    watchdog_max_strikes: int = 3
 
 
 @dataclass(frozen=True, slots=True)
@@ -333,6 +345,26 @@ class BridgePaths:
     def exports_dir(self) -> Path:
         return self.state_dir / "exports"
 
+    @property
+    def muse_presence(self) -> Path:
+        return self.state_dir / "muse_presence.json"
+
+    @property
+    def muse_heartbeat(self) -> Path:
+        return self.state_dir / "muse.heartbeat"
+
+    @property
+    def probe_heartbeat(self) -> Path:
+        return self.state_dir / "probe.heartbeat"
+
+    @property
+    def tool_progress(self) -> Path:
+        return self.state_dir / "tool_progress.jsonl"
+
+    @property
+    def voice_dir(self) -> Path:
+        return self.state_dir / "voice"
+
 
 @dataclass(frozen=True, slots=True)
 class BridgeConfig:
@@ -410,7 +442,7 @@ class BridgeConfig:
             "effects": True,
             "suggest": True,
             "timer": True,
-            "stream": True,
+            "stream": False,
             "rich": True,
             "ephemeral": True,
             "quiet": False,
@@ -420,6 +452,9 @@ class BridgeConfig:
             "auto_topic": False,
             "max_dispatch_attempts": DEFAULT_MAX_DISPATCH_ATTEMPTS,
             "voice_lock": True,
+            "status_verbosity": "normal",
+            "busy_ack": True,
+            "presence_short_desc": True,
             "wake_notice": False,
             "heartbeat_enabled": False,
             "lease_duration_min": 120,
@@ -588,6 +623,26 @@ def is_ephemeral_enabled(settings: Mapping[str, Any]) -> bool:
     if is_ephemeral_env_disabled():
         return False
     return bool(settings.get("ephemeral", True))
+
+
+def is_voice_env_disabled() -> bool:
+    """Return True when TG_NO_VOICE=1 hard-overrides unlocking voice input."""
+    return os.environ.get("TG_NO_VOICE", "").strip() == "1"
+
+
+def normalize_status_verbosity(value: Any) -> StatusVerbosity:
+    """Normalize status verbosity; unrecognized values fail safe to 'quiet'."""
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low in ("quiet", "off"):
+            return "quiet"
+        if low == "normal":
+            return "normal"
+        if low == "verbose":
+            return "verbose"
+        if low == "log":
+            return "log"
+    return "quiet"
 
 
 def resolve_max_dispatch_attempts(settings: Mapping[str, Any]) -> int:
