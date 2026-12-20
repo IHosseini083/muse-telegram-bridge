@@ -61,6 +61,9 @@ def build_redacted_diag_bundle(
             "auto_topic",
             "max_dispatch_attempts",
             "voice_lock",
+            "status_verbosity",
+            "busy_ack",
+            "presence_short_desc",
             "wake_notice",
             "heartbeat_enabled",
             "lease_duration_min",
@@ -96,6 +99,10 @@ def build_redacted_diag_bundle(
         except OSError:
             pass
 
+    from telegram_bridge.domain.presence import PresenceService
+
+    presence_snap = PresenceService(config, store).snapshot(now).to_dict()
+    orphan_tmp_n, stale_lock_n = store.list_stale_state_artifacts(now)
     return {
         "bridge_version": __version__,
         "python_version": sys.version.split()[0],
@@ -106,6 +113,8 @@ def build_redacted_diag_bundle(
         "owner_local_time": format_local_time(now, zone, "%Y-%m-%d %H:%M:%S"),
         "inbox_overflow_count": store.overflow_count(),
         "dead_letter_count": store.dead_letter_count(),
+        "stale_artifacts": {"orphan_tmp": orphan_tmp_n, "stale_locks": stale_lock_n},
+        "presence": presence_snap,
         "config": {
             "owner_id_masked": _mask_id(config.owner_id),
             "bot_id_masked": _mask_id(config.bot_id),

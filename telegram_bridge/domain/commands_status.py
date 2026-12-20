@@ -10,9 +10,15 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
+from telegram_bridge.config import normalize_status_verbosity
 from telegram_bridge.domain.commands_registry import CommandContext, CommandRegistry
 from telegram_bridge.domain.diag_bundle import export_redacted_diag_bundle
-from telegram_bridge.domain.heartbeat import HeartbeatService, parse_awake_duration
+from telegram_bridge.domain.heartbeat import (
+    HeartbeatService,
+    _format_duration_short,
+    parse_awake_duration,
+)
+from telegram_bridge.domain.presence import PresenceService
 from telegram_bridge.errors import ErrorClass, ValidationError
 from telegram_bridge.logging_utils import scrub_secrets
 from telegram_bridge.models import ButtonRows, InboxItem
@@ -140,6 +146,13 @@ class StatusCommands:
         self.ctx.heartbeat = svc
         return svc
 
+    def _presence_svc(self) -> PresenceService:
+        if isinstance(self.ctx.presence, PresenceService):
+            return self.ctx.presence
+        svc = PresenceService(self.ctx.config, self.ctx.store)
+        self.ctx.presence = svc
+        return svc
+
     def _cmd_heartbeat(
         self, _msg: Mapping[str, Any], chat_id: int | str, args: str, lang: str
     ) -> list[InboxItem]:
@@ -214,6 +227,11 @@ class StatusCommands:
         hb_svc = self.ctx.heartbeat
         if hb_svc is not None:
             diag = hb_svc.classify_health_fault(now, last_error=last_err)
+            if (
+                diag.fault == "healthy"
+                and not self._presence_svc().snapshot(now).muse_verified_online
+            ):
+                return "verdict.listener_only", "diag.fault.muse_unverified"
             return diag.verdict_key, diag.fault_key
 
         loop_age = self.ctx.store.file_age(self.ctx.store.paths.loop_heartbeat, now)
@@ -230,6 +248,8 @@ class StatusCommands:
             return "verdict.degraded", "diag.fault.listener_crash"
         if last_err:
             return "verdict.degraded", "diag.fault.listener_crash"
+        if not self._presence_svc().snapshot(now).muse_verified_online:
+            return "verdict.listener_only", "diag.fault.muse_unverified"
         return "verdict.normal", "diag.fault.healthy"
 
     def panel_text(self) -> str:
@@ -241,6 +261,8 @@ class StatusCommands:
         verdict_key, _ = self._verdict_and_fault(now)
         pending = self.ctx.store.read_pending()
         grants = self.ctx.approvals.list_grants(now)
+        verb = normalize_status_verbosity(settings.get("status_verbosity", "normal"))
+        verb_label = t(f"settings.verbosity.{verb}", lang)
         bot_handle = bidi_ltr(f"@{html.escape(self.ctx.config.bot_username)}")
         return t(
             "panel.title",
@@ -251,33 +273,89 @@ class StatusCommands:
             local_time=bidi_ltr(format_local_time(now, zone, "%H:%M")),
             pending=len(pending),
             grants_n=len(grants),
+            verbosity=html.escape(verb_label),
         )
 
+    def _presence_fields(self, lang: str, now: float) -> dict[str, str]:
+        """Collect honest plain-language presence fields shared by /status and /doctor."""
+        pres = self._presence_svc().snapshot(now)
+        hb_svc = self._heartbeat_svc()
+        hb_snap = hb_svc.status_snapshot(now)
+        listener_state = t(
+            "status.listener_ok" if pres.listener_alive else "status.listener_stale", lang
+        )
+        if pres.loop_age_s is not None:
+            listener_state += f" ({_format_duration_short(pres.loop_age_s, lang)})"
+
+        if pres.muse_age_s is not None:
+            muse_ago = _format_duration_short(pres.muse_age_s, lang)
+            src = bidi_ltr(html.escape(pres.last_verified_source))
+            if pres.muse_verified_online:
+                muse_state = t("status.muse_verified", lang, ago=muse_ago, source=src)
+            else:
+                muse_state = t("status.muse_stale", lang, ago=muse_ago, source=src)
+        else:
+            muse_state = t("status.muse_unverified", lang)
+
+        hb_enabled = bool(hb_snap["enabled"])
+        hb_mode_key = "hb.mode.off" if not hb_enabled else f"hb.mode.{hb_snap['state']}"
+        hb_state = t(hb_mode_key, lang)
+        probe_state = t(f"probe.state.{hb_snap.get('probe_schedule_state', 'inactive')}", lang)
+
+        inbox_n = len(self.ctx.store.read_jsonl(self.ctx.store.paths.inbox))
+        overflow_n = self.ctx.store.overflow_count()
+        pending_n = len(self.ctx.store.read_pending())
+        queue_str = t(
+            "status.queue_summary",
+            lang,
+            inbox_n=inbox_n,
+            overflow_n=overflow_n,
+            pending_n=pending_n,
+        )
+
+        last_owner = float(hb_snap["last_owner_interaction_ts"])
+        last_owner_str = _format_duration_short(now - last_owner, lang) if last_owner > 0.0 else "—"
+        return {
+            "listener_state": listener_state,
+            "muse_state": muse_state,
+            "hb_state": html.escape(hb_state),
+            "probe_state": html.escape(probe_state),
+            "queue_state": queue_str,
+            "last_owner_ago": last_owner_str,
+            "live_verified": "1" if hb_snap.get("live_verified") else "0",
+        }
+
     def status_text(self) -> str:
-        """Render plain-language localized bridge status leading with a clear verdict."""
+        """Render plain-language localized bridge status leading with an honest verdict."""
         lang = self.ctx.language.resolve()
         now = time.time()
         settings = self.ctx.store.get_settings()
         _, tz_name, _ = resolve_owner_timezone(settings, self.ctx.config.timezone)
         verdict_key, _ = self._verdict_and_fault(now)
-        pending = self.ctx.store.read_pending()
         lang_label = format_language_mode_label(
             self.ctx.language.mode(), lang, self.ctx.language.detected()
         )
-        loop_age = self.ctx.store.file_age(self.ctx.store.paths.loop_heartbeat, now)
-        listener_ok = loop_age is None or loop_age <= self.ctx.config.timing.loop_hb_stale_s
-        listener_state = t("status.listener_ok" if listener_ok else "status.listener_stale", lang)
+        verb = normalize_status_verbosity(settings.get("status_verbosity", "normal"))
+        verb_label = t(f"settings.verbosity.{verb}", lang)
+        fields = self._presence_fields(lang, now)
         bot_handle = bidi_ltr(f"@{html.escape(self.ctx.config.bot_username)}")
         body = t(
             "status.body",
             lang,
             verdict=t(verdict_key, lang),
             bot=bot_handle,
-            pending=len(pending),
+            listener_state=fields["listener_state"],
+            muse_state=fields["muse_state"],
+            hb_state=fields["hb_state"],
+            probe_state=fields["probe_state"],
+            queue_state=fields["queue_state"],
+            last_owner_ago=fields["last_owner_ago"],
+            verbosity=html.escape(verb_label),
             lang_label=html.escape(lang_label),
             tz=bidi_ltr(html.escape(tz_name)),
-            listener_state=listener_state,
         )
+        if fields["live_verified"] != "1":
+            body += "\n" + t("hb.unproven_notice", lang)
         grants = self.ctx.approvals.list_grants(now)
         if grants:
             listing = ", ".join(
@@ -393,7 +471,14 @@ class StatusCommands:
         quarantined = self.ctx.store.list_quarantined_files()
         overflow_n = self.ctx.store.overflow_count()
         dead_letter_n = self.ctx.store.dead_letter_count()
-        state_ok = len(quarantined) == 0 and overflow_n == 0 and dead_letter_n == 0
+        orphan_tmp_n, stale_lock_n = self.ctx.store.list_stale_state_artifacts(now)
+        state_ok = (
+            len(quarantined) == 0
+            and overflow_n == 0
+            and dead_letter_n == 0
+            and orphan_tmp_n == 0
+            and stale_lock_n == 0
+        )
         checks.append(
             (
                 state_ok,
@@ -403,22 +488,88 @@ class StatusCommands:
                     quarantine_n=len(quarantined),
                     overflow_n=overflow_n,
                     dead_letter_n=dead_letter_n,
+                    orphan_tmp_n=orphan_tmp_n,
+                    stale_lock_n=stale_lock_n,
                 ),
                 t("doctor.fix.state", lang),
+            )
+        )
+
+        hb_enabled = bool(settings.get("heartbeat_enabled", False))
+        probe_state, _probe_ts = self._heartbeat_svc().probe_schedule_state(now)
+        probe_ok = (not hb_enabled) or probe_state == "active"
+        checks.append(
+            (
+                probe_ok,
+                t("doctor.chk.probe", lang, probe_state=t(f"probe.state.{probe_state}", lang)),
+                t("doctor.fix.probe", lang),
             )
         )
         return checks
 
     def doctor_text(self) -> str:
-        """Format `/doctor` results with pass/fail and actionable fixes."""
+        """Format `/doctor` results with pass/fail checks, presence summary, and metrics."""
         lang = self.ctx.language.resolve()
+        now = time.time()
         lines = [
             t("doctor.pass", lang, label=label)
             if ok
             else t("doctor.fail", lang, label=label, fix=fix)
             for ok, label, fix in self.doctor_checks()
         ]
-        return t("doctor.title", lang, lines="\n".join(lines))
+        fields = self._presence_fields(lang, now)
+        sleep_gaps_str = "0"
+        wake_lat_str = "—"
+        dropped_str = "—"
+        api_err_str = "—"
+        if self.ctx.metrics is not None:
+            snap = self.ctx.metrics.snapshot()
+            counters = snap["counters"]
+            labeled = snap["labeled"]
+            lats = snap["latencies"]
+            sleep_gaps_n = counters.get("sleep_gaps_detected", 0)
+            gap_stats = lats.get("sleep_gap_s")
+            if gap_stats:
+                sleep_gaps_str = (
+                    f"{sleep_gaps_n} (max {_format_duration_short(gap_stats['max'], lang)})"
+                )
+            else:
+                sleep_gaps_str = str(sleep_gaps_n)
+            wlat = lats.get("wake_to_first_draft_ms")
+            if wlat:
+                wake_lat_str = bidi_ltr(
+                    f"p50={wlat['p50'] / 1000:.1f}s p95={wlat['p95'] / 1000:.1f}s "
+                    f"max={wlat['max'] / 1000:.1f}s"
+                )
+            dropped = labeled.get("dropped_reasons", {})
+            if dropped:
+                dropped_str = bidi_ltr(", ".join(f"{k}:{v}" for k, v in sorted(dropped.items())))
+            api_errs = labeled.get("api_errors", {})
+            if api_errs:
+                api_err_str = bidi_ltr(", ".join(f"{k}:{v}" for k, v in sorted(api_errs.items())))
+
+        summary = t(
+            "doctor.summary",
+            lang,
+            listener_state=fields["listener_state"],
+            muse_state=fields["muse_state"],
+            hb_state=fields["hb_state"],
+            probe_state=fields["probe_state"],
+            queue_state=fields["queue_state"],
+            last_owner_ago=fields["last_owner_ago"],
+            sleep_gaps=sleep_gaps_str,
+            wake_latency=wake_lat_str,
+            dropped=dropped_str,
+            api_errors=api_err_str,
+        )
+        hb_raw = self.ctx.store.read_dict(self.ctx.store.paths.heartbeat)
+        if hb_raw.get("last_watchdog_restart_ts"):
+            summary += "\n" + t(
+                "doctor.watchdog_note",
+                lang,
+                reason=bidi_ltr(html.escape(str(hb_raw.get("last_watchdog_reason") or "wedged"))),
+            )
+        return t("doctor.title", lang, lines="\n".join(lines)) + "\n\n" + summary
 
     def export_diag_bundle(self) -> Path:
         """Write a redacted diagnostic bundle JSON file and return its path."""

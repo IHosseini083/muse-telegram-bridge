@@ -8,11 +8,16 @@ import uuid
 from collections.abc import Mapping
 from typing import Any
 
-from telegram_bridge.config import BridgeConfig
+from telegram_bridge.config import (
+    STATUS_VERBOSITY_LEVELS,
+    BridgeConfig,
+    normalize_status_verbosity,
+)
 from telegram_bridge.domain.approvals import ApprovalService
 from telegram_bridge.domain.commands import CommandHandler
 from telegram_bridge.domain.language import LanguageService
 from telegram_bridge.domain.reminders import ReminderService
+from telegram_bridge.domain.voice import check_voice_delivery_ready
 from telegram_bridge.errors import classify_api_error
 from telegram_bridge.models import ButtonRows, CallbackContext, InboxItem
 from telegram_bridge.presentation.error_ui import format_user_error
@@ -28,6 +33,7 @@ from telegram_bridge.presentation.keyboards import (
     build_language_buttons,
     build_panel_buttons,
     build_settings_buttons,
+    build_verbosity_buttons,
 )
 from telegram_bridge.state.store import StateStore
 from telegram_bridge.transport.protocol import TelegramTransport
@@ -49,6 +55,7 @@ _PERSISTENT_PREFIXES: tuple[str, ...] = (
     "panel:",
     "hb:",
     "diag:",
+    "verb:",
 )
 
 
@@ -215,6 +222,8 @@ class CallbackHandler:
             return self._handle_diag_bundle(chat_id)
         if data.startswith("lang:"):
             return self._handle_language_pick(chat_id, msg_id, data[5:])
+        if data.startswith("verb:"):
+            return self._handle_verbosity_pick(chat_id, msg_id, data[5:])
         if data.startswith("stop:"):
             self.commands.stop_flow(chat_id, data[5:] or None)
             return []
@@ -483,6 +492,28 @@ class CallbackHandler:
         if key == "language":
             self.language.cycle_mode()
             updated = self.store.get_settings()
+        elif key == "status_verbosity":
+            cur_verb = normalize_status_verbosity(current.get("status_verbosity", "normal"))
+            idx = STATUS_VERBOSITY_LEVELS.index(cur_verb)
+            next_verb = STATUS_VERBOSITY_LEVELS[(idx + 1) % len(STATUS_VERBOSITY_LEVELS)]
+            updated = self.store.update_settings({"status_verbosity": next_verb})
+        elif key == "voice_lock":
+            if bool(current.get("voice_lock", True)):
+                ready, reason = check_voice_delivery_ready(self.config, self.store, self.transport)
+                if not ready:
+                    updated = self.store.update_settings({"voice_lock": True})
+                    self.commands.send_local(
+                        chat_id,
+                        t(
+                            "voice.unlock_failed",
+                            self._lang(),
+                            reason=bidi_ltr(html.escape(reason)),
+                        ),
+                    )
+                else:
+                    updated = self.store.update_settings({"voice_lock": False})
+            else:
+                updated = self.store.update_settings({"voice_lock": True})
         elif key == "length":
             order = ("short", "normal", "detailed")
             cur_val = str(current.get("length", "normal"))
@@ -536,6 +567,32 @@ class CallbackHandler:
             )
         else:
             self.commands.send_local(chat_id, t("language.updated", new_lang, value=cur_label))
+        return []
+
+    def _handle_verbosity_pick(
+        self, chat_id: int | str, msg_id: Any, choice: str
+    ) -> list[InboxItem]:
+        lang = self._lang()
+        if choice not in (*STATUS_VERBOSITY_LEVELS, "off"):
+            self.commands.send_local(chat_id, t("callback.stale", lang))
+            return []
+        chosen = normalize_status_verbosity(choice)
+        self.store.update_settings({"status_verbosity": chosen})
+        cur_label = t(f"settings.verbosity.{chosen}", lang)
+        if isinstance(msg_id, int):
+            self.transport.call(
+                "editMessageText",
+                {
+                    "chat_id": chat_id,
+                    "message_id": msg_id,
+                    "text": t("verbose.title", lang, current=cur_label),
+                    "parse_mode": "HTML",
+                    "reply_markup": build_keyboard(build_verbosity_buttons(chosen, lang)),
+                },
+                no_log=True,
+            )
+        else:
+            self.commands.send_local(chat_id, t("verbose.updated", lang, value=cur_label))
         return []
 
     def _handle_action(

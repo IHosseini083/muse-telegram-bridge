@@ -107,7 +107,10 @@ FA_CATALOG: dict[str, str] = {
     ),
     "cmd.retry.empty": "چیزی برای تلاش دوباره نیست.",
     # Status, unified panel, diagnostics, doctor & heartbeat
-    "verdict.normal": "🟢 همه چیز عادی و فعال است.",
+    "verdict.normal": "🟢 شنونده فعال است و فعالیت تأییدشده Muse تازه است.",
+    "verdict.listener_only": (
+        "🟡 شنونده فعال است، اما فعالیت Muse تأیید نشده (ممکن است خواب باشد)."
+    ),
     "verdict.waiting_wake": "🟡 منتظر بیدار شدن Muse — پیام‌ها در صف می‌مانند.",
     "verdict.rate_limited": "🟡 تلگرام موقتاً محدودیت سرعت اعمال کرده است.",
     "verdict.auth_error": "🔴 خطای احراز هویت ربات — اتصال توکن باید دوباره انجام شود.",
@@ -119,12 +122,23 @@ FA_CATALOG: dict[str, str] = {
         "📡 <b>وضعیت پل</b>\n"
         "{verdict}\n\n"
         "ربات: {bot}\n"
-        "کارهای فعال: {pending}\n"
-        "زبان: {lang_label} · منطقه زمانی: {tz}\n"
-        "شنونده: {listener_state}"
+        "شنونده: {listener_state}\n"
+        "آخرین فعالیت تأییدشده Muse: {muse_state}\n"
+        "ضربان: {hb_state}\n"
+        "زمان‌بندی پایش (Probe): {probe_state}\n"
+        "عمق صف: {queue_state}\n"
+        "آخرین تعامل مالک: {last_owner_ago}\n"
+        "جزئیات وضعیت: {verbosity} · زبان: {lang_label} · منطقه زمانی: {tz}"
     ),
     "status.listener_ok": "فعال ✅",
     "status.listener_stale": "مکث / خواب ⏸",
+    "status.muse_verified": "تأییدشده ({ago} پیش از {source})",
+    "status.muse_stale": "قدیمی ({ago} پیش از {source}) — ممکن است خواب باشد",
+    "status.muse_unverified": "تأیید نشده — ممکن است خواب باشد",
+    "status.queue_summary": "ورودی {inbox_n} · سرریز {overflow_n} · فعال {pending_n}",
+    "probe.state.active": "فعال ✅",
+    "probe.state.stale": "قدیمی / متوقف ⚠️",
+    "probe.state.inactive": "غیرفعال (زمان‌بندی نشده) ⏸",
     "status.btn.refresh": "🔄 تازه‌سازی",
     "status.btn.diag": "🩺 عیب‌یابی",
     "status.grants": "🔐 مجوزهای نشست فعال: {grants}",
@@ -136,7 +150,8 @@ FA_CATALOG: dict[str, str] = {
         "🎛 <b>پنل یکپارچه پل</b>\n"
         "{verdict}\n\n"
         "ربات: {bot} · منطقه زمانی: {tz} ({local_time})\n"
-        "کارهای فعال: {pending} · مجوزهای نشست: {grants_n}"
+        "کارهای فعال: {pending} · مجوزهای نشست: {grants_n}\n"
+        "جزئیات وضعیت: {verbosity}"
     ),
     "panel.btn.status": "📡 وضعیت",
     "panel.btn.settings": "⚙️ تنظیمات",
@@ -169,6 +184,7 @@ FA_CATALOG: dict[str, str] = {
     "diag.btn.bundle": "📦 بسته عیب‌یابی",
     "diag.bundle.sent": "📦 بسته عیب‌یابی بدون رمز و بدون متن پیام‌ها ارسال شد.",
     "diag.fault.healthy": "سالم (عملکرد عادی)",
+    "diag.fault.muse_unverified": "شنونده فعال است؛ فعالیت اخیر سمت Muse تأیید نشده",
     "diag.fault.vm_sleep": "خواب ماشین مجازی Muse",
     "panel.fault.none": "—",
     "diag.fault.listener_crash": "توقف یا خطای پردازش شنونده",
@@ -189,11 +205,29 @@ FA_CATALOG: dict[str, str] = {
     "doctor.fix.settings": "ساعات سکوت و آستانه‌های تنظیمات را بررسی کن.",
     "doctor.chk.state": (
         "سلامت فایل‌های وضعیت ({quarantine_n} قرنطینه، {overflow_n} سرریز صف، "
-        "{dead_letter_n} کنارگذاشته)"
+        "{dead_letter_n} کنارگذاشته، {orphan_tmp_n} فایل موقت، {stale_lock_n} قفل کهنه)"
     ),
     "doctor.fix.state": (
-        f"فایل‌های خراب قرنطینه‌شده یا صف کنارگذاشته ({LRI}dead-letter-list{PDI}) را بررسی کن."
+        f"فایل‌های خراب، موقت یا صف کنارگذاشته ({LRI}dead-letter-list{PDI}) را بررسی کن."
     ),
+    "doctor.chk.probe": "زمان‌بندی پایش ضربان ({probe_state})",
+    "doctor.fix.probe": (
+        f"برای بیداری خودکار، کران زمان‌بندی‌شده {LRI}heartbeat-probe.sh{PDI} را فعال کن."
+    ),
+    "doctor.summary": (
+        "📊 <b>خلاصه وضعیت و آمار واقعی</b>\n"
+        "شنونده: {listener_state}\n"
+        "آخرین فعالیت تأییدشده Muse: {muse_state}\n"
+        "ضربان: {hb_state}\n"
+        "زمان‌بندی پایش (Probe): {probe_state}\n"
+        "عمق صف: {queue_state}\n"
+        "آخرین تعامل مالک: {last_owner_ago}\n"
+        "وقفه‌های خواب: {sleep_gaps}\n"
+        "تأخیر بیداری تا پیش‌نویس: {wake_latency}\n"
+        "دلایل ردشدن: {dropped}\n"
+        "خطاهای API: {api_errors}"
+    ),
+    "doctor.watchdog_note": "⚠️ آخرین بازراه‌اندازی خودکار دیده‌بان حلقه: {reason}",
     "tz.current": "🕒 منطقه زمانی فعلی: {tz}\nساعت محلی: {local_time}",
     "tz.updated": "✅ منطقه زمانی به {tz} تغییر کرد (ساعت محلی: {local_time}).",
     "tz.invalid": "❌ منطقه زمانی {tz} معتبر نیست. آخرین مقدار معتبر ({current}) حفظ شد.",
@@ -226,6 +260,7 @@ FA_CATALOG: dict[str, str] = {
         "💓 <b>وضعیت ضربان و بیداری</b>\n"
         "حالت: <b>{mode}</b>\n"
         "دلیل سطح: {reason}\n"
+        "زمان‌بندی پایش (Probe): {probe_state}\n"
         "منطقه زمانی: {tz} · ساعت محلی: {local_time}\n"
         "انقضای اجاره فعال: {lease_expiry}\n"
         "آخرین تعامل مالک: {last_owner_ago} · تا قطع ۱۲ ساعته: {cutoff_remaining}\n"
@@ -235,6 +270,10 @@ FA_CATALOG: dict[str, str] = {
         "صف پردازش‌شده در بیداری: {wake_processed} · سرریز صف: {overflow_n}\n"
         "آخرین خطا: {last_err_class}\n"
         "بررسی بعدی: {next_probe}"
+    ),
+    "hb.unproven_notice": (
+        "⚠️ <b>یادداشت صداقت:</b> بیدارسازی خودکار از خواب هنوز در تست زنده اثبات نشده است. "
+        "وقتی Muse خواب باشد، ربات تا بیدار شدن Muse پاسخ نمی‌دهد."
     ),
     "hb.mode.off": "خاموش (Kill Switch)",
     "hb.mode.awake": "بیدار (عادی)",
@@ -303,20 +342,47 @@ FA_CATALOG: dict[str, str] = {
     "settings.quiet": "{on} 🌙 سکوت شب",
     "settings.anim": "{on} ایموجی",
     "settings.auto_topic": "{on} 🗂 موضوع خودکار",
+    "settings.verbosity": "📢 جزئیات وضعیت: {value}",
+    "settings.verbosity.quiet": "ساکت",
+    "settings.verbosity.normal": "عادی",
+    "settings.verbosity.verbose": "کامل",
+    "settings.verbosity.log": "فقط لاگ",
+    "settings.voice": "{on} 🎙 ورودی صوتی",
+    "settings.voice_env_locked": f"🔒 🎙 ورودی صوتی (قفل با {LRI}TG_NO_VOICE=1{PDI})",
     "settings.close": "✔️ بستن",
+    "verbose.title": "📢 <b>سطح جزئیات وضعیت</b>\nحالت فعلی: <b>{current}</b>",
+    "verbose.updated": "📢 سطح جزئیات وضعیت به <b>{value}</b> تغییر کرد.",
+    "verbose.usage": f"قالب: <code>{LRI}/verbose quiet|normal|verbose|log{PDI}</code>",
     "language.title": "🌐 <b>انتخاب زبان رابط</b>\nحالت فعلی: <b>{current}</b>",
     "language.btn.auto": "🤖 خودکار (Auto)",
     "language.btn.fa": "🇮🇷 فارسی",
     "language.btn.en": "🇬🇧 English",
     "language.updated": "🌐 زبان به <b>{value}</b> تغییر کرد.",
     "language.usage": f"قالب: <code>{LRI}/language auto|fa|en{PDI}</code>",
-    # Thinking phases & stop/continue
-    "thinking.initial": "🧠 در حال فکر کردن…",
+    # Thinking phases & real-stage status
+    "thinking.initial": "📥 در صف برای Muse…",
     "thinking.phase.0": "🧠 در حال فکر کردن",
     "thinking.phase.1": "🔎 در حال بررسی",
     "thinking.phase.2": "✍️ در حال نوشتن",
     "thinking.phase.3": "⚙️ هنوز در حال کار",
-    "thinking.timeout": "⚙️ هنوز در حال کارم — نتیجه را وقتی آماده شد می‌فرستم.",
+    "thinking.timeout": "⚙️ کار هنوز ادامه دارد — نتیجه وقتی آماده شد ارسال می‌شود.",
+    "thinking.timeout.working": "⚙️ کار هنوز در حال اجراست — نتیجه وقتی آماده شد ارسال می‌شود.",
+    "thinking.timeout.asleep": (
+        "💤 به نظر می‌رسد Muse خواب است — پیام در صف باقی می‌ماند تا Muse بیدار شود."
+    ),
+    "thinking.timeout.approval": ("🔐 هنوز منتظر تأیید درخواست باز است (باقی‌مانده: {remaining})."),
+    "status.stage.queued": "📥 در صف برای Muse…",
+    "status.stage.busy_queued": "📥 کار قبلی در حال انجام است — این پیام در صف قرار گرفت.",
+    "status.stage.busy_tip": (f"💡 با {LRI}/verbose{PDI} می‌توانی سطح پیام‌های وضعیت را تنظیم کنی."),
+    "status.stage.worker_running": "⚙️ Muse در حال انجام کار است…",
+    "status.stage.running_tool": "🛠 در حال اجرای ابزار: {tool}",
+    "status.stage.waiting_approval": ("🔐 منتظر تأیید شما در کارت Allow (باقی‌مانده: {remaining})."),
+    "status.stage.waiting_approval_titled": (
+        "🔐 منتظر تأیید شما برای «{title}» در کارت Allow (باقی‌مانده: {remaining})."
+    ),
+    "status.stage.muse_asleep_queued": (
+        "💤 به نظر می‌رسد Muse خواب است — پیام در صف می‌ماند تا بیدار شود."
+    ),
     "thinking.btn.stop": "⏹ توقف",
     "stop.none": "✅ کار فعالی برای توقف نیست.",
     "stop.active": "⏹ متوقف شد — کار ناتمام ماند.",
@@ -418,6 +484,19 @@ FA_CATALOG: dict[str, str] = {
         "⚠️ این پیام حاوی اطلاعات محرمانه است؛ خودت همین حالا حذفش کن و فقط از فرم امن واردش کن."
     ),
     "voice.locked": "🔒 ورودی صوتی خاموش است — لطفاً تایپ کن.",
+    "voice.locked_set": "🔒 ورودی صوتی قفل شد.",
+    "voice.unlocked": "🎙 ورودی صوتی فعال شد (فایل‌ها برای تبدیل به متن دانلود و تحویل می‌شوند).",
+    "voice.unlock_failed": (
+        "⚠️ ورودی صوتی باز نشد چون مسیر تحویل آماده نیست ({reason}). قفل فعال ماند."
+    ),
+    "voice.status": "🎙 وضعیت صوت: <b>{state}</b>\nآمادگی تحویل: {ready}",
+    "voice.state.locked": "قفل 🔒",
+    "voice.state.unlocked": "باز 🎙",
+    "voice.ready.yes": "آماده ✅",
+    "voice.ready.no": "ناموفق ⚠️ ({reason})",
+    "voice.usage": f"قالب: <code>{LRI}/voice status|on|off{PDI}</code>",
+    "voice.download_failed": "⚠️ دانلود فایل صوتی انجام نشد ({reason}).",
+    "voice.forwarded_unavailable": ("⚠️ دریافت این پیام صوتی فورواردشده ممکن نبود ({reason})."),
     # Answer actions, suggestions, timer, file fallback, reactions, inline
     "action.regen": "🔄 دوباره",
     "action.short": "✂️ کوتاه‌تر",
@@ -438,16 +517,16 @@ FA_CATALOG: dict[str, str] = {
     "inline.rw": "✍️ بازنویسی",
     "inline.srch": "🔎 جستجو",
     # Wake, nudge, callbacks, self-test
-    "wake.notice": "🟢 بیدارم و آماده‌ام.",
-    "nudge.allow": (
-        "⚙️ هنوز در حال کارم — اگر Muse کارت «Allow» نشان داد، لطفاً در اپ Muse تأییدش کن."
-    ),
+    "wake.notice": "🟡 شنونده فعال شد (وضعیت Muse هنوز تأیید نشده است).",
+    "nudge.allow": ("⚙️ کار در حال انجام است — هنوز هیچ کارت تأییدی در انتظار نیست."),
     "callback.stale": "این دکمه دیگر فعال نیست.",
     "selftest.running": "🧪 در حال خودآزمایی…",
     "selftest.send": "🧪 تست ارسال",
     "selftest.edit": "🧪 تست ویرایش",
     "selftest.broken_html": "<b>خراب",
     "selftest.summary": ("🧪 <b>{ratio} قبول</b>\n<blockquote expandable>{lines}</blockquote>"),
+    "profile.short.online": "Muse خصوصی — آنلاین (تأییدشده، جهانی)",
+    "profile.short.offline": "Muse خصوصی — آفلاین/نامشخص (جهانی)",
     "selftest.btn.rerun": "🔄 اجرای دوباره",
 }
 
@@ -489,7 +568,10 @@ EN_CATALOG: dict[str, str] = {
     ),
     "cmd.retry.empty": "Nothing to retry yet.",
     # Status, unified panel, diagnostics, doctor & heartbeat
-    "verdict.normal": "🟢 Operating normally.",
+    "verdict.normal": "🟢 Listener active and Muse activity verified recently.",
+    "verdict.listener_only": (
+        "🟡 Listener is active, but Muse activity is unverified (Muse may be asleep)."
+    ),
     "verdict.waiting_wake": "🟡 Waiting for Muse to wake — messages stay queued.",
     "verdict.rate_limited": "🟡 Telegram is rate-limiting requests temporarily.",
     "verdict.auth_error": "🔴 Bot authentication failed — reconnect the token securely.",
@@ -501,12 +583,23 @@ EN_CATALOG: dict[str, str] = {
         "📡 <b>Bridge Status</b>\n"
         "{verdict}\n\n"
         "Bot: {bot}\n"
-        "Active tasks: {pending}\n"
-        "Language: {lang_label} · Timezone: {tz}\n"
-        "Listener: {listener_state}"
+        "Listener: {listener_state}\n"
+        "Last verified Muse activity: {muse_state}\n"
+        "Heartbeat: {hb_state}\n"
+        "Probe schedule: {probe_state}\n"
+        "Queue depth: {queue_state}\n"
+        "Last owner interaction: {last_owner_ago}\n"
+        "Status verbosity: {verbosity} · Language: {lang_label} · Timezone: {tz}"
     ),
     "status.listener_ok": "active ✅",
     "status.listener_stale": "paused / asleep ⏸",
+    "status.muse_verified": "verified ({ago} ago via {source})",
+    "status.muse_stale": "stale ({ago} ago via {source}) — may be asleep",
+    "status.muse_unverified": "unverified — may be asleep",
+    "status.queue_summary": "inbox {inbox_n} · overflow {overflow_n} · active {pending_n}",
+    "probe.state.active": "active ✅",
+    "probe.state.stale": "stale / stopped ⚠️",
+    "probe.state.inactive": "inactive (not scheduled) ⏸",
     "status.btn.refresh": "🔄 Refresh",
     "status.btn.diag": "🩺 Diagnostics",
     "status.grants": "🔐 Active session grants: {grants}",
@@ -518,7 +611,8 @@ EN_CATALOG: dict[str, str] = {
         "🎛 <b>Unified Bridge Panel</b>\n"
         "{verdict}\n\n"
         "Bot: {bot} · Timezone: {tz} ({local_time})\n"
-        "Active tasks: {pending} · Session grants: {grants_n}"
+        "Active tasks: {pending} · Session grants: {grants_n}\n"
+        "Status verbosity: {verbosity}"
     ),
     "panel.btn.status": "📡 Status",
     "panel.btn.settings": "⚙️ Settings",
@@ -551,6 +645,7 @@ EN_CATALOG: dict[str, str] = {
     "diag.btn.bundle": "📦 Diag bundle",
     "diag.bundle.sent": "📦 Exported redacted diagnostics bundle (no secrets or message content).",
     "diag.fault.healthy": "Healthy (operating normally)",
+    "diag.fault.muse_unverified": "Listener active; recent Muse-side activity is unverified",
     "diag.fault.vm_sleep": "Muse VM sleep",
     "panel.fault.none": "—",
     "diag.fault.listener_crash": "Listener process crash or stall",
@@ -571,11 +666,29 @@ EN_CATALOG: dict[str, str] = {
     "doctor.fix.settings": "Verify quiet hours and adaptive sleep thresholds.",
     "doctor.chk.state": (
         "State health ({quarantine_n} quarantined, {overflow_n} inbox overflow, "
-        "{dead_letter_n} dead-letter)"
+        "{dead_letter_n} dead-letter, {orphan_tmp_n} orphan tmp, {stale_lock_n} stale locks)"
     ),
     "doctor.fix.state": (
-        "Inspect quarantined *.corrupt.* files or run dead-letter-list to review set-aside updates."
+        "Inspect quarantined, temp, or dead-letter files (dead-letter-list) and restart listener."
     ),
+    "doctor.chk.probe": "Heartbeat probe schedule ({probe_state})",
+    "doctor.fix.probe": (
+        "Schedule hooks/heartbeat-probe.sh in Muse cron so wake probing actually runs."
+    ),
+    "doctor.summary": (
+        "📊 <b>Presence &amp; Telemetry Summary</b>\n"
+        "Listener: {listener_state}\n"
+        "Last verified Muse activity: {muse_state}\n"
+        "Heartbeat: {hb_state}\n"
+        "Probe schedule: {probe_state}\n"
+        "Queue depth: {queue_state}\n"
+        "Last owner interaction: {last_owner_ago}\n"
+        "Sleep gaps: {sleep_gaps}\n"
+        "Wake-to-first-draft: {wake_latency}\n"
+        "Dropped reasons: {dropped}\n"
+        "API errors: {api_errors}"
+    ),
+    "doctor.watchdog_note": "⚠️ Last loop watchdog restart reason: {reason}",
     "tz.current": "🕒 Current timezone: {tz}\nLocal time: {local_time}",
     "tz.updated": "✅ Timezone updated to {tz} (local time: {local_time}).",
     "tz.invalid": "❌ Invalid timezone {tz}. Kept last valid value ({current}).",
@@ -608,6 +721,7 @@ EN_CATALOG: dict[str, str] = {
         "💓 <b>Heartbeat &amp; Wake Status</b>\n"
         "Mode: <b>{mode}</b>\n"
         "Tier reason: {reason}\n"
+        "Probe schedule: {probe_state}\n"
         "Timezone: {tz} · Local time: {local_time}\n"
         "Active lease expiry: {lease_expiry}\n"
         "Last owner activity: {last_owner_ago} · Until 12h cutoff: {cutoff_remaining}\n"
@@ -617,6 +731,10 @@ EN_CATALOG: dict[str, str] = {
         "Queued items processed on wake: {wake_processed} · Inbox overflow: {overflow_n}\n"
         "Last error class: {last_err_class}\n"
         "Next scheduled probe: {next_probe}"
+    ),
+    "hb.unproven_notice": (
+        "⚠️ <b>Honest status:</b> Heartbeat wake-from-sleep is NOT yet proven in a live test. "
+        "When Muse is asleep, the bot does not reply until Muse wakes."
     ),
     "hb.mode.off": "Off (Kill Switch)",
     "hb.mode.awake": "Awake (normal)",
@@ -687,20 +805,51 @@ EN_CATALOG: dict[str, str] = {
     "settings.quiet": "{on} 🌙 Quiet",
     "settings.anim": "{on} Emoji",
     "settings.auto_topic": "{on} 🗂 Auto topic",
+    "settings.verbosity": "📢 Status verbosity: {value}",
+    "settings.verbosity.quiet": "quiet",
+    "settings.verbosity.normal": "normal",
+    "settings.verbosity.verbose": "verbose",
+    "settings.verbosity.log": "log only",
+    "settings.voice": "{on} 🎙 Voice input",
+    "settings.voice_env_locked": "🔒 🎙 Voice input (TG_NO_VOICE=1)",
     "settings.close": "✔️ Close",
+    "verbose.title": "📢 <b>Status Verbosity</b>\nCurrent level: <b>{current}</b>",
+    "verbose.updated": "📢 Status verbosity changed to <b>{value}</b>.",
+    "verbose.usage": "Usage: <code>/verbose quiet|normal|verbose|log</code>",
     "language.title": "🌐 <b>Select Interface Language</b>\nCurrent mode: <b>{current}</b>",
     "language.btn.auto": "🤖 Auto",
     "language.btn.fa": "🇮🇷 فارسی",
     "language.btn.en": "🇬🇧 English",
     "language.updated": "🌐 Language switched to <b>{value}</b>.",
     "language.usage": "Usage: <code>/language auto|fa|en</code>",
-    # Thinking phases & stop/continue
-    "thinking.initial": "🧠 Thinking…",
+    # Thinking phases & real-stage status
+    "thinking.initial": "📥 Queued for Muse…",
     "thinking.phase.0": "🧠 Thinking",
     "thinking.phase.1": "🔎 Checking",
     "thinking.phase.2": "✍️ Writing",
     "thinking.phase.3": "⚙️ Still working",
-    "thinking.timeout": "⚙️ Still working — I'll send the result as soon as it's ready.",
+    "thinking.timeout": "⚙️ Work is still in progress — I'll send the result when it's ready.",
+    "thinking.timeout.working": "⚙️ Work is still in progress — I'll send the result when ready.",
+    "thinking.timeout.asleep": (
+        "💤 Muse appears asleep — your message stays queued until Muse wakes."
+    ),
+    "thinking.timeout.approval": (
+        "🔐 Still waiting for a pending approval request (remaining: {remaining})."
+    ),
+    "status.stage.queued": "📥 Queued for Muse…",
+    "status.stage.busy_queued": "📥 Previous task is still running — this message is queued.",
+    "status.stage.busy_tip": "💡 Tip: customize status updates anytime with /verbose.",
+    "status.stage.worker_running": "⚙️ Muse is working on your request…",
+    "status.stage.running_tool": "🛠 Running tool: {tool}",
+    "status.stage.waiting_approval": (
+        "🔐 Waiting for your approval on the Allow card (remaining: {remaining})."
+    ),
+    "status.stage.waiting_approval_titled": (
+        "🔐 Waiting for your approval for “{title}” on the Allow card (remaining: {remaining})."
+    ),
+    "status.stage.muse_asleep_queued": (
+        "💤 Muse appears asleep — your message is queued until it wakes."
+    ),
     "thinking.btn.stop": "⏹ Stop",
     "stop.none": "✅ No active task to stop.",
     "stop.active": "⏹ Stopped — task was left unfinished.",
@@ -799,6 +948,20 @@ EN_CATALOG: dict[str, str] = {
         "⚠️ That message contains a secret — please delete it immediately and use the secure form."
     ),
     "voice.locked": "🔒 Voice input is locked — please type instead.",
+    "voice.locked_set": "🔒 Voice input locked.",
+    "voice.unlocked": "🎙 Voice input unlocked (files are downloaded for transcription).",
+    "voice.unlock_failed": (
+        "⚠️ Could not unlock voice input because delivery is not ready ({reason}). "
+        "Voice stays locked."
+    ),
+    "voice.status": "🎙 Voice status: <b>{state}</b>\nDelivery ready: {ready}",
+    "voice.state.locked": "locked 🔒",
+    "voice.state.unlocked": "unlocked 🎙",
+    "voice.ready.yes": "ready ✅",
+    "voice.ready.no": "unavailable ⚠️ ({reason})",
+    "voice.usage": "Usage: <code>/voice status|on|off</code>",
+    "voice.download_failed": "⚠️ Could not download the voice file ({reason}).",
+    "voice.forwarded_unavailable": ("⚠️ Could not fetch this forwarded voice message ({reason})."),
     # Answer actions, suggestions, timer, file fallback, reactions, inline
     "action.regen": "🔄 Again",
     "action.short": "✂️ Shorter",
@@ -819,16 +982,16 @@ EN_CATALOG: dict[str, str] = {
     "inline.rw": "✍️ Rewrite",
     "inline.srch": "🔎 Search",
     # Wake, nudge, callbacks, self-test
-    "wake.notice": "🟢 I'm awake and ready.",
-    "nudge.allow": (
-        "⚙️ Still working — if Muse showed an “Allow” card, please approve it in the Muse app."
-    ),
+    "wake.notice": "🟡 Listener active (Muse state is not yet verified).",
+    "nudge.allow": "⚙️ Work is in progress — no approval card is currently pending.",
     "callback.stale": "This button is no longer active.",
     "selftest.running": "🧪 Running self-test…",
     "selftest.send": "🧪 Send test",
     "selftest.edit": "🧪 Edit test",
     "selftest.broken_html": "<b>broken",
     "selftest.summary": ("🧪 <b>{ratio} passed</b>\n<blockquote expandable>{lines}</blockquote>"),
+    "profile.short.online": "Private Muse — online (verified, global)",
+    "profile.short.offline": "Private Muse — offline/unverified (global)",
     "selftest.btn.rerun": "🔄 Re-run",
 }
 
@@ -851,6 +1014,8 @@ COMMANDS_FA: tuple[tuple[str, str], ...] = (
     ("files", "📁 فایل‌های اخیر"),
     ("history", "🕘 تاریخچه"),
     ("settings", "⚙️ تنظیمات"),
+    ("verbose", "📢 جزئیات وضعیت"),
+    ("voice", "🎙 ورودی صوتی"),
     ("language", "🌐 تغییر زبان"),
     ("topic", "🗂 موضوع تازه"),
     ("export", "📤 خروجی گفت‌وگو"),
@@ -884,6 +1049,8 @@ COMMANDS_EN: tuple[tuple[str, str], ...] = (
     ("files", "📁 Recent files"),
     ("history", "🕘 Recent history"),
     ("settings", "⚙️ Settings"),
+    ("verbose", "📢 Status verbosity"),
+    ("voice", "🎙 Voice input"),
     ("language", "🌐 Switch language"),
     ("topic", "🗂 New topic"),
     ("export", "📤 Export conversation"),

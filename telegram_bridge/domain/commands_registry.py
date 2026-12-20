@@ -9,8 +9,10 @@ from typing import Any
 from telegram_bridge.config import BridgeConfig
 from telegram_bridge.domain.approvals import ApprovalService
 from telegram_bridge.domain.language import LanguageService
+from telegram_bridge.domain.presence import PresenceService
 from telegram_bridge.domain.reminders import ReminderService
 from telegram_bridge.domain.thinking import ThinkingManager
+from telegram_bridge.domain.voice import extract_voice_media, format_forward_origin
 from telegram_bridge.models import InboxItem
 from telegram_bridge.state.metrics import MetricsStore
 from telegram_bridge.state.store import StateStore
@@ -65,6 +67,17 @@ def message_to_item(message: Mapping[str, Any], typ: str | None = None) -> Inbox
     vid = message.get("video")
     if isinstance(vid, Mapping) and vid.get("file_id"):
         item["video"] = {"file_id": str(vid["file_id"])}
+    voice_kind, voice_meta, voice_forwarded = extract_voice_media(message)
+    if voice_kind is not None and voice_meta is not None:
+        if voice_kind == "voice":
+            item["voice"] = voice_meta
+        elif voice_kind == "audio":
+            item["audio"] = voice_meta
+        elif voice_kind == "video_note":
+            item["video_note"] = voice_meta
+        item["voice_media"] = dict(voice_meta)  # type: ignore[typeddict-item]
+        if voice_forwarded:
+            item["forwarded_voice"] = True
     anim = message.get("animation")
     if isinstance(anim, Mapping) and anim.get("file_id"):
         item["animation_file_id"] = anim["file_id"]
@@ -87,11 +100,15 @@ def message_to_item(message: Mapping[str, Any], typ: str | None = None) -> Inbox
                 "file_id": str(rt_doc["file_id"]),
                 "file_name": rt_doc.get("file_name"),
             }
+        _rt_vkind, rt_vmeta, _rt_vfwd = extract_voice_media(reply_to)
+        if rt_vmeta is not None:
+            item["reply_voice"] = rt_vmeta
     quote = message.get("quote")
     if isinstance(quote, Mapping) and quote.get("text"):
         item["quoted_part"] = str(quote.get("text"))
-    if message.get("forward_origin"):
-        item["forwarded_from"] = str(message["forward_origin"])[:200]
+    fwd_origin = format_forward_origin(message)
+    if fwd_origin:
+        item["forwarded_from"] = fwd_origin
     if message.get("media_group_id"):
         item["media_group_id"] = str(message["media_group_id"])
     return item
@@ -114,6 +131,7 @@ class CommandContext:
     send_local: Callable[..., ApiResponse]
     metrics: MetricsStore | None = None
     heartbeat: Any = None
+    presence: PresenceService | None = None
 
 
 CommandFn = Callable[[Mapping[str, Any], int | str, str, str], list[InboxItem]]

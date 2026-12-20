@@ -6,9 +6,12 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from telegram_bridge.config import (
+    STATUS_VERBOSITY_LEVELS,
     TelegramLimits,
     is_rich_env_disabled,
     is_stream_env_disabled,
+    is_voice_env_disabled,
+    normalize_status_verbosity,
 )
 from telegram_bridge.errors import ValidationError
 from telegram_bridge.models import ButtonRows
@@ -87,6 +90,31 @@ def build_heartbeat_buttons(
         rows.append([{"text": t("hb.btn.reset_routine", lang), "data": "hb:reset_routine"}])
     rows.append([{"text": t("panel.btn.back", lang), "data": "panel:main"}])
     return rows
+
+
+def build_verbosity_buttons(
+    current_level: str,
+    lang: str = DEFAULT_LOCALE,
+) -> ButtonRows:
+    """Build the `/verbose` status-verbosity picker (max 2 buttons per row)."""
+    norm = normalize_status_verbosity(current_level)
+
+    def _lbl(level: str) -> str:
+        prefix = "✓ " if norm == level else ""
+        return f"{prefix}{t(f'settings.verbosity.{level}', lang)}"
+
+    levels = STATUS_VERBOSITY_LEVELS
+    return [
+        [
+            {"text": _lbl(levels[0]), "data": f"verb:{levels[0]}"},
+            {"text": _lbl(levels[1]), "data": f"verb:{levels[1]}"},
+        ],
+        [
+            {"text": _lbl(levels[2]), "data": f"verb:{levels[2]}"},
+            {"text": _lbl(levels[3]), "data": f"verb:{levels[3]}"},
+        ],
+        [{"text": t("panel.btn.back", lang), "data": "panel:settings"}],
+    ]
 
 
 def build_language_buttons(
@@ -221,10 +249,28 @@ def build_settings_buttons(
         if is_rich_env_disabled()
         else t("settings.rich", ui_lang, on=_on(settings.get("rich", True)))
     )
+    verb_val = normalize_status_verbosity(settings.get("status_verbosity", "normal"))
+    verb_label = t(f"settings.verbosity.{verb_val}", ui_lang)
+    voice_btn_text = (
+        t("settings.voice_env_locked", ui_lang)
+        if is_voice_env_disabled()
+        else t(
+            "settings.voice",
+            ui_lang,
+            on=_on(not bool(settings.get("voice_lock", True))),
+        )
+    )
 
     return [
         [{"text": t("settings.language", ui_lang, value=lang_label), "data": "set:language"}],
         [{"text": t("settings.length", ui_lang, value=length_label), "data": "set:length"}],
+        [
+            {
+                "text": t("settings.verbosity", ui_lang, value=verb_label),
+                "data": "set:status_verbosity",
+            }
+        ],
+        [{"text": voice_btn_text, "data": "set:voice_lock"}],
         [
             {
                 "text": t("settings.actions", ui_lang, on=_on(settings.get("actions"))),
