@@ -198,18 +198,23 @@ def test_approval_line_priority_appears_and_clears_without_losing_phases(
     )
     transport.clear()
     daemon.thinking.refresh_task_status(owner, 50, now=clock() + 5)
+    ringing = [p for m, p in transport.calls if m == "sendMessage"]
+    assert len(ringing) == 1
+    assert ringing[0]["disable_notification"] is False
+    assert "Restart prod" in ringing[0]["text"]
     with_appr = [p["text"] for m, p in transport.calls if m == "editMessageText"][-1]
     assert "Preparing deployment" in with_appr
     assert "Restart prod" in with_appr
     assert "<b>🔐" in with_appr
 
-    # Resolve approval -> approval line clears while phases stay intact
+    # Resolve approval -> approval line clears, Approved line added, zero extra ringing messages
     daemon.approvals.consume(appr["id"], "once", now=clock() + 10)
     transport.clear()
     daemon.thinking.refresh_task_status(owner, 50, now=clock() + 10)
+    assert not any(m == "sendMessage" for m, _ in transport.calls)
     cleared = [p["text"] for m, p in transport.calls if m == "editMessageText"][-1]
     assert "Preparing deployment" in cleared
-    assert "Restart prod" not in cleared
+    assert "✅ Approved: Restart prod" in cleared
     assert "🔐" not in cleared
 
 
