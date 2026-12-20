@@ -49,6 +49,7 @@ def _make_env(
         cli_mode=False,
     )
     store = StateStore(cfg)
+    store.update_settings({"stream": True})
     transport = FakeTransport()
     daemon = ListenerDaemon(cfg, store=store, transport=transport)
     daemon.thinking = ThinkingManager(cfg, store, transport, clock_fn=clock)

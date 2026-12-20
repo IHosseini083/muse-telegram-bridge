@@ -261,9 +261,9 @@ def test_wake_check_and_poll_once_error_handling(bridge_env: BridgeEnv) -> None:
     os.utime(hb, (old, old))
     assert daemon.wake_check() is False
 
-    # Opt-in wake_notice=True -> notice_due True
+    # Even if wake_notice=True, listener NEVER announces "I'm awake" without verified Muse check.
     bridge_env.store.update_settings({"wake_notice": True})
-    assert daemon.wake_check() is True
+    assert daemon.wake_check() is False
 
     # Simulate 401 and 409 and 429 handling in poll_once
     bridge_env.transport.queue_response(
@@ -290,14 +290,14 @@ def test_wake_check_and_poll_once_error_handling(bridge_env: BridgeEnv) -> None:
     _, delay_429 = daemon.poll_once(notice_due=False)
     assert delay_429 == 7.0
 
-    # Idle wake sends wake notice when no owner updates arrive
+    # Idle wake MUST remain silent (never send unsolicited "I'm awake" / "بیدارم").
     bridge_env.transport.clear()
     bridge_env.transport.queue_response("getUpdates", {"ok": True, "result": []})
     next_due, err_delay = daemon.poll_once(notice_due=True)
     assert next_due is False
     assert err_delay == 0.0
-    assert any(
-        "بیدارم" in str(p.get("text", ""))
+    assert not any(
+        "بیدارم" in str(p.get("text", "")) or "I'm awake" in str(p.get("text", ""))
         for m, p in bridge_env.transport.calls
         if m == "sendMessage"
     )

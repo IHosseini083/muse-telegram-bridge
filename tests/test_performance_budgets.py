@@ -34,7 +34,17 @@ def test_local_commands_send_single_reply_only(bridge_env: BridgeEnv) -> None:
     """Local commands make strictly one sendMessage call (zero extra network overhead)."""
     owner = bridge_env.config.owner_id
     for idx, cmd in enumerate(
-        ("/menu", "/status", "/panel", "/diag", "/doctor", "/heartbeat", "/timezone")
+        (
+            "/menu",
+            "/status",
+            "/panel",
+            "/diag",
+            "/doctor",
+            "/heartbeat",
+            "/timezone",
+            "/verbose",
+            "/voice",
+        )
     ):
         bridge_env.transport.clear()
         out = bridge_env.daemon.router.dispatch(
