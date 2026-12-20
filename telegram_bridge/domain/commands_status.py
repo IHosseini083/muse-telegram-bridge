@@ -24,8 +24,12 @@ from telegram_bridge.logging_utils import scrub_secrets
 from telegram_bridge.models import ButtonRows, InboxItem
 from telegram_bridge.presentation.html_render import html_split, visible_len
 from telegram_bridge.presentation.i18n import (
+    COMMANDS_BY_LOCALE,
+    DEFAULT_LOCALE,
+    SUPPORTED_LOCALES,
     bidi_ltr,
     format_language_mode_label,
+    render_help,
     t,
 )
 from telegram_bridge.presentation.keyboards import (
@@ -72,7 +76,7 @@ class StatusCommands:
     def _cmd_help(
         self, _msg: Mapping[str, Any], chat_id: int | str, _args: str, lang: str
     ) -> list[InboxItem]:
-        self.ctx.send_local(chat_id, t("help.body", lang))
+        self.ctx.send_local(chat_id, render_help(lang))
         return []
 
     def _cmd_panel(
@@ -415,6 +419,38 @@ class StatusCommands:
             last_error=bidi_ltr(html.escape(last_err)),
         )
 
+    def _check_telegram_commands(self) -> tuple[bool, str]:
+        """Verify live Telegram `getMyCommands` matches `COMMANDS_BY_LOCALE` per locale."""
+        targets: list[tuple[str, dict[str, Any], tuple[tuple[str, str], ...]]] = [
+            *((loc, {"language_code": loc}, COMMANDS_BY_LOCALE[loc]) for loc in SUPPORTED_LOCALES),
+            ("default", {}, COMMANDS_BY_LOCALE[DEFAULT_LOCALE]),
+        ]
+        all_ok = True
+        parts: list[str] = []
+        for label, payload, expected_cmds in targets:
+            expected_names = {name for name, _ in expected_cmds}
+            expected_count = len(expected_cmds)
+            try:
+                res = self.ctx.transport.call("getMyCommands", payload, no_log=True)
+            except Exception:
+                all_ok = False
+                parts.append(f"{label}=err")
+                continue
+            live_list = res.get("result")
+            if res.get("ok") and isinstance(live_list, list):
+                live_names = {
+                    str(item.get("command") or "")
+                    for item in live_list
+                    if isinstance(item, Mapping)
+                }
+                if len(live_list) != expected_count or live_names != expected_names:
+                    all_ok = False
+                parts.append(f"{label}={len(live_list)}/{expected_count}")
+            else:
+                all_ok = False
+                parts.append(f"{label}=err")
+        return all_ok, ", ".join(parts)
+
     def doctor_checks(self) -> list[tuple[bool, str, str]]:
         """Run non-invasive local health checks (zero Telegram test spam, zero worker wake)."""
         lang = self.ctx.language.resolve()
@@ -503,6 +539,15 @@ class StatusCommands:
                 probe_ok,
                 t("doctor.chk.probe", lang, probe_state=t(f"probe.state.{probe_state}", lang)),
                 t("doctor.fix.probe", lang),
+            )
+        )
+
+        cmds_ok, cmds_counts = self._check_telegram_commands()
+        checks.append(
+            (
+                cmds_ok,
+                t("doctor.chk.commands", lang, counts=bidi_ltr(html.escape(cmds_counts))),
+                t("doctor.fix.commands", lang),
             )
         )
         return checks

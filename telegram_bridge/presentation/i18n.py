@@ -6,7 +6,9 @@ gateway, or daemon modules. Missing keys fall back to Persian (`fa`) and log onc
 
 from __future__ import annotations
 
+import html
 import logging
+from dataclasses import dataclass
 from typing import Any, Literal
 
 from telegram_bridge.logging_utils import get_logger, log_event
@@ -79,18 +81,12 @@ FA_CATALOG: dict[str, str] = {
     "menu.btn.status": "📡 وضعیت",
     "menu.btn.diag": "🩺 عیب‌یابی",
     "menu.btn.help": "❓ راهنما",
-    "help.body": (
-        "<b>راهنما</b>\n"
-        "پیام بفرست تا Muse با همه ابزارهایش جوابت را بدهد.\n\n"
-        f"{LRI}/menu{PDI} منو · {LRI}/new{PDI} گفت‌وگوی تازه · "
-        f"{LRI}/image /video /code /search{PDI} حالت‌های ویژه\n"
-        f"{LRI}/later 10m{PDI} متن — یادآوری · {LRI}/reminders{PDI} یادآوری‌ها · "
-        f"{LRI}/settings{PDI} تنظیمات · {LRI}/language{PDI} زبان\n"
-        f"{LRI}/files{PDI} فایل‌های اخیر · {LRI}/saved{PDI} ذخیره‌شده‌ها · "
-        f"{LRI}/find{PDI} متن — جستجو در تاریخچه\n"
-        f"{LRI}/export{PDI} خروجی HTML · {LRI}/diag{PDI} عیب‌یابی · "
-        f"{LRI}/test{PDI} خودآزمایی · {LRI}/cancel{PDI} توقف"
-    ),
+    "help.header": "<b>راهنما</b>\nپیام بفرست تا Muse با همه ابزارهایش جوابت را بدهد.",
+    "help.group.conversation": "💬 <b>گفت‌وگو و یادآوری</b>",
+    "help.group.modes": "✨ <b>حالت‌های ویژه</b>",
+    "help.group.files_history": "📁 <b>فایل‌ها و تاریخچه</b>",
+    "help.group.settings": "⚙️ <b>تنظیمات</b>",
+    "help.group.diagnostics": "🩺 <b>وضعیت و عیب‌یابی</b>",
     "cmd.unknown": f"دستور ناشناخته است. {LRI}/help{PDI} را بزن.",
     "cmd.new.done": "🆕 گفت‌وگوی تازه شروع شد.",
     "cmd.new.done_topic": "🆕 گفت‌وگوی تازه در موضوع «{name}» شروع شد.",
@@ -213,6 +209,10 @@ FA_CATALOG: dict[str, str] = {
     "doctor.chk.probe": "زمان‌بندی پایش ضربان ({probe_state})",
     "doctor.fix.probe": (
         f"برای بیداری خودکار، کران زمان‌بندی‌شده {LRI}heartbeat-probe.sh{PDI} را فعال کن."
+    ),
+    "doctor.chk.commands": "منوی دستورات تلگرام ({counts})",
+    "doctor.fix.commands": (
+        f"با {LRI}bin/tg.py set-profile{PDI} یا ری‌استارت شنونده، منوی دستورات را به‌روزرسانی کن."
     ),
     "doctor.summary": (
         "📊 <b>خلاصه وضعیت و آمار واقعی</b>\n"
@@ -543,15 +543,12 @@ EN_CATALOG: dict[str, str] = {
     "menu.btn.status": "📡 Status",
     "menu.btn.diag": "🩺 Diagnostics",
     "menu.btn.help": "❓ Help",
-    "help.body": (
-        "<b>Help</b>\n"
-        "Send any message and Muse will answer with all its tools.\n\n"
-        "/menu Menu · /new Fresh chat · /image /video /code /search Special modes\n"
-        "/later 10m text — Reminder · /reminders Reminders\n"
-        "/settings Settings · /language Language\n"
-        "/files Recent files · /saved Bookmarks · /find text — Search history\n"
-        "/export HTML export · /diag Diagnostics · /test Self-test · /cancel Stop"
-    ),
+    "help.header": "<b>Help</b>\nSend any message and Muse will answer with all its tools.",
+    "help.group.conversation": "💬 <b>Conversation &amp; Reminders</b>",
+    "help.group.modes": "✨ <b>Modes</b>",
+    "help.group.files_history": "📁 <b>Files &amp; History</b>",
+    "help.group.settings": "⚙️ <b>Settings</b>",
+    "help.group.diagnostics": "🩺 <b>Status &amp; Diagnostics</b>",
     "cmd.unknown": "Unknown command. Send /help to see available commands.",
     "cmd.new.done": "🆕 Started a new conversation.",
     "cmd.new.done_topic": "🆕 Started a new conversation in topic “{name}”.",
@@ -674,6 +671,10 @@ EN_CATALOG: dict[str, str] = {
     "doctor.chk.probe": "Heartbeat probe schedule ({probe_state})",
     "doctor.fix.probe": (
         "Schedule hooks/heartbeat-probe.sh in Muse cron so wake probing actually runs."
+    ),
+    "doctor.chk.commands": "Telegram command menu ({counts})",
+    "doctor.fix.commands": (
+        "Run bin/tg.py set-profile or restart the listener to refresh setMyCommands."
     ),
     "doctor.summary": (
         "📊 <b>Presence &amp; Telemetry Summary</b>\n"
@@ -1000,75 +1001,272 @@ CATALOGS: dict[Locale, dict[str, str]] = {
     "en": EN_CATALOG,
 }
 
-COMMANDS_FA: tuple[tuple[str, str], ...] = (
-    ("menu", "📋 منوی اصلی"),
-    ("help", "❓ راهنما"),
-    ("status", "📡 وضعیت پل"),
-    ("new", "🆕 گفت‌وگوی تازه"),
-    ("image", "🎨 ساخت عکس"),
-    ("video", "🎬 ساخت ویدیو"),
-    ("code", "💻 کدنویسی"),
-    ("search", "🔎 جستجو"),
-    ("cancel", "⏹ توقف کار جاری"),
-    ("retry", "🔄 تلاش دوباره"),
-    ("files", "📁 فایل‌های اخیر"),
-    ("history", "🕘 تاریخچه"),
-    ("settings", "⚙️ تنظیمات"),
-    ("verbose", "📢 جزئیات وضعیت"),
-    ("voice", "🎙 ورودی صوتی"),
-    ("language", "🌐 تغییر زبان"),
-    ("topic", "🗂 موضوع تازه"),
-    ("export", "📤 خروجی گفت‌وگو"),
-    ("find", "🔍 جستجو در تاریخچه"),
-    ("saved", "⭐ ذخیره‌شده‌ها"),
-    ("prompts", "📝 قالب‌های آماده"),
-    ("undo", "↩️ حذف آخرین پاسخ"),
-    ("later", "⏰ یادآوری"),
-    ("reminders", "⏰ یادآوری‌ها"),
-    ("summary", "📝 خلاصه"),
-    ("panel", "🎛 پنل وضعیت"),
-    ("diag", "🩺 عیب‌یابی"),
-    ("doctor", "🩺 بررسی سلامت"),
-    ("heartbeat", "💓 وضعیت ضربان"),
-    ("awake", "🔋 اجاره بیداری"),
-    ("timezone", "🕒 منطقه زمانی"),
-    ("test", "🧪 خودآزمایی"),
+CommandGroup = Literal["conversation", "modes", "files_history", "settings", "diagnostics"]
+COMMAND_GROUPS: tuple[CommandGroup, ...] = (
+    "conversation",
+    "modes",
+    "files_history",
+    "settings",
+    "diagnostics",
 )
 
-COMMANDS_EN: tuple[tuple[str, str], ...] = (
-    ("menu", "📋 Main menu"),
-    ("help", "❓ Help"),
-    ("status", "📡 Bridge status"),
-    ("new", "🆕 New conversation"),
-    ("image", "🎨 Generate image"),
-    ("video", "🎬 Generate video"),
-    ("code", "💻 Coding mode"),
-    ("search", "🔎 Web search"),
-    ("cancel", "⏹ Stop active task"),
-    ("retry", "🔄 Retry last request"),
-    ("files", "📁 Recent files"),
-    ("history", "🕘 Recent history"),
-    ("settings", "⚙️ Settings"),
-    ("verbose", "📢 Status verbosity"),
-    ("voice", "🎙 Voice input"),
-    ("language", "🌐 Switch language"),
-    ("topic", "🗂 New topic"),
-    ("export", "📤 Export conversation"),
-    ("find", "🔍 Search history"),
-    ("saved", "⭐ Saved bookmarks"),
-    ("prompts", "📝 Prompt templates"),
-    ("undo", "↩️ Undo last reply"),
-    ("later", "⏰ Set reminder"),
-    ("reminders", "⏰ List reminders"),
-    ("summary", "📝 Summary"),
-    ("panel", "🎛 Status panel"),
-    ("diag", "🩺 Diagnostics"),
-    ("doctor", "🩺 Health check"),
-    ("heartbeat", "💓 Heartbeat status"),
-    ("awake", "🔋 Awake lease"),
-    ("timezone", "🕒 Owner timezone"),
-    ("test", "🧪 Self-test"),
+
+@dataclass(frozen=True, slots=True)
+class CommandMeta:
+    """Single canonical command entry driving both Telegram menu and `/help`."""
+
+    name: str
+    group: CommandGroup
+    desc_fa: str
+    desc_en: str
+    args_fa: str = ""
+    args_en: str = ""
+    aliases: tuple[str, ...] = ()
+
+    def description(self, lang: Locale) -> str:
+        return self.desc_fa if lang == "fa" else self.desc_en
+
+    def args_hint(self, lang: Locale) -> str:
+        return self.args_fa if lang == "fa" else self.args_en
+
+
+COMMAND_CATALOG: tuple[CommandMeta, ...] = (
+    # conversation (9)
+    CommandMeta(
+        name="menu",
+        group="conversation",
+        desc_fa="📋 منوی اصلی",
+        desc_en="📋 Main menu",
+        aliases=("start",),
+    ),
+    CommandMeta(name="help", group="conversation", desc_fa="❓ راهنما", desc_en="❓ Help"),
+    CommandMeta(
+        name="new",
+        group="conversation",
+        desc_fa="🆕 گفت‌وگوی تازه",
+        desc_en="🆕 New conversation",
+    ),
+    CommandMeta(
+        name="topic",
+        group="conversation",
+        desc_fa="🗂 موضوع تازه",
+        desc_en="🗂 New topic",
+        args_fa="[نام]",
+        args_en="[name]",
+    ),
+    CommandMeta(
+        name="retry",
+        group="conversation",
+        desc_fa="🔄 تلاش دوباره",
+        desc_en="🔄 Retry last request",
+    ),
+    CommandMeta(
+        name="undo",
+        group="conversation",
+        desc_fa="↩️ حذف آخرین پاسخ",
+        desc_en="↩️ Undo last reply",
+    ),
+    CommandMeta(
+        name="cancel",
+        group="conversation",
+        desc_fa="⏹ توقف کار جاری",
+        desc_en="⏹ Stop active task",
+    ),
+    CommandMeta(
+        name="later",
+        group="conversation",
+        desc_fa="⏰ یادآوری",
+        desc_en="⏰ Set reminder",
+        args_fa="10m متن",
+        args_en="10m text",
+        aliases=("remind",),
+    ),
+    CommandMeta(
+        name="reminders",
+        group="conversation",
+        desc_fa="⏰ یادآوری‌ها",
+        desc_en="⏰ List reminders",
+    ),
+    # modes (5)
+    CommandMeta(
+        name="image",
+        group="modes",
+        desc_fa="🎨 ساخت عکس",
+        desc_en="🎨 Generate image",
+        args_fa="[متن]",
+        args_en="[prompt]",
+    ),
+    CommandMeta(
+        name="video",
+        group="modes",
+        desc_fa="🎬 ساخت ویدیو",
+        desc_en="🎬 Generate video",
+        args_fa="[متن]",
+        args_en="[prompt]",
+    ),
+    CommandMeta(
+        name="code",
+        group="modes",
+        desc_fa="💻 کدنویسی",
+        desc_en="💻 Coding mode",
+        args_fa="[متن]",
+        args_en="[prompt]",
+    ),
+    CommandMeta(
+        name="search",
+        group="modes",
+        desc_fa="🔎 جستجو",
+        desc_en="🔎 Web search",
+        args_fa="[متن]",
+        args_en="[query]",
+    ),
+    CommandMeta(
+        name="summary",
+        group="modes",
+        desc_fa="📝 خلاصه",
+        desc_en="📝 Summary",
+        args_fa="[متن]",
+        args_en="[text]",
+        aliases=("recap",),
+    ),
+    # files_history (7)
+    CommandMeta(
+        name="files",
+        group="files_history",
+        desc_fa="📁 فایل‌های اخیر",
+        desc_en="📁 Recent files",
+    ),
+    CommandMeta(
+        name="history",
+        group="files_history",
+        desc_fa="🕘 تاریخچه",
+        desc_en="🕘 Recent history",
+    ),
+    CommandMeta(
+        name="find",
+        group="files_history",
+        desc_fa="🔍 جستجو در تاریخچه",
+        desc_en="🔍 Search history",
+        args_fa="متن",
+        args_en="text",
+    ),
+    CommandMeta(
+        name="export",
+        group="files_history",
+        desc_fa="📤 خروجی گفت‌وگو",
+        desc_en="📤 Export conversation",
+    ),
+    CommandMeta(
+        name="saved",
+        group="files_history",
+        desc_fa="⭐ ذخیره‌شده‌ها",
+        desc_en="⭐ Saved bookmarks",
+        aliases=("bookmark",),
+    ),
+    CommandMeta(
+        name="prompts",
+        group="files_history",
+        desc_fa="📝 قالب‌های آماده",
+        desc_en="📝 Prompt templates",
+    ),
+    CommandMeta(
+        name="save",
+        group="files_history",
+        desc_fa="💾 ذخیره قالب",
+        desc_en="💾 Save prompt template",
+        args_fa="نام | متن",
+        args_en="name | text",
+    ),
+    # settings (5)
+    CommandMeta(
+        name="settings",
+        group="settings",
+        desc_fa="⚙️ تنظیمات",
+        desc_en="⚙️ Settings",
+    ),
+    CommandMeta(
+        name="language",
+        group="settings",
+        desc_fa="🌐 تغییر زبان",
+        desc_en="🌐 Switch language",
+        args_fa="auto|fa|en",
+        args_en="auto|fa|en",
+    ),
+    CommandMeta(
+        name="verbose",
+        group="settings",
+        desc_fa="📢 جزئیات وضعیت",
+        desc_en="📢 Status verbosity",
+        args_fa="quiet|normal|verbose|log",
+        args_en="quiet|normal|verbose|log",
+    ),
+    CommandMeta(
+        name="voice",
+        group="settings",
+        desc_fa="🎙 ورودی صوتی",
+        desc_en="🎙 Voice input",
+        args_fa="on|off",
+        args_en="on|off",
+    ),
+    CommandMeta(
+        name="timezone",
+        group="settings",
+        desc_fa="🕒 منطقه زمانی",
+        desc_en="🕒 Owner timezone",
+        args_fa="Asia/Tehran",
+        args_en="Asia/Tehran",
+    ),
+    # diagnostics (7)
+    CommandMeta(
+        name="status",
+        group="diagnostics",
+        desc_fa="📡 وضعیت پل",
+        desc_en="📡 Bridge status",
+    ),
+    CommandMeta(
+        name="panel",
+        group="diagnostics",
+        desc_fa="🎛 پنل وضعیت",
+        desc_en="🎛 Status panel",
+    ),
+    CommandMeta(
+        name="diag",
+        group="diagnostics",
+        desc_fa="🩺 عیب‌یابی",
+        desc_en="🩺 Diagnostics",
+    ),
+    CommandMeta(
+        name="doctor",
+        group="diagnostics",
+        desc_fa="🩺 بررسی سلامت",
+        desc_en="🩺 Health check",
+    ),
+    CommandMeta(
+        name="heartbeat",
+        group="diagnostics",
+        desc_fa="💓 وضعیت ضربان",
+        desc_en="💓 Heartbeat status",
+        args_fa="[on|off]",
+        args_en="[on|off]",
+    ),
+    CommandMeta(
+        name="awake",
+        group="diagnostics",
+        desc_fa="🔋 اجاره بیداری",
+        desc_en="🔋 Awake lease",
+        args_fa="[2h|off]",
+        args_en="[2h|off]",
+    ),
+    CommandMeta(
+        name="test",
+        group="diagnostics",
+        desc_fa="🧪 خودآزمایی",
+        desc_en="🧪 Self-test",
+    ),
 )
+
+COMMANDS_FA: tuple[tuple[str, str], ...] = tuple((c.name, c.desc_fa) for c in COMMAND_CATALOG)
+COMMANDS_EN: tuple[tuple[str, str], ...] = tuple((c.name, c.desc_en) for c in COMMAND_CATALOG)
 
 COMMANDS_BY_LOCALE: dict[Locale, tuple[tuple[str, str], ...]] = {
     "fa": COMMANDS_FA,
@@ -1112,6 +1310,41 @@ def t(key: str, lang: str = DEFAULT_LOCALE, **kwargs: Any) -> str:
         return template.format(**kwargs)
     except (KeyError, ValueError, IndexError):
         return template
+
+
+def render_help(lang: str = DEFAULT_LOCALE) -> str:
+    """Render grouped localized `/help` HTML directly from `COMMAND_CATALOG`."""
+    locale = normalize_locale(lang)
+    sections: list[str] = [t("help.header", locale)]
+    for group in COMMAND_GROUPS:
+        lines: list[str] = [t(f"help.group.{group}", locale)]
+        for cmd in COMMAND_CATALOG:
+            if cmd.group != group:
+                continue
+            desc = html.escape(cmd.description(locale))
+            args = cmd.args_hint(locale)
+            if locale == "fa":
+                head = bidi_ltr(f"/{cmd.name}")
+                if args:
+                    escaped_args = html.escape(args)
+                    arg_part = (
+                        f" <code>{bidi_ltr(escaped_args)}</code>"
+                        if args.isascii()
+                        else f" <code>{escaped_args}</code>"
+                    )
+                else:
+                    arg_part = ""
+            else:
+                head = f"/{cmd.name}"
+                arg_part = f" <code>{html.escape(args)}</code>" if args else ""
+            lines.append(f"{head}{arg_part} — {desc}")
+        sections.append("\n".join(lines))
+    return "\n\n".join(sections)
+
+
+# Derive backward-compatible help.body catalog entries directly from COMMAND_CATALOG.
+FA_CATALOG["help.body"] = render_help("fa")
+EN_CATALOG["help.body"] = render_help("en")
 
 
 def thinking_phases(lang: str = DEFAULT_LOCALE) -> tuple[tuple[int, str], ...]:

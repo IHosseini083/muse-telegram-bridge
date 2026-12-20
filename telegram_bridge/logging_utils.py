@@ -70,6 +70,8 @@ EVENT_TAXONOMY: frozenset[str] = frozenset(
         "rich_capability_latched_off",
         "approval_expired",
         "startup_reconciled",
+        "profile_synced",
+        "profile_sync_failed",
     }
 )
 

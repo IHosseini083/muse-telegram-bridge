@@ -20,6 +20,7 @@ from telegram_bridge.presentation.i18n import (
     format_language_mode_label,
     normalize_language_mode,
     normalize_locale,
+    render_help,
     t,
 )
 
@@ -139,7 +140,7 @@ def build_language_buttons(
 
 # Backward-compatible Persian defaults for callers importing constants directly.
 MENU_BUTTONS: ButtonRows = build_menu_buttons(DEFAULT_LOCALE)
-HELP_FA: str = t("help.body", DEFAULT_LOCALE)
+HELP_FA: str = render_help(DEFAULT_LOCALE)
 
 
 def build_keyboard(
