@@ -376,6 +376,7 @@ class BridgeConfig:
     timezone: str = DEFAULT_TIMEZONE
     api_host: str = DEFAULT_API_HOST
     credential_id: str = DEFAULT_CREDENTIAL_ID
+    muse_app_url: str = ""
     state_dir: Path = field(default_factory=lambda: Path(os.path.expanduser(DEFAULT_STATE_DIR)))
     sync_bg: bool = False
     cli_mode: bool = False
@@ -513,6 +514,9 @@ class BridgeConfig:
         credential_id = (
             os.environ.get("TG_CRED") or str(local.get("credential_id") or DEFAULT_CREDENTIAL_ID)
         ).strip()
+        muse_app_url = (
+            os.environ.get("TG_MUSE_APP_URL") or str(local.get("muse_app_url") or "")
+        ).strip()
         sync_bg = os.environ.get("TG_SYNC_BG", "") == "1"
         return cls(
             owner_id=owner_id,
@@ -521,6 +525,7 @@ class BridgeConfig:
             timezone=timezone,
             api_host=api_host,
             credential_id=credential_id,
+            muse_app_url=muse_app_url,
             state_dir=Path(os.path.expanduser(final_state_raw)),
             sync_bg=sync_bg,
             cli_mode=cli_mode,

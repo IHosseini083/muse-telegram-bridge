@@ -484,6 +484,22 @@ FA_CATALOG: dict[str, str] = {
     "approval.btn.session": "✅ این نشست",
     "approval.btn.deny": "❌ رد",
     "approval.expired": "این درخواست تأیید منقضی شده.",
+    "approval.notify.with_reason": (
+        "🔐 <b>نیاز به تأیید در اپ Muse: {site}</b>\n"
+        "دلیل: {reason}\n"
+        "برای تأیید یا رد، اپ Muse را باز کن — این کارت از داخل تلگرام قابل تأیید نیست."
+    ),
+    "approval.notify.simple": (
+        "🔐 <b>نیاز به تأیید در اپ Muse: {site}</b>\n"
+        "برای تأیید یا رد، اپ Muse را باز کن — این کارت از داخل تلگرام قابل تأیید نیست."
+    ),
+    "approval.notify.btn_open_app": "📲 باز کردن اپ Muse",
+    "status.stage.waiting_approval_muse": (
+        "🔐 منتظر تأیید در اپ Muse برای «{site}» (باقی‌مانده: {remaining})"
+    ),
+    "status.approval.approved": "تأیید شد: {site}",
+    "status.approval.denied": "رد شد: {site}",
+    "status.approval.expired": "درخواست «{site}» بدون پاسخ منقضی شد",
     # Secure link, secret guard, voice lock
     "secure_link.body": (
         "🔐 برای اتصال <b>{service}</b> روی دکمه زیر بزن و اطلاعات را فقط در فرم امن وارد کن. "
@@ -961,6 +977,22 @@ EN_CATALOG: dict[str, str] = {
     "approval.btn.session": "✅ This session",
     "approval.btn.deny": "❌ Deny",
     "approval.expired": "This approval request has expired.",
+    "approval.notify.with_reason": (
+        "🔐 <b>Approval needed in the Muse app: {site}</b>\n"
+        "Why: {reason}\n"
+        "Open the Muse app to approve or deny — this card cannot be approved inside Telegram."
+    ),
+    "approval.notify.simple": (
+        "🔐 <b>Approval needed in the Muse app: {site}</b>\n"
+        "Open the Muse app to approve or deny — this card cannot be approved inside Telegram."
+    ),
+    "approval.notify.btn_open_app": "📲 Open Muse app",
+    "status.stage.waiting_approval_muse": (
+        "🔐 Waiting for Allow confirmation in the Muse app for “{site}” ({remaining} remaining)"
+    ),
+    "status.approval.approved": "Approved: {site}",
+    "status.approval.denied": "Denied: {site}",
+    "status.approval.expired": "Request for “{site}” expired unanswered",
     # Secure link, secret guard, voice lock
     "secure_link.body": (
         "🔐 To connect <b>{service}</b>, tap the button below and enter credentials ONLY in the "

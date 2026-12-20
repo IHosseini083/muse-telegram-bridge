@@ -84,11 +84,15 @@ def build_arg_parser(default_owner_id: int) -> argparse.ArgumentParser:
     e.add_argument("--task")
 
     ph = sub.add_parser("phase")
-    ph.add_argument("--text", required=True)
+    ph.add_argument("--text", default="")
     ph.add_argument("--tool")
     ph.add_argument("--progress", type=int)
     ph.add_argument("--task")
     ph.add_argument("--chat", default=str(default_owner_id))
+    ph.add_argument("--waiting-approval", action="store_true")
+    ph.add_argument("--site")
+    ph.add_argument("--reason")
+    ph.add_argument("--ttl", type=int)
 
     mp = sub.add_parser("muse-ping")
     mp.add_argument("--source", default="worker")
@@ -320,12 +324,22 @@ def dispatch_cli(gateway: TelegramGateway, args: argparse.Namespace) -> ApiRespo
         )
 
     if cmd == "phase":
+        waiting_appr = bool(getattr(args, "waiting_approval", False))
+        if not args.text and not getattr(args, "tool", None) and not waiting_appr:
+            return {
+                "ok": False,
+                "description": "phase requires --text, --tool, or --waiting-approval",
+            }
         gateway.thinking.update_phase(
             args.chat,
             args.task,
             args.text,
             progress=args.progress,
             tool=getattr(args, "tool", None),
+            waiting_approval=waiting_appr,
+            approval_site=getattr(args, "site", None),
+            approval_reason=getattr(args, "reason", None),
+            approval_ttl=getattr(args, "ttl", None),
         )
         return {"ok": True}
 

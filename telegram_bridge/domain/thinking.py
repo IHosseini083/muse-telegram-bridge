@@ -17,6 +17,7 @@ import html
 import logging
 import re
 import time
+import uuid
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
@@ -31,8 +32,9 @@ from telegram_bridge.config import (
 )
 from telegram_bridge.domain.approvals import ApprovalService
 from telegram_bridge.domain.presence import PresenceService
+from telegram_bridge.domain.security import validate_https_url
 from telegram_bridge.domain.streaming import DraftStreamer, derive_draft_id
-from telegram_bridge.errors import ErrorClass, classify_api_error
+from telegram_bridge.errors import ErrorClass, SecurityError, classify_api_error
 from telegram_bridge.logging_utils import get_logger, log_event, scrub_secrets
 from telegram_bridge.presentation.i18n import bidi_ltr, t, thinking_phases
 from telegram_bridge.presentation.keyboards import build_keyboard
@@ -255,19 +257,197 @@ class ThinkingManager:
             p.get("kind") == "specific" for p in phases
         )
 
+    def has_active_approval(
+        self,
+        chat_id: int | str,
+        task_id: int | str | None,
+        *,
+        now: float | None = None,
+    ) -> bool:
+        """Return True if an unexpired approval exists in approvals.json or worker state."""
+        current_ts = float(now) if now is not None else self._clock()
+        if self.approvals.get_pending_for(chat_id, task_id, now=current_ts) is not None:
+            return True
+        if task_id is None:
+            return False
+        rec = self.store.read_dict(self.store.paths.thinking).get(task_key(chat_id, task_id))
+        if not isinstance(rec, dict):
+            return False
+        active = rec.get("active_approval")
+        return isinstance(active, dict) and float(active.get("expires") or 0.0) > current_ts
+
+    def _send_approval_notification(
+        self,
+        chat_id: int | str,
+        *,
+        site: str,
+        reason: str,
+        ui_lang: str,
+        reply_to: int | str | None = None,
+        thread_id: int | None = None,
+        approval_id: str = "",
+    ) -> bool:
+        """Send one ringing Telegram alert pointing the owner to the Muse app."""
+        clean_site = sanitize_status_detail(site, max_len=64) or "Muse"
+        clean_reason = sanitize_status_detail(reason, max_len=120)
+        site_disp = (
+            bidi_ltr(html.escape(clean_site))
+            if ui_lang == "fa" and clean_site.isascii()
+            else html.escape(clean_site)
+        )
+        if clean_reason:
+            text = t(
+                "approval.notify.with_reason",
+                ui_lang,
+                site=site_disp,
+                reason=html.escape(clean_reason),
+            )
+        else:
+            text = t("approval.notify.simple", ui_lang, site=site_disp)
+
+        payload: dict[str, Any] = {
+            "chat_id": chat_id,
+            "text": text,
+            "parse_mode": "HTML",
+            "disable_notification": False,
+        }
+        if isinstance(thread_id, int) and thread_id > 0:
+            payload["message_thread_id"] = thread_id
+        if reply_to is not None:
+            with suppress(TypeError, ValueError):
+                payload["reply_parameters"] = {
+                    "message_id": int(reply_to),
+                    "allow_sending_without_reply": True,
+                }
+        has_deep_link = False
+        raw_url = (self.config.muse_app_url or "").strip()
+        if raw_url:
+            try:
+                safe_url = validate_https_url(raw_url)
+            except SecurityError:
+                safe_url = ""
+            if safe_url:
+                payload["reply_markup"] = build_keyboard(
+                    [[{"text": t("approval.notify.btn_open_app", ui_lang), "url": safe_url}]],
+                    limits=self.config.limits,
+                )
+                has_deep_link = True
+
+        res = self.transport.call("sendMessage", payload, no_log=True)
+        log_event(
+            _LOGGER,
+            logging.INFO,
+            "approval_notified",
+            approval_id=approval_id or None,
+            chat_id=chat_id,
+            has_reason=bool(clean_reason),
+            has_deep_link=has_deep_link,
+            ok=bool(res.get("ok")),
+        )
+        return bool(res.get("ok"))
+
     def _approval_info(self, key: str, rec: Mapping[str, Any], now: float) -> dict[str, Any] | None:
         chat_id = rec.get("chat_id", self.config.owner_id)
         src = key.split(":")[-1]
         pending_appr = self.approvals.get_pending_for(chat_id, src, now=now)
-        if pending_appr is None:
-            return None
-        rem_s = max(0.0, float(pending_appr.get("expires") or now) - now)
-        title = sanitize_status_detail(str(pending_appr.get("title") or ""), max_len=48)
-        return {
-            "title": title,
-            "remaining": _format_remaining(rem_s),
-            "remaining_s": rem_s,
-        }
+        if pending_appr is not None:
+            expires = float(pending_appr.get("expires") or now)
+            rem_s = max(0.0, expires - now)
+            title = sanitize_status_detail(str(pending_appr.get("title") or ""), max_len=64)
+            details = sanitize_status_detail(str(pending_appr.get("details") or ""), max_len=120)
+            return {
+                "id": str(pending_appr.get("id") or ""),
+                "title": title,
+                "site": title or "Muse",
+                "reason": details,
+                "remaining": _format_remaining(rem_s),
+                "remaining_s": rem_s,
+                "expires": expires,
+                "source": "approvals_json",
+                "needs_notify": not bool(pending_appr.get("notified"))
+                and not isinstance(pending_appr.get("card_message_id"), int),
+            }
+
+        active = rec.get("active_approval")
+        if isinstance(active, Mapping):
+            expires = float(active.get("expires") or 0.0)
+            if expires > now:
+                rem_s = max(0.0, expires - now)
+                site = sanitize_status_detail(str(active.get("site") or ""), max_len=64) or "Muse"
+                reason = sanitize_status_detail(str(active.get("reason") or ""), max_len=120)
+                return {
+                    "id": str(active.get("id") or ""),
+                    "title": site,
+                    "site": site,
+                    "reason": reason,
+                    "remaining": _format_remaining(rem_s),
+                    "remaining_s": rem_s,
+                    "expires": expires,
+                    "source": "worker",
+                    "needs_notify": not bool(active.get("notified")),
+                }
+        return None
+
+    def _maybe_notify_approval(
+        self,
+        key: str,
+        rec: Mapping[str, Any],
+        approval_info: Mapping[str, Any] | None,
+        ui_lang: str,
+        now: float,
+    ) -> bool:
+        """Fire a single ringing notification if `approval_info` has not yet been notified."""
+        if approval_info is None or not approval_info.get("needs_notify"):
+            return False
+        source = str(approval_info.get("source") or "")
+        aid = str(approval_info.get("id") or "")
+        should_send = False
+        if source == "approvals_json" and aid:
+            should_send = self.approvals.mark_notified(aid, now=now)
+        elif source == "worker":
+            flipped = [False]
+
+            def _mark(cur: dict[str, Any]) -> dict[str, Any]:
+                existing = cur.get(key)
+                if not isinstance(existing, dict):
+                    return cur
+                active = existing.get("active_approval")
+                if not isinstance(active, dict):
+                    return cur
+                if str(active.get("id") or "") != aid:
+                    return cur
+                if active.get("notified"):
+                    return cur
+                if float(active.get("expires") or 0.0) <= now:
+                    return cur
+                flipped[0] = True
+                return {
+                    **cur,
+                    key: {
+                        **existing,
+                        "active_approval": {**active, "notified": True, "notified_at": now},
+                    },
+                }
+
+            self.store.update_dict(self.store.paths.thinking, _mark)
+            should_send = flipped[0]
+
+        if not should_send:
+            return False
+        chat_id = rec.get("chat_id", self.config.owner_id)
+        src_mid = key.split(":")[-1]
+        reply_to: int | str | None = int(src_mid) if src_mid.isdigit() else None
+        raw_thread = rec.get("thread_id")
+        thread_id = int(raw_thread) if isinstance(raw_thread, int) else None
+        return self._send_approval_notification(
+            chat_id,
+            site=str(approval_info.get("site") or approval_info.get("title") or "Muse"),
+            reason=str(approval_info.get("reason") or ""),
+            ui_lang=ui_lang,
+            reply_to=reply_to,
+            thread_id=thread_id,
+            approval_id=aid,
+        )
 
     def _sync_phases_for_tick(
         self,
@@ -276,7 +456,7 @@ class ThinkingManager:
         ui_lang: str,
         now: float,
     ) -> tuple[list[dict[str, Any]], str, dict[str, Any] | None, bool, bool]:
-        """Advance queued/generic phase entries without ever overwriting specific phases.
+        """Advance queued/generic/approval phase entries without overwriting specific phases.
 
         Returns `(phases, stage, approval_info, has_specific, changed)`.
         """
@@ -290,7 +470,65 @@ class ThinkingManager:
         approval_info = self._approval_info(key, rec, now)
         changed = False
 
-        if not has_specific:
+        # Fire single ringing notification on genuinely pending approval (even if quiet/log).
+        if approval_info is not None:
+            self._maybe_notify_approval(key, rec, approval_info, ui_lang, now)
+            tracked = rec.get("tracked_approval")
+            new_tracked = {
+                "id": approval_info["id"],
+                "site": approval_info["site"],
+                "expires": approval_info["expires"],
+                "source": approval_info["source"],
+            }
+            if not isinstance(tracked, dict) or tracked.get("id") != new_tracked["id"]:
+                self._set_tracked_approval(key, new_tracked)
+        else:
+            prev_raw = rec.get("tracked_approval") or rec.get("active_approval")
+            if isinstance(prev_raw, dict):
+                prev_site = (
+                    sanitize_status_detail(str(prev_raw.get("site") or ""), max_len=64) or "Muse"
+                )
+                prev_expires = float(prev_raw.get("expires") or 0.0)
+                if now >= prev_expires:
+                    phases.append(
+                        {
+                            "kind": "approval_expired",
+                            "text": t("status.approval.expired", ui_lang, site=prev_site),
+                            "tool": "",
+                            "progress": None,
+                            "ts": now,
+                        }
+                    )
+                    log_event(
+                        _LOGGER,
+                        logging.INFO,
+                        "approval_expired",
+                        approval_id=prev_raw.get("id"),
+                        source=prev_raw.get("source") or "worker",
+                    )
+                else:
+                    phases.append(
+                        {
+                            "kind": "approval_approved",
+                            "text": t("status.approval.approved", ui_lang, site=prev_site),
+                            "tool": "",
+                            "progress": None,
+                            "ts": now,
+                        }
+                    )
+                    log_event(
+                        _LOGGER,
+                        logging.INFO,
+                        "approval_resolved",
+                        approval_id=prev_raw.get("id"),
+                        status="approved",
+                    )
+                if len(phases) > _MAX_STORED_PHASES:
+                    phases = phases[-_MAX_STORED_PHASES:]
+                self._clear_approval_state(key)
+                changed = True
+
+        if not has_specific and approval_info is None:
             in_inbox = self.store.is_task_in_inbox(chat_id, src)
             if in_inbox:
                 snap = self.presence.snapshot(now)
@@ -370,6 +608,29 @@ class ThinkingManager:
             stage = "worker_running"
 
         return phases, stage, approval_info, has_specific, changed
+
+    def _set_tracked_approval(self, target_key: str, tracked: dict[str, Any]) -> None:
+        def _apply(cur: dict[str, Any]) -> dict[str, Any]:
+            existing = cur.get(target_key)
+            if not isinstance(existing, dict):
+                return cur
+            return {**cur, target_key: {**existing, "tracked_approval": tracked}}
+
+        self.store.update_dict(self.store.paths.thinking, _apply)
+
+    def _clear_approval_state(self, target_key: str) -> None:
+        def _apply(cur: dict[str, Any]) -> dict[str, Any]:
+            existing = cur.get(target_key)
+            if not isinstance(existing, dict):
+                return cur
+            updated = {
+                k: v
+                for k, v in existing.items()
+                if k not in ("active_approval", "tracked_approval")
+            }
+            return {**cur, target_key: updated}
+
+        self.store.update_dict(self.store.paths.thinking, _apply)
 
     def _semantic_signature(
         self,
@@ -463,6 +724,17 @@ class ThinkingManager:
                 )
                 text_html = f"{text_html} · <code>{tool_disp}</code>"
 
+            kind = str(entry.get("kind") or "specific")
+            if kind == "approval_expired":
+                lines.append(f"⌛ {text_html}")
+                continue
+            if kind == "approval_denied":
+                lines.append(f"❌ {text_html}")
+                continue
+            if kind == "approval_approved":
+                lines.append(f"✅ {text_html}")
+                continue
+
             if outcome == "completed":
                 lines.append(f"✅ {text_html}")
             elif outcome == "cancelled":
@@ -487,9 +759,20 @@ class ThinkingManager:
                     lines.append(f"✅ {text_html}")
 
         if outcome == "active" and approval_info is not None:
-            appr_title = html.escape(str(approval_info.get("title") or ""))
+            appr_site = str(approval_info.get("site") or approval_info.get("title") or "")
+            appr_title = html.escape(appr_site)
             rem = bidi_ltr(str(approval_info.get("remaining") or "0s"))
-            if appr_title:
+            if approval_info.get("source") == "worker":
+                site_disp = (
+                    bidi_ltr(appr_title) if ui_lang == "fa" and appr_site.isascii() else appr_title
+                )
+                appr_text = t(
+                    "status.stage.waiting_approval_muse",
+                    ui_lang,
+                    site=site_disp or "Muse",
+                    remaining=rem,
+                )
+            elif appr_title:
                 appr_text = t(
                     "status.stage.waiting_approval_titled",
                     ui_lang,
@@ -882,15 +1165,39 @@ class ThinkingManager:
         self,
         chat_id: int | str,
         task_id: int | str | None,
-        text: str,
+        text: str = "",
         progress: int | None = None,
         *,
         tool: str | None = None,
         now: float | None = None,
+        waiting_approval: bool = False,
+        approval_site: str | None = None,
+        approval_reason: str | None = None,
+        approval_ttl: int | None = None,
     ) -> None:
-        """Record sanitized worker progress/tool, accumulate sequence, & update status."""
+        """Record sanitized worker progress/tool or waiting_approval, & update status."""
         clean_text = sanitize_status_detail(text, max_len=120)
         clean_tool = sanitize_status_detail(tool, max_len=40) if tool else ""
+        clean_site = (
+            sanitize_status_detail(approval_site or text, max_len=64) or "Muse"
+            if waiting_approval
+            else ""
+        )
+        clean_reason = (
+            sanitize_status_detail(approval_reason or "", max_len=120) if waiting_approval else ""
+        )
+        ttl_s = (
+            max(
+                1,
+                int(
+                    approval_ttl
+                    if approval_ttl is not None
+                    else self.config.timing.approval_default_ttl_s
+                ),
+            )
+            if waiting_approval
+            else 0
+        )
         clamped_progress = max(0, min(100, int(progress))) if progress is not None else None
         bar = _format_progress_bar(clamped_progress)
         label = f"{clean_text}\n{bar}" if (clean_text and bar) else (clean_text or bar)
@@ -902,7 +1209,7 @@ class ThinkingManager:
         # Worker reporting phase/tool is a verified Muse-side liveness signal.
         self.presence.record_verified_muse_activity(source="worker_phase", now=current_ts)
 
-        if not clean_text and not clean_tool:
+        if not clean_text and not clean_tool and not waiting_approval:
             return
 
         matched_records: list[tuple[str, dict[str, Any]]] = []
@@ -921,6 +1228,68 @@ class ThinkingManager:
                     continue
                 ui_lang = str(v.get("lang") or self.store.resolve_language())
                 phases = self._normalize_phases(v, ui_lang)
+                updated: dict[str, Any] = dict(v)
+
+                if waiting_approval:
+                    prev_active = v.get("active_approval")
+                    if (
+                        isinstance(prev_active, dict)
+                        and float(prev_active.get("expires") or 0.0) > current_ts
+                        and str(prev_active.get("site") or "") == clean_site
+                    ):
+                        # Same pending approval already active — keep existing ID & notified flag.
+                        appr_obj = dict(prev_active)
+                    else:
+                        aid = uuid.uuid4().hex[:10]
+                        appr_obj = {
+                            "id": aid,
+                            "site": clean_site,
+                            "reason": clean_reason,
+                            "expires": current_ts + ttl_s,
+                            "notified": False,
+                            "source": "worker",
+                        }
+                    updated["active_approval"] = appr_obj
+                    updated["tracked_approval"] = {
+                        "id": appr_obj["id"],
+                        "site": appr_obj["site"],
+                        "expires": appr_obj["expires"],
+                        "source": "worker",
+                    }
+                    updated["stage"] = "waiting_approval"
+                    updated["worker_active"] = True
+                    updated["phases"] = phases
+                    out[k] = updated
+                    if not updated.get("done"):
+                        matched_records.append((k, updated))
+                    continue
+
+                # Normal phase after a worker-reported approval -> mark approval resolved!
+                prev_active = v.get("active_approval") or v.get("tracked_approval")
+                if isinstance(prev_active, dict) and prev_active.get("source") == "worker":
+                    prev_site = (
+                        sanitize_status_detail(str(prev_active.get("site") or ""), max_len=64)
+                        or "Muse"
+                    )
+                    phases.append(
+                        {
+                            "kind": "approval_approved",
+                            "text": t("status.approval.approved", ui_lang, site=prev_site),
+                            "tool": "",
+                            "progress": None,
+                            "ts": current_ts,
+                        }
+                    )
+                    updated.pop("active_approval", None)
+                    updated.pop("tracked_approval", None)
+                    log_event(
+                        _LOGGER,
+                        logging.INFO,
+                        "approval_resolved",
+                        approval_id=prev_active.get("id"),
+                        status="approved",
+                    )
+
                 if phases and phases[-1].get("kind") in ("queued", "asleep_queued"):
                     if not any(p.get("kind") == "woke" for p in phases):
                         phases.append(
@@ -969,25 +1338,27 @@ class ThinkingManager:
                 )
                 if step_entry and (not steps or steps[-1] != step_entry):
                     steps = [*steps, step_entry][-_MAX_STORED_PHASES:]
-                updated = {
-                    **v,
-                    "phase": label or phase_display,
-                    "tool": clean_tool or str(v.get("tool") or ""),
-                    "stage": "running_tool" if clean_tool else "specific_phase",
-                    "steps": steps,
-                    "phases": phases,
-                    "has_specific_phase": True,
-                    "worker_active": True,
-                }
+                updated.update(
+                    {
+                        "phase": label or phase_display,
+                        "tool": clean_tool or str(v.get("tool") or ""),
+                        "stage": "running_tool" if clean_tool else "specific_phase",
+                        "steps": steps,
+                        "phases": phases,
+                        "has_specific_phase": True,
+                        "worker_active": True,
+                    }
+                )
                 out[k] = updated
                 if not updated.get("done"):
                     matched_records.append((k, updated))
             return out
 
         self.store.update_dict(self.store.paths.thinking, _apply)
+        log_phase = clean_text or (f"waiting_approval:{clean_site}" if waiting_approval else "")
         self.store.append_jsonl_locked(
             self.store.paths.progress,
-            [{"ts": current_ts, "task": task_id, "chat_id": chat_id, "phase": clean_text}],
+            [{"ts": current_ts, "task": task_id, "chat_id": chat_id, "phase": log_phase}],
         )
         self.store.append_jsonl_locked(
             self.store.paths.tool_progress,
@@ -997,7 +1368,7 @@ class ThinkingManager:
                     "chat_id": chat_id,
                     "task": task_id,
                     "tool": clean_tool,
-                    "phase": clean_text,
+                    "phase": log_phase,
                     "progress": clamped_progress,
                 }
             ],
@@ -1011,20 +1382,38 @@ class ThinkingManager:
             verbosity=verbosity,
         )
 
-        # quiet and log modes NEVER send/edit chat bubbles or drafts.
-        if verbosity in ("quiet", "log"):
+        # If waiting_approval was called when no active thinking entry existed, notify directly.
+        if (
+            waiting_approval
+            and not matched_records
+            and not self.store.is_cancelled(chat_id, task_id)
+        ):
+            ui_lang = self.store.resolve_language()
+            self._send_approval_notification(
+                chat_id,
+                site=clean_site,
+                reason=clean_reason,
+                ui_lang=ui_lang,
+                reply_to=task_id,
+            )
             return
 
         for key, rec in matched_records:
             src = key.split(":")[-1]
             if self.store.is_cancelled(chat_id, src):
                 continue
+            ui_lang = str(rec.get("lang") or self.store.resolve_language())
+            approval_info = self._approval_info(key, rec, current_ts)
+            if approval_info is not None:
+                # Ringing notification fires even in quiet/log tiers when genuinely blocked.
+                self._maybe_notify_approval(key, rec, approval_info, ui_lang, current_ts)
+            # quiet and log modes NEVER send/edit chat bubbles or drafts.
+            if verbosity in ("quiet", "log"):
+                continue
             mode = str(rec.get("mode") or "bubble")
             if mode == "silent":
                 continue
-            ui_lang = str(rec.get("lang") or self.store.resolve_language())
             phases = self._normalize_phases(rec, ui_lang)
-            approval_info = self._approval_info(key, rec, current_ts)
             stage = (
                 "waiting_approval"
                 if approval_info is not None
@@ -1062,6 +1451,128 @@ class ThinkingManager:
                     key, rec, rendered, current_ts, stage, semantic_sig=sem_sig
                 )
 
+    def resolve_approval(
+        self,
+        chat_id: int | str,
+        task_id: int | str | None,
+        *,
+        status: str = "approved",
+        site: str = "",
+        now: float | None = None,
+    ) -> None:
+        """Record approval resolution (approved/denied/expired) and update status bubble."""
+        if task_id is None:
+            return
+        current_ts = float(now) if now is not None else self._clock()
+        key = task_key(chat_id, task_id)
+        updated_rec: list[dict[str, Any] | None] = [None]
+
+        def _apply(cur: dict[str, Any]) -> dict[str, Any]:
+            existing = cur.get(key)
+            if not isinstance(existing, dict):
+                return cur
+            ui_lang = str(existing.get("lang") or self.store.resolve_language())
+            prev = existing.get("tracked_approval") or existing.get("active_approval") or {}
+            raw_site = site or (str(prev.get("site") or "") if isinstance(prev, Mapping) else "")
+            clean_site = sanitize_status_detail(raw_site, max_len=64) or "Muse"
+            phases = self._normalize_phases(existing, ui_lang)
+            if status == "denied":
+                kind = "approval_denied"
+                msg_text = t("status.approval.denied", ui_lang, site=clean_site)
+            elif status == "expired":
+                kind = "approval_expired"
+                msg_text = t("status.approval.expired", ui_lang, site=clean_site)
+            else:
+                kind = "approval_approved"
+                msg_text = t("status.approval.approved", ui_lang, site=clean_site)
+            phases.append(
+                {
+                    "kind": kind,
+                    "text": msg_text,
+                    "tool": "",
+                    "progress": None,
+                    "ts": current_ts,
+                }
+            )
+            if len(phases) > _MAX_STORED_PHASES:
+                phases = phases[-_MAX_STORED_PHASES:]
+            cleaned = {
+                k: v
+                for k, v in existing.items()
+                if k not in ("active_approval", "tracked_approval")
+            }
+            cleaned["phases"] = phases
+            updated_rec[0] = cleaned
+            return {**cur, key: cleaned}
+
+        self.store.update_dict(self.store.paths.thinking, _apply)
+        log_event(
+            _LOGGER,
+            logging.INFO,
+            "approval_expired" if status == "expired" else "approval_resolved",
+            task_key=key,
+            status=status,
+        )
+        rec = updated_rec[0]
+        if rec is None or rec.get("done") or rec.get("mode") == "silent":
+            return
+        verbosity = self._effective_verbosity()
+        if verbosity in ("quiet", "log"):
+            return
+        ui_lang = str(rec.get("lang") or self.store.resolve_language())
+        phases = self._normalize_phases(rec, ui_lang)
+        stage = "running_tool" if str(rec.get("tool") or "").strip() else "specific_phase"
+        elapsed_s = max(0.0, current_ts - float(rec.get("start", current_ts)))
+        rendered = self.render_sequence(
+            phases,
+            ui_lang,
+            verbosity=verbosity,
+            elapsed_s=elapsed_s,
+            approval_info=None,
+        )
+        sem_sig = self._semantic_signature(stage, phases, None)
+        if rec.get("mode") == "draft":
+            draft_id = rec.get("draft_id")
+            if isinstance(draft_id, int) and draft_id > 0:
+                raw_thread = rec.get("thread_id")
+                thread_id = int(raw_thread) if isinstance(raw_thread, int) else None
+                ok, _ = self.streamer.send_draft(
+                    chat_id,
+                    draft_id,
+                    rendered,
+                    thread_id=thread_id,
+                    can_stop=True,
+                    now=current_ts,
+                )
+                if ok:
+                    self._record_draft_edit(key, current_ts, rendered, sem_sig)
+        else:
+            self._push_bubble_update(key, rec, rendered, current_ts, stage, semantic_sig=sem_sig)
+
+    def expire_worker_approvals(self, now: float | None = None) -> int:
+        """Expire any timed-out worker-reported `active_approval` entries silently."""
+        current_ts = float(now) if now is not None else self._clock()
+        snapshot = self.store.read_dict(self.store.paths.thinking)
+        expired_count = 0
+        for key, rec in list(snapshot.items()):
+            if not isinstance(rec, dict) or rec.get("done"):
+                continue
+            active = rec.get("active_approval")
+            if not isinstance(active, dict):
+                continue
+            if float(active.get("expires") or 0.0) <= current_ts:
+                chat_id = rec.get("chat_id", self.config.owner_id)
+                src = key.split(":")[-1]
+                self.resolve_approval(
+                    chat_id,
+                    src,
+                    status="expired",
+                    site=str(active.get("site") or ""),
+                    now=current_ts,
+                )
+                expired_count += 1
+        return expired_count
+
     def refresh_task_status(
         self,
         chat_id: int | str,
@@ -1073,16 +1584,19 @@ class ThinkingManager:
         if task_id is None:
             return
         current_ts = float(now) if now is not None else self._clock()
-        verbosity = self._effective_verbosity()
-        if verbosity in ("quiet", "log"):
-            return
         key = task_key(chat_id, task_id)
         rec = self.store.read_dict(self.store.paths.thinking).get(key)
-        if not isinstance(rec, dict) or rec.get("done") or rec.get("mode") == "silent":
+        if not isinstance(rec, dict) or rec.get("done"):
             return
         if self.store.is_cancelled(chat_id, task_id):
             return
         ui_lang = str(rec.get("lang") or self.store.resolve_language())
+        approval_now = self._approval_info(key, rec, current_ts)
+        if approval_now is not None:
+            self._maybe_notify_approval(key, rec, approval_now, ui_lang, current_ts)
+        verbosity = self._effective_verbosity()
+        if verbosity in ("quiet", "log") or rec.get("mode") == "silent":
+            return
         phases, stage, approval_info, has_specific, changed = self._sync_phases_for_tick(
             key, rec, ui_lang, current_ts
         )
@@ -1568,6 +2082,10 @@ class ThinkingManager:
                 continue
 
             if mode == "silent" or verbosity in ("quiet", "log"):
+                ui_lang = str(rec.get("lang") or self.store.resolve_language())
+                appr_info = self._approval_info(key, rec, current_ts)
+                if appr_info is not None:
+                    self._maybe_notify_approval(key, rec, appr_info, ui_lang, current_ts)
                 if (current_ts - start) > self.config.timing.thinking_timeout_s:
                     self._mark_key_done(key)
                 continue

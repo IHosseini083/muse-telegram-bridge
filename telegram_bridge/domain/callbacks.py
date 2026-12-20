@@ -915,6 +915,12 @@ class CallbackHandler:
         if rec is None:
             self.commands.send_local(chat_id, t("approval.expired", lang))
             return []
+        self.commands.thinking.resolve_approval(
+            chat_id,
+            rec.get("reply_to"),
+            status="denied" if decision == "deny" else "approved",
+            site=str(rec.get("title") or ""),
+        )
         return [
             {
                 "type": "approval",

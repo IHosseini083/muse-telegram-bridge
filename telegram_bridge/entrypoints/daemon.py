@@ -360,6 +360,7 @@ class ListenerDaemon:
                 self.thinking.refresh_task_status(cid, rec.get("reply_to"), now=current_ts)
                 log_event(_LOGGER, logging.INFO, "approval_expired", approval_id=rec.get("id"))
 
+        self.thinking.expire_worker_approvals(current_ts)
         self.commands.expire_mode_prompts(current_ts)
         self.reminders.tick(current_ts, self.commands.send_local)
 
@@ -387,7 +388,7 @@ class ListenerDaemon:
                 chat_str = str(self.config.owner_id)
                 chat_target = self.config.owner_id
                 src = key
-            if self.approvals.get_pending_for(chat_target, src, now=current_ts) is not None:
+            if self.thinking.has_active_approval(chat_target, src, now=current_ts):
                 continue
             th_rec = thinking_snap.get(key) if isinstance(thinking_snap.get(key), dict) else {}
             if (

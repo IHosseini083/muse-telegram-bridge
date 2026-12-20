@@ -175,6 +175,8 @@ class ApprovalRecord(TypedDict, total=False):
     reply_to: int | str | None
     chat_id: int | str
     card_message_id: int | None
+    notified: bool
+    notified_at: float
 
 
 class UserSettings(TypedDict, total=False):
