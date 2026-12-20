@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-20
+
 ### Fixed
 - **Command discoverability & menu sync (`telegram_bridge/presentation/i18n.py`, `presentation/keyboards.py`, `domain/commands_status.py`, `entrypoints/daemon.py`, `logging_utils.py`):**
   - Unified all 33 canonical commands (including `/save`) into a single `COMMAND_CATALOG` source of truth grouped into conversation, modes, files/history, settings, and diagnostics with `fa`/`en` descriptions, argument hints, and aliases.
