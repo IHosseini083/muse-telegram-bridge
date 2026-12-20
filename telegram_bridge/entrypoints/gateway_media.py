@@ -122,8 +122,8 @@ class GatewayMedia:
             self.transport.call("sendChatAction", {"chat_id": chat_id, "action": action})
 
             if not no_thinking:
-                bubble_id, _ = self.thinking.consume(chat_id, task_id)
-                self.thinking.cleanup_bubble(chat_id, bubble_id)
+                th_state = self.thinking.consume_state(chat_id, task_id)
+                self.thinking.finalize_bubble(chat_id, th_state, outcome="completed")
 
             extra: dict[str, Any] = {}
             overflow_caption: str | None = None
@@ -190,8 +190,8 @@ class GatewayMedia:
             if self.store.is_cancelled(chat_id, reply_to):
                 return {"ok": False, "cancelled": True}
 
-            bubble_id, _ = self.thinking.consume(chat_id, reply_to)
-            self.thinking.cleanup_bubble(chat_id, bubble_id)
+            th_state = self.thinking.consume_state(chat_id, reply_to)
+            self.thinking.finalize_bubble(chat_id, th_state, outcome="completed")
 
             capped_paths = [Path(p) for p in list(paths)[: self.config.limits.album_max_items]]
             media: list[dict[str, Any]] = []

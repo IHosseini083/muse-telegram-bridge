@@ -138,6 +138,8 @@ class GatewaySender:
         suggest: Sequence[str] | None = None,
         rich: bool = False,
         idempotency_key: str | None = None,
+        failed: bool = False,
+        fail_reason: str | None = None,
     ) -> ApiResponse:
         """Deliver an HTML message with auto-splitting, thinking cleanup, and idempotency."""
         task_id = task if task is not None else reply_to
@@ -161,11 +163,38 @@ class GatewaySender:
             bubble_id: int | None = None
             start_ts: float | None = None
             active_draft_id: int | None = None
+            had_bubble = False
             if not no_thinking:
+                if (
+                    keep_typing
+                    and task_id is not None
+                    and not buttons
+                    and not actions
+                    and not suggest
+                ):
+                    tk = task_key(chat_id, task_id)
+                    existing_th = self.store.read_dict(self.store.paths.thinking).get(tk)
+                    if (
+                        isinstance(existing_th, dict)
+                        and not existing_th.get("done")
+                        and existing_th.get("mode") != "silent"
+                    ):
+                        self.thinking.update_phase(chat_id, task_id, strip_html(raw_body))
+                        self.store.record_pending([tk])
+                        return {"ok": True, "phase_updated": True}
                 th_state = self.thinking.consume_state(chat_id, task_id)
-                bubble_id = th_state.bubble_id
+                had_bubble = th_state.bubble_id is not None
                 start_ts = th_state.start_ts
                 active_draft_id = th_state.draft_id
+                outcome = "failed" if failed else "completed"
+                reason = (fail_reason or strip_html(raw_body)) if failed else ""
+                self.thinking.finalize_bubble(
+                    chat_id,
+                    th_state,
+                    outcome=outcome,
+                    reason=reason,
+                    now=self._clock(),
+                )
             elif task_id is not None:
                 pending = self.store.read_pending()
                 start_ts = pending.get(task_key(chat_id, task_id))
@@ -260,7 +289,6 @@ class GatewaySender:
             )
 
             if long_mode == "file" or auto_file:
-                self.thinking.cleanup_bubble(chat_id, bubble_id)
                 file_res = self._send_as_file(
                     chat_id=chat_id,
                     text=body,
@@ -294,7 +322,7 @@ class GatewaySender:
                     skip_chunks = prev_sent
 
             # Private-chat typewriter reveal (display-only; final sendMessage unchanged).
-            if len(chunks) == 1 and bubble_id is None and not rich and skip_chunks == 0:
+            if len(chunks) == 1 and not had_bubble and not rich and not failed and skip_chunks == 0:
                 cancelled = self._maybe_typewriter_reveal(
                     chat_id=chat_id,
                     task_id=task_id,

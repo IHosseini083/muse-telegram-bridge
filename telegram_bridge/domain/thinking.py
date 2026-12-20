@@ -45,9 +45,10 @@ ELAPSED_PHASES: tuple[tuple[int, str], ...] = thinking_phases("fa")
 _LOGGER = get_logger("telegram_bridge.thinking")
 _FLAG_ARGS_RE = re.compile(r"\s+--?[A-Za-z0-9_-]+(?:=[^\s\"']+|(?:\s+[^\s\"'-][^\s\"']*))?")
 _SHELL_OPS_RE = re.compile(r"\s*(?:\|\||&&|[|;><]).*$")
-_QUOTED_ARG_RE = re.compile(r"(['\"]).*?\1")
+_QUOTED_ARG_RE = re.compile(r"(?:^|(?<=[\s=]))(['\"]).*?\1")
 _MULTI_SPACE_RE = re.compile(r"\s+")
-_MAX_STEPS = 6
+_MAX_VISIBLE_PHASES = 6
+_MAX_STORED_PHASES = 50
 
 
 def sanitize_status_detail(raw: str, *, max_len: int = 60) -> str:
@@ -75,6 +76,28 @@ def _format_remaining(seconds: float) -> str:
     return f"{rem}s"
 
 
+def _format_elapsed(seconds: float) -> str:
+    secs = max(0, int(seconds))
+    mins, rem = divmod(secs, 60)
+    return f"{mins:02d}:{rem:02d}"
+
+
+def _elapsed_thinking_label(elapsed_s: float, ui_lang: str) -> str:
+    label = ""
+    for threshold, text in thinking_phases(ui_lang):
+        if elapsed_s >= threshold:
+            label = text
+    return label or t("status.stage.worker_running", ui_lang)
+
+
+def _format_progress_bar(progress: int | None) -> str:
+    if progress is None:
+        return ""
+    clamped = max(0, min(100, int(progress)))
+    filled = round(clamped / 10)
+    return f"{'▰' * filled}{'▱' * (10 - filled)} {clamped}%"
+
+
 def _is_not_modified(res: Mapping[str, Any]) -> bool:
     return "message is not modified" in str(res.get("description") or "").lower()
 
@@ -97,6 +120,9 @@ class ThinkingState:
     draft_id: int | None
     mode: str
     thread_id: int | None
+    verbosity: StatusVerbosity = "normal"
+    lang: str = "fa"
+    phases: tuple[dict[str, Any], ...] = ()
 
 
 class ThinkingManager:
@@ -137,6 +163,231 @@ class ThinkingManager:
         state = str(hb.get("state") or "")
         return state in ("dormant_manual_wake", "sleep_allowed", "asleep_unknown")
 
+    def _normalize_phases(self, rec: Mapping[str, Any], ui_lang: str) -> list[dict[str, Any]]:
+        """Return validated phase sequence list, synthesizing entries for legacy records."""
+        raw_phases = rec.get("phases")
+        if isinstance(raw_phases, list) and raw_phases:
+            out: list[dict[str, Any]] = []
+            for entry in raw_phases:
+                if not isinstance(entry, Mapping):
+                    continue
+                text = str(entry.get("text") or "").strip()
+                if not text:
+                    continue
+                prog_raw = entry.get("progress")
+                prog = (
+                    int(prog_raw)
+                    if isinstance(prog_raw, (int, float)) and not isinstance(prog_raw, bool)
+                    else None
+                )
+                ts_raw = entry.get("ts")
+                ts_val = (
+                    float(ts_raw)
+                    if isinstance(ts_raw, (int, float)) and not isinstance(ts_raw, bool)
+                    else float(rec.get("start") or 0.0)
+                )
+                out.append(
+                    {
+                        "kind": str(entry.get("kind") or "specific"),
+                        "text": text,
+                        "tool": str(entry.get("tool") or "").strip(),
+                        "progress": prog,
+                        "ts": ts_val,
+                    }
+                )
+            if out:
+                return out
+
+        start_ts = float(rec.get("start") or 0.0)
+        synthesized: list[dict[str, Any]] = []
+        raw_steps = rec.get("steps")
+        if isinstance(raw_steps, list):
+            for s in raw_steps:
+                s_str = str(s or "").strip()
+                if s_str:
+                    synthesized.append(
+                        {
+                            "kind": "specific",
+                            "text": s_str,
+                            "tool": "",
+                            "progress": None,
+                            "ts": start_ts,
+                        }
+                    )
+        if not synthesized:
+            phase_txt = str(rec.get("phase") or "").strip()
+            tool_txt = str(rec.get("tool") or "").strip()
+            if phase_txt or tool_txt:
+                synthesized.append(
+                    {
+                        "kind": "specific",
+                        "text": (
+                            phase_txt.splitlines()[0]
+                            if phase_txt
+                            else t("status.stage.running_tool", ui_lang, tool=tool_txt)
+                        ),
+                        "tool": tool_txt,
+                        "progress": None,
+                        "ts": start_ts,
+                    }
+                )
+            else:
+                key_name = (
+                    "status.phase.busy_queued"
+                    if rec.get("busy_ack_shown")
+                    else "status.phase.queued"
+                )
+                synthesized.append(
+                    {
+                        "kind": "queued",
+                        "text": t(key_name, ui_lang),
+                        "tool": "",
+                        "progress": None,
+                        "ts": start_ts,
+                    }
+                )
+        return synthesized
+
+    def _has_specific_phase(
+        self, rec: Mapping[str, Any], phases: Sequence[Mapping[str, Any]]
+    ) -> bool:
+        return bool(rec.get("has_specific_phase")) or any(
+            p.get("kind") == "specific" for p in phases
+        )
+
+    def _approval_info(self, key: str, rec: Mapping[str, Any], now: float) -> dict[str, Any] | None:
+        chat_id = rec.get("chat_id", self.config.owner_id)
+        src = key.split(":")[-1]
+        pending_appr = self.approvals.get_pending_for(chat_id, src, now=now)
+        if pending_appr is None:
+            return None
+        rem_s = max(0.0, float(pending_appr.get("expires") or now) - now)
+        title = sanitize_status_detail(str(pending_appr.get("title") or ""), max_len=48)
+        return {
+            "title": title,
+            "remaining": _format_remaining(rem_s),
+            "remaining_s": rem_s,
+        }
+
+    def _sync_phases_for_tick(
+        self,
+        key: str,
+        rec: Mapping[str, Any],
+        ui_lang: str,
+        now: float,
+    ) -> tuple[list[dict[str, Any]], str, dict[str, Any] | None, bool, bool]:
+        """Advance queued/generic phase entries without ever overwriting specific phases.
+
+        Returns `(phases, stage, approval_info, has_specific, changed)`.
+        """
+        chat_id = rec.get("chat_id", self.config.owner_id)
+        src = key.split(":")[-1]
+        start = float(rec.get("start", now))
+        elapsed = max(0.0, now - start)
+
+        phases = [dict(p) for p in self._normalize_phases(rec, ui_lang)]
+        has_specific = self._has_specific_phase(rec, phases)
+        approval_info = self._approval_info(key, rec, now)
+        changed = False
+
+        if not has_specific:
+            in_inbox = self.store.is_task_in_inbox(chat_id, src)
+            if in_inbox:
+                snap = self.presence.snapshot(now)
+                asleep = not snap.muse_verified_online and (
+                    elapsed >= self.config.timing.wake_grace_s
+                    or self._heartbeat_is_asleep_or_dormant()
+                )
+                if asleep and phases and phases[-1].get("kind") == "queued":
+                    phases[-1] = {
+                        **phases[-1],
+                        "kind": "asleep_queued",
+                        "text": t("status.phase.asleep_queued", ui_lang),
+                        "ts": now,
+                    }
+                    changed = True
+                elif not asleep and phases and phases[-1].get("kind") == "asleep_queued":
+                    q_key = (
+                        "status.phase.busy_queued"
+                        if rec.get("busy_ack_shown")
+                        else "status.phase.queued"
+                    )
+                    phases[-1] = {
+                        **phases[-1],
+                        "kind": "queued",
+                        "text": t(q_key, ui_lang),
+                        "ts": now,
+                    }
+                    changed = True
+            else:
+                generic_label = _elapsed_thinking_label(elapsed, ui_lang)
+                if phases and phases[-1].get("kind") in ("queued", "asleep_queued"):
+                    if not any(p.get("kind") == "woke" for p in phases):
+                        phases.append(
+                            {
+                                "kind": "woke",
+                                "text": t("status.phase.muse_woke", ui_lang),
+                                "tool": "",
+                                "progress": None,
+                                "ts": now,
+                            }
+                        )
+                    phases.append(
+                        {
+                            "kind": "generic",
+                            "text": generic_label,
+                            "tool": "",
+                            "progress": None,
+                            "ts": now,
+                        }
+                    )
+                    changed = True
+                elif phases and phases[-1].get("kind") == "generic":
+                    if phases[-1].get("text") != generic_label:
+                        phases[-1] = {**phases[-1], "text": generic_label}
+                        changed = True
+                elif not phases:
+                    phases.append(
+                        {
+                            "kind": "generic",
+                            "text": generic_label,
+                            "tool": "",
+                            "progress": None,
+                            "ts": now,
+                        }
+                    )
+                    changed = True
+
+        if approval_info is not None:
+            stage = "waiting_approval"
+        elif has_specific:
+            stage = "running_tool" if str(rec.get("tool") or "").strip() else "specific_phase"
+        elif phases and phases[-1].get("kind") == "asleep_queued":
+            stage = "muse_asleep_queued"
+        elif phases and phases[-1].get("kind") == "queued":
+            stage = "queued"
+        else:
+            stage = "worker_running"
+
+        return phases, stage, approval_info, has_specific, changed
+
+    def _semantic_signature(
+        self,
+        stage: str,
+        phases: Sequence[Mapping[str, Any]],
+        approval_info: Mapping[str, Any] | None,
+    ) -> str:
+        """Clock-independent signature so drafts skip churn when only seconds tick."""
+        phase_sig = "|".join(
+            f"{p.get('kind')}:{p.get('text')}:{p.get('tool')}:{p.get('progress')}" for p in phases
+        )
+        appr_sig = (
+            f"appr:{approval_info.get('title')}:{approval_info.get('remaining')}"
+            if approval_info is not None
+            else ""
+        )
+        return f"{stage}||{phase_sig}||{appr_sig}"
+
     def resolve_stage(
         self,
         key: str,
@@ -150,15 +401,9 @@ class ThinkingManager:
         elapsed = max(0.0, now - start)
 
         # 1. Grounded approval check — ONLY source allowed to trigger Allow/approval wording.
-        pending_appr = self.approvals.get_pending_for(chat_id, src, now=now)
-        if pending_appr is not None:
-            rem_s = max(0.0, float(pending_appr.get("expires") or now) - now)
-            title = sanitize_status_detail(str(pending_appr.get("title") or ""), max_len=48)
-            return "waiting_approval", {
-                "title": title,
-                "remaining": _format_remaining(rem_s),
-                "remaining_s": rem_s,
-            }
+        approval_info = self._approval_info(key, rec, now)
+        if approval_info is not None:
+            return "waiting_approval", approval_info
 
         # 2. Explicit tool reported by worker.
         tool = str(rec.get("tool") or "").strip()
@@ -181,6 +426,100 @@ class ThinkingManager:
 
         # 5. Drained from inbox and running without explicit tool name yet.
         return "worker_running", {}
+
+    def render_sequence(
+        self,
+        phases: Sequence[Mapping[str, Any]],
+        ui_lang: str,
+        *,
+        verbosity: StatusVerbosity,
+        elapsed_s: float = 0.0,
+        outcome: str = "active",
+        approval_info: Mapping[str, Any] | None = None,
+        reason: str = "",
+        busy_tip: bool = False,
+    ) -> str:
+        """Render the accumulating status bubble sequence for the active or terminal state."""
+        items = list(phases)
+        lines: list[str] = []
+        if len(items) > _MAX_VISIBLE_PHASES:
+            hidden = len(items) - _MAX_VISIBLE_PHASES
+            lines.append(t("status.earlier_steps", ui_lang, count=hidden))
+            visible = items[-_MAX_VISIBLE_PHASES:]
+        else:
+            visible = items
+
+        dur = _format_elapsed(elapsed_s)
+        dur_disp = bidi_ltr(dur) if ui_lang == "fa" else dur
+
+        for idx, entry in enumerate(visible):
+            is_last = idx == len(visible) - 1
+            raw_text = str(entry.get("text") or "").strip()
+            text_html = html.escape(raw_text)
+            tool_str = str(entry.get("tool") or "").strip()
+            if verbosity == "verbose" and tool_str and tool_str not in raw_text:
+                tool_disp = (
+                    bidi_ltr(html.escape(tool_str)) if ui_lang == "fa" else html.escape(tool_str)
+                )
+                text_html = f"{text_html} · <code>{tool_disp}</code>"
+
+            if outcome == "completed":
+                lines.append(f"✅ {text_html}")
+            elif outcome == "cancelled":
+                if is_last:
+                    lines.append(f"⏹ {text_html} ({dur_disp})")
+                else:
+                    lines.append(f"✅ {text_html}")
+            elif outcome == "failed":
+                if is_last:
+                    lines.append(f"❌ {text_html} ({dur_disp})")
+                else:
+                    lines.append(f"✅ {text_html}")
+            else:
+                if is_last:
+                    lines.append(f"⏳ {text_html} ({dur_disp})")
+                    prog = entry.get("progress")
+                    if isinstance(prog, (int, float)) and not isinstance(prog, bool):
+                        bar = _format_progress_bar(int(prog))
+                        if bar:
+                            lines.append(bar)
+                else:
+                    lines.append(f"✅ {text_html}")
+
+        if outcome == "active" and approval_info is not None:
+            appr_title = html.escape(str(approval_info.get("title") or ""))
+            rem = bidi_ltr(str(approval_info.get("remaining") or "0s"))
+            if appr_title:
+                appr_text = t(
+                    "status.stage.waiting_approval_titled",
+                    ui_lang,
+                    title=appr_title,
+                    remaining=rem,
+                )
+            else:
+                appr_text = t("status.stage.waiting_approval", ui_lang, remaining=rem)
+            lines.append(f"<b>{appr_text}</b>")
+        elif (
+            outcome == "active"
+            and busy_tip
+            and len(items) == 1
+            and items[0].get("kind") == "queued"
+        ):
+            lines.append(t("status.stage.busy_tip", ui_lang))
+        elif outcome == "completed":
+            lines.append(t("status.final.verbose_footer", ui_lang, duration=dur_disp))
+        elif outcome == "cancelled":
+            clean_reason = sanitize_status_detail(reason, max_len=100) or t(
+                "status.reason.cancelled_by_owner", ui_lang
+            )
+            lines.append(t("status.final.cancelled", ui_lang, reason=html.escape(clean_reason)))
+        elif outcome == "failed":
+            clean_reason = sanitize_status_detail(reason, max_len=100) or t(
+                "status.reason.failed_generic", ui_lang
+            )
+            lines.append(t("status.final.failed", ui_lang, reason=html.escape(clean_reason)))
+
+        return "\n".join(lines)
 
     def render_status_text(
         self,
@@ -329,8 +668,33 @@ class ThinkingManager:
         busy_ack = bool(concurrent and settings.get("busy_ack", True))
         busy_tip = bool(busy_ack and self.store.mark_busy_tip_shown())
 
+        initial_phase: dict[str, Any] = {
+            "kind": "queued",
+            "text": t("status.phase.busy_queued" if busy_ack else "status.phase.queued", ui_lang),
+            "tool": "",
+            "progress": None,
+            "ts": current_ts,
+        }
+        initial_phases: list[dict[str, Any]] = [initial_phase]
+        initial_sig = self._semantic_signature("queued", initial_phases, None)
+
         # Quiet & log modes emit zero chat bubbles and zero drafts.
         if verbosity in ("quiet", "log"):
+            if verbosity == "log":
+                self.store.append_jsonl_locked(
+                    self.store.paths.tool_progress,
+                    [
+                        {
+                            "ts": current_ts,
+                            "chat_id": chat_id,
+                            "task": message_id,
+                            "tool": "",
+                            "phase": initial_phase["text"],
+                            "progress": None,
+                            "stage": "queued",
+                        }
+                    ],
+                )
             self.store.update_dict(
                 self.store.paths.thinking,
                 lambda cur: {
@@ -345,23 +709,26 @@ class ThinkingManager:
                         "done": False,
                         "last_edit": 0.0,
                         "last_phase": "",
+                        "last_semantic_sig": initial_sig,
                         "stage": "queued",
                         "verbosity": verbosity,
                         "steps": [],
+                        "phases": initial_phases,
+                        "has_specific_phase": False,
                         "worker_active": False,
                         "busy_ack_shown": busy_ack,
+                        "busy_tip_shown": busy_tip,
                         "lang": ui_lang,
                     },
                 },
             )
             return None
 
-        initial_text = self.render_status_text(
-            "queued",
-            {},
+        initial_text = self.render_sequence(
+            initial_phases,
             ui_lang,
             verbosity=verbosity,
-            busy_ack=busy_ack,
+            elapsed_s=0.0,
             busy_tip=busy_tip,
         )
 
@@ -391,11 +758,15 @@ class ThinkingManager:
                             "done": False,
                             "last_edit": current_ts if ok else 0.0,
                             "last_phase": initial_text if ok else "",
+                            "last_semantic_sig": initial_sig if ok else "",
                             "stage": "queued",
                             "verbosity": verbosity,
                             "steps": [],
+                            "phases": initial_phases,
+                            "has_specific_phase": False,
                             "worker_active": False,
                             "busy_ack_shown": busy_ack,
+                            "busy_tip_shown": busy_tip,
                             "lang": ui_lang,
                         },
                     },
@@ -413,6 +784,8 @@ class ThinkingManager:
             phase_text=initial_text,
             verbosity=verbosity,
             busy_ack=busy_ack,
+            busy_tip=busy_tip,
+            initial_phases=initial_phases,
         )
 
     def _start_bubble(
@@ -428,9 +801,33 @@ class ThinkingManager:
         phase_text: str | None = None,
         verbosity: StatusVerbosity | None = None,
         busy_ack: bool = False,
+        busy_tip: bool = False,
+        initial_phases: list[dict[str, Any]] | None = None,
     ) -> int | None:
         eff_verbosity = verbosity or self._effective_verbosity()
-        label = phase_text or t("status.stage.queued", ui_lang)
+        seed_phases = list(
+            initial_phases
+            if initial_phases is not None
+            else [
+                {
+                    "kind": "queued",
+                    "text": t(
+                        "status.phase.busy_queued" if busy_ack else "status.phase.queued",
+                        ui_lang,
+                    ),
+                    "tool": "",
+                    "progress": None,
+                    "ts": now,
+                }
+            ]
+        )
+        label = phase_text or self.render_sequence(
+            seed_phases,
+            ui_lang,
+            verbosity=eff_verbosity,
+            elapsed_s=0.0,
+            busy_tip=busy_tip,
+        )
         buttons = [[{"text": t("thinking.btn.stop", ui_lang), "data": f"stop:{key}"}]]
         bubble_id, _retry = self.send_or_update_status(
             chat_id,
@@ -441,9 +838,18 @@ class ThinkingManager:
             buttons=buttons,
             send_fn=send_fn,
         )
-        self.store.update_dict(
-            self.store.paths.thinking,
-            lambda cur: {
+
+        def _store_bubble(cur: dict[str, Any]) -> dict[str, Any]:
+            existing_raw = cur.get(key)
+            existing: dict[str, Any] = existing_raw if isinstance(existing_raw, dict) else {}
+            raw_existing_phases = existing.get("phases")
+            existing_phases = (
+                list(raw_existing_phases)
+                if isinstance(raw_existing_phases, list) and raw_existing_phases
+                else seed_phases
+            )
+            stage_val = str(existing.get("stage") or "queued")
+            return {
                 **cur,
                 key: {
                     "chat_id": chat_id,
@@ -451,30 +857,25 @@ class ThinkingManager:
                     "draft_id": None,
                     "bubble_id": bubble_id,
                     "thread_id": thread_id,
-                    "start": float(cur.get(key, {}).get("start", now))
-                    if isinstance(cur.get(key), dict)
-                    else now,
+                    "start": float(existing.get("start", now)),
                     "done": False,
                     "last_edit": now,
                     "last_phase": label,
-                    "stage": str(cur.get(key, {}).get("stage") or "queued")
-                    if isinstance(cur.get(key), dict)
-                    else "queued",
-                    "tool": str(cur.get(key, {}).get("tool") or "")
-                    if isinstance(cur.get(key), dict)
-                    else "",
-                    "steps": list(cur.get(key, {}).get("steps") or [])
-                    if isinstance(cur.get(key), dict)
-                    else [],
+                    "last_semantic_sig": self._semantic_signature(stage_val, existing_phases, None),
+                    "stage": stage_val,
+                    "tool": str(existing.get("tool") or ""),
+                    "steps": list(existing.get("steps") or []),
+                    "phases": existing_phases,
+                    "has_specific_phase": bool(existing.get("has_specific_phase", False)),
                     "verbosity": eff_verbosity,
-                    "worker_active": bool(cur.get(key, {}).get("worker_active", False))
-                    if isinstance(cur.get(key), dict)
-                    else False,
-                    "busy_ack_shown": busy_ack,
+                    "worker_active": bool(existing.get("worker_active", False)),
+                    "busy_ack_shown": busy_ack or bool(existing.get("busy_ack_shown", False)),
+                    "busy_tip_shown": busy_tip or bool(existing.get("busy_tip_shown", False)),
                     "lang": ui_lang,
                 },
-            },
-        )
+            }
+
+        self.store.update_dict(self.store.paths.thinking, _store_bubble)
         return bubble_id
 
     def update_phase(
@@ -487,15 +888,12 @@ class ThinkingManager:
         tool: str | None = None,
         now: float | None = None,
     ) -> None:
-        """Record sanitized worker progress/tool, mark Muse verified online, & update status."""
-        clean_text = sanitize_status_detail(text, max_len=80)
+        """Record sanitized worker progress/tool, accumulate sequence, & update status."""
+        clean_text = sanitize_status_detail(text, max_len=120)
         clean_tool = sanitize_status_detail(tool, max_len=40) if tool else ""
-        label = clean_text
-        if progress is not None:
-            clamped = max(0, min(100, int(progress)))
-            filled = round(clamped / 10)
-            bar = f"{'▰' * filled}{'▱' * (10 - filled)} {clamped}%"
-            label = f"{clean_text}\n{bar}" if clean_text else bar
+        clamped_progress = max(0, min(100, int(progress))) if progress is not None else None
+        bar = _format_progress_bar(clamped_progress)
+        label = f"{clean_text}\n{bar}" if (clean_text and bar) else (clean_text or bar)
         target_key = task_key(chat_id, task_id) if task_id is not None else None
         chat_prefix = f"{chat_id}:"
         current_ts = float(now) if now is not None else self._clock()
@@ -503,6 +901,9 @@ class ThinkingManager:
 
         # Worker reporting phase/tool is a verified Muse-side liveness signal.
         self.presence.record_verified_muse_activity(source="worker_phase", now=current_ts)
+
+        if not clean_text and not clean_tool:
+            return
 
         matched_records: list[tuple[str, dict[str, Any]]] = []
 
@@ -518,6 +919,48 @@ class ThinkingManager:
                 )
                 if not is_match:
                     continue
+                ui_lang = str(v.get("lang") or self.store.resolve_language())
+                phases = self._normalize_phases(v, ui_lang)
+                if phases and phases[-1].get("kind") in ("queued", "asleep_queued"):
+                    if not any(p.get("kind") == "woke" for p in phases):
+                        phases.append(
+                            {
+                                "kind": "woke",
+                                "text": t("status.phase.muse_woke", ui_lang),
+                                "tool": "",
+                                "progress": None,
+                                "ts": current_ts,
+                            }
+                        )
+                elif phases and phases[-1].get("kind") == "generic":
+                    phases.pop()
+
+                phase_display = (
+                    clean_text
+                    if clean_text
+                    else t("status.stage.running_tool", ui_lang, tool=clean_tool)
+                )
+                if (
+                    phases
+                    and phases[-1].get("kind") == "specific"
+                    and phases[-1].get("text") == phase_display
+                    and str(phases[-1].get("tool") or "") == clean_tool
+                ):
+                    if clamped_progress is not None:
+                        phases[-1] = {**phases[-1], "progress": clamped_progress}
+                else:
+                    phases.append(
+                        {
+                            "kind": "specific",
+                            "text": phase_display,
+                            "tool": clean_tool,
+                            "progress": clamped_progress,
+                            "ts": current_ts,
+                        }
+                    )
+                    if len(phases) > _MAX_STORED_PHASES:
+                        phases = phases[-_MAX_STORED_PHASES:]
+
                 steps = [str(s) for s in (v.get("steps") or []) if isinstance(s, str)]
                 step_entry = (
                     f"{clean_tool}: {clean_text}"
@@ -525,13 +968,15 @@ class ThinkingManager:
                     else (clean_text or clean_tool)
                 )
                 if step_entry and (not steps or steps[-1] != step_entry):
-                    steps = [*steps, step_entry][-_MAX_STEPS:]
+                    steps = [*steps, step_entry][-_MAX_STORED_PHASES:]
                 updated = {
                     **v,
-                    "phase": label,
+                    "phase": label or phase_display,
                     "tool": clean_tool or str(v.get("tool") or ""),
-                    "stage": "running_tool" if clean_tool else "worker_running",
+                    "stage": "running_tool" if clean_tool else "specific_phase",
                     "steps": steps,
+                    "phases": phases,
+                    "has_specific_phase": True,
                     "worker_active": True,
                 }
                 out[k] = updated
@@ -553,7 +998,7 @@ class ThinkingManager:
                     "task": task_id,
                     "tool": clean_tool,
                     "phase": clean_text,
-                    "progress": progress,
+                    "progress": clamped_progress,
                 }
             ],
         )
@@ -578,14 +1023,22 @@ class ThinkingManager:
             if mode == "silent":
                 continue
             ui_lang = str(rec.get("lang") or self.store.resolve_language())
-            stage, info = self.resolve_stage(key, rec, current_ts)
-            rendered = self.render_status_text(
-                stage,
-                info,
+            phases = self._normalize_phases(rec, ui_lang)
+            approval_info = self._approval_info(key, rec, current_ts)
+            stage = (
+                "waiting_approval"
+                if approval_info is not None
+                else ("running_tool" if clean_tool else "specific_phase")
+            )
+            elapsed_s = max(0.0, current_ts - float(rec.get("start", current_ts)))
+            rendered = self.render_sequence(
+                phases,
                 ui_lang,
                 verbosity=verbosity,
-                steps=rec.get("steps") or (),
+                elapsed_s=elapsed_s,
+                approval_info=approval_info,
             )
+            sem_sig = self._semantic_signature(stage, phases, approval_info)
             if mode == "draft":
                 draft_id = rec.get("draft_id")
                 if not isinstance(draft_id, int) or draft_id <= 0:
@@ -601,11 +1054,13 @@ class ThinkingManager:
                     now=current_ts,
                 )
                 if ok:
-                    self._record_draft_edit(key, current_ts, rendered)
+                    self._record_draft_edit(key, current_ts, rendered, sem_sig)
                 elif not res.get("rate_limited") and not res.get("skipped"):
                     self._disable_draft_for_task(key)
             else:
-                self._push_bubble_update(key, rec, rendered, current_ts, stage)
+                self._push_bubble_update(
+                    key, rec, rendered, current_ts, stage, semantic_sig=sem_sig
+                )
 
     def refresh_task_status(
         self,
@@ -628,14 +1083,20 @@ class ThinkingManager:
         if self.store.is_cancelled(chat_id, task_id):
             return
         ui_lang = str(rec.get("lang") or self.store.resolve_language())
-        stage, info = self.resolve_stage(key, rec, current_ts)
-        rendered = self.render_status_text(
-            stage,
-            info,
+        phases, stage, approval_info, has_specific, changed = self._sync_phases_for_tick(
+            key, rec, ui_lang, current_ts
+        )
+        if changed:
+            self._persist_phases(key, phases, has_specific)
+        elapsed_s = max(0.0, current_ts - float(rec.get("start", current_ts)))
+        rendered = self.render_sequence(
+            phases,
             ui_lang,
             verbosity=verbosity,
-            steps=rec.get("steps") or (),
+            elapsed_s=elapsed_s,
+            approval_info=approval_info,
         )
+        sem_sig = self._semantic_signature(stage, phases, approval_info)
         if rec.get("mode") == "draft":
             draft_id = rec.get("draft_id")
             if isinstance(draft_id, int) and draft_id > 0:
@@ -650,9 +1111,9 @@ class ThinkingManager:
                     now=current_ts,
                 )
                 if ok:
-                    self._record_draft_edit(key, current_ts, rendered)
+                    self._record_draft_edit(key, current_ts, rendered, sem_sig)
         else:
-            self._push_bubble_update(key, rec, rendered, current_ts, stage)
+            self._push_bubble_update(key, rec, rendered, current_ts, stage, semantic_sig=sem_sig)
 
     def _push_bubble_update(
         self,
@@ -661,6 +1122,8 @@ class ThinkingManager:
         rendered: str,
         current_ts: float,
         stage: str,
+        *,
+        semantic_sig: str | None = None,
     ) -> None:
         chat_id = rec.get("chat_id", self.config.owner_id)
         ui_lang = str(rec.get("lang") or self.store.resolve_language())
@@ -686,17 +1149,17 @@ class ThinkingManager:
             existing = cur.get(key)
             if not isinstance(existing, dict):
                 return cur
-            return {
-                **cur,
-                key: {
-                    **existing,
-                    "bubble_id": new_bid,
-                    "last_edit": current_ts,
-                    "last_phase": rendered,
-                    "stage": stage,
-                    "retry_until": next_retry,
-                },
+            updated: dict[str, Any] = {
+                **existing,
+                "bubble_id": new_bid,
+                "last_edit": current_ts,
+                "last_phase": rendered,
+                "stage": stage,
+                "retry_until": next_retry,
             }
+            if semantic_sig is not None:
+                updated["last_semantic_sig"] = semantic_sig
+            return {**cur, key: updated}
 
         self.store.update_dict(self.store.paths.thinking, _record)
         log_event(_LOGGER, logging.DEBUG, "status_updated", task_key=key, stage=stage)
@@ -732,7 +1195,19 @@ class ThinkingManager:
             if already_sent or cancelled or expired:
                 if bubble_id is not None:
                     if expired and not already_sent and not cancelled:
-                        timeout_text = self._render_timeout_text(key, rec, current_ts)
+                        ui_lang = str(rec.get("lang") or self.store.resolve_language())
+                        phases = self._normalize_phases(rec, ui_lang)
+                        eff_verb = normalize_status_verbosity(
+                            rec.get("verbosity") or self._effective_verbosity()
+                        )
+                        timeout_text = self.render_sequence(
+                            phases,
+                            ui_lang,
+                            verbosity=eff_verb,
+                            elapsed_s=max(0.0, elapsed),
+                            outcome="failed",
+                            reason=t("status.reason.timeout", ui_lang),
+                        )
                         self.transport.call(
                             "editMessageText",
                             {
@@ -785,6 +1260,9 @@ class ThinkingManager:
         found_draft: list[int | None] = [None]
         found_mode: list[str] = ["bubble"]
         found_thread: list[int | None] = [None]
+        found_verbosity: list[StatusVerbosity] = [self._effective_verbosity()]
+        found_lang: list[str] = [self.store.resolve_language()]
+        found_phases: list[tuple[dict[str, Any], ...]] = [()]
         matched_out: list[str] = []
 
         def _mark_done(cur: dict[str, Any]) -> dict[str, Any]:
@@ -811,6 +1289,12 @@ class ThinkingManager:
                     found_thread[0] = int(rec["thread_id"])
                 if isinstance(rec.get("start"), (int, float)):
                     found_start[0] = float(rec["start"])
+                if rec.get("verbosity") is not None:
+                    found_verbosity[0] = normalize_status_verbosity(rec.get("verbosity"))
+                if isinstance(rec.get("lang"), str) and rec["lang"]:
+                    found_lang[0] = str(rec["lang"])
+                norm_phases = self._normalize_phases(rec, found_lang[0])
+                found_phases[0] = tuple(dict(p) for p in norm_phases)
                 rec["done"] = True
                 out[k] = rec
             return out
@@ -837,6 +1321,9 @@ class ThinkingManager:
             draft_id=found_draft[0],
             mode=found_mode[0],
             thread_id=found_thread[0],
+            verbosity=found_verbosity[0],
+            lang=found_lang[0],
+            phases=found_phases[0],
         )
 
     def consume(
@@ -882,8 +1369,15 @@ class ThinkingManager:
         best_key, _ = max(pool, key=lambda pair: float(pair[1].get("start", 0.0)))
         return best_key
 
-    def cleanup_bubble(self, chat_id: int | str, bubble_id: int | None) -> None:
-        """Delete a leftover thinking bubble (or strip its Stop button if delete fails)."""
+    def cleanup_bubble(
+        self,
+        chat_id: int | str,
+        bubble_id: int | None,
+        *,
+        lang: str | None = None,
+        duration_s: float | None = None,
+    ) -> None:
+        """Delete a leftover status bubble, or edit it into a short completed line on failure."""
         if bubble_id is None:
             return
         res = self.transport.call(
@@ -892,15 +1386,125 @@ class ThinkingManager:
             no_log=True,
         )
         if not res.get("ok"):
+            ui_lang = lang or self.store.resolve_language()
+            dur = _format_elapsed(duration_s if duration_s is not None else 0.0)
+            dur_disp = bidi_ltr(dur) if ui_lang == "fa" else dur
             self.transport.call(
-                "editMessageReplyMarkup",
+                "editMessageText",
                 {
                     "chat_id": chat_id,
                     "message_id": bubble_id,
+                    "text": t("status.final.completed_short", ui_lang, duration=dur_disp),
+                    "parse_mode": "HTML",
                     "reply_markup": build_keyboard([]),
                 },
                 no_log=True,
             )
+
+    def finalize_bubble(
+        self,
+        chat_id: int | str,
+        state: ThinkingState,
+        *,
+        outcome: str = "completed",
+        reason: str = "",
+        now: float | None = None,
+    ) -> None:
+        """Finalize a task's status bubble according to verbosity tier and outcome.
+
+        - `quiet`: zero chat output (deletes any leftover bubble silently).
+        - `normal`: deletes bubble on success (edits to short completed line if delete fails);
+          keeps & edits sequence on failure/cancellation.
+        - `verbose`: keeps completed sequence bubble with all lines checked and total elapsed
+          time; keeps & edits sequence on failure/cancellation.
+        - `log`: writes final scrubbed summary to `tool_progress.jsonl` only (deletes any
+          leftover bubble on success; keeps on failure/cancellation).
+        """
+        current_ts = float(now) if now is not None else self._clock()
+        elapsed_s = max(0.0, current_ts - state.start_ts) if state.start_ts is not None else 0.0
+        ui_lang = state.lang or self.store.resolve_language()
+        verbosity = self._effective_verbosity()
+
+        if verbosity == "log" or state.verbosity == "log":
+            self.store.append_jsonl_locked(
+                self.store.paths.tool_progress,
+                [
+                    {
+                        "ts": current_ts,
+                        "chat_id": chat_id,
+                        "outcome": outcome,
+                        "reason": sanitize_status_detail(reason, max_len=100),
+                        "elapsed_s": round(elapsed_s, 1),
+                        "phases_count": len(state.phases),
+                    }
+                ],
+            )
+
+        if state.bubble_id is None:
+            return
+
+        if verbosity == "quiet":
+            self.cleanup_bubble(chat_id, state.bubble_id, lang=ui_lang, duration_s=elapsed_s)
+            return
+
+        fallback_phases = (
+            state.phases
+            if state.phases
+            else (
+                {
+                    "kind": "queued",
+                    "text": t("status.phase.queued", ui_lang),
+                    "tool": "",
+                    "progress": None,
+                    "ts": state.start_ts or current_ts,
+                },
+            )
+        )
+
+        if outcome in ("failed", "cancelled"):
+            text = self.render_sequence(
+                fallback_phases,
+                ui_lang,
+                verbosity=verbosity,
+                elapsed_s=elapsed_s,
+                outcome=outcome,
+                reason=reason,
+            )
+            self.transport.call(
+                "editMessageText",
+                {
+                    "chat_id": chat_id,
+                    "message_id": state.bubble_id,
+                    "text": text,
+                    "parse_mode": "HTML",
+                    "reply_markup": build_keyboard([]),
+                },
+                no_log=True,
+            )
+            return
+
+        if verbosity == "verbose":
+            text = self.render_sequence(
+                fallback_phases,
+                ui_lang,
+                verbosity="verbose",
+                elapsed_s=elapsed_s,
+                outcome="completed",
+            )
+            self.transport.call(
+                "editMessageText",
+                {
+                    "chat_id": chat_id,
+                    "message_id": state.bubble_id,
+                    "text": text,
+                    "parse_mode": "HTML",
+                    "reply_markup": build_keyboard([]),
+                },
+                no_log=True,
+            )
+            return
+
+        self.cleanup_bubble(chat_id, state.bubble_id, lang=ui_lang, duration_s=elapsed_s)
 
     def _default_fallback_send(
         self,
@@ -1018,13 +1622,17 @@ class ThinkingManager:
 
             if not self.streamer.is_enabled():
                 src_mid = key.split(":")[-1]
-                stage, info = self.resolve_stage(key, latest, current_ts)
-                rendered = self.render_status_text(
-                    stage,
-                    info,
+                phases, _stage, approval_info, has_specific, changed = self._sync_phases_for_tick(
+                    key, latest, ui_lang, current_ts
+                )
+                if changed:
+                    self._persist_phases(key, phases, has_specific)
+                rendered = self.render_sequence(
+                    phases,
                     ui_lang,
                     verbosity=verbosity,
-                    steps=latest.get("steps") or (),
+                    elapsed_s=max(0.0, elapsed),
+                    approval_info=approval_info,
                 )
                 self._start_bubble(
                     key=key,
@@ -1036,21 +1644,27 @@ class ThinkingManager:
                     now=current_ts,
                     phase_text=rendered,
                     verbosity=verbosity,
+                    initial_phases=phases,
                 )
                 return
 
-            stage, info = self.resolve_stage(key, latest, current_ts)
-            label = self.render_status_text(
-                stage,
-                info,
+            phases, stage, approval_info, has_specific, changed = self._sync_phases_for_tick(
+                key, latest, ui_lang, current_ts
+            )
+            if changed:
+                self._persist_phases(key, phases, has_specific)
+            label = self.render_sequence(
+                phases,
                 ui_lang,
                 verbosity=verbosity,
-                steps=latest.get("steps") or (),
+                elapsed_s=max(0.0, elapsed),
+                approval_info=approval_info,
             )
+            sem_sig = self._semantic_signature(stage, phases, approval_info)
             last_edit = float(latest.get("last_edit", 0.0))
-            last_phase = str(latest.get("last_phase") or "")
+            last_sem_sig = str(latest.get("last_semantic_sig") or "")
 
-            phase_changed = label != last_phase
+            phase_changed = sem_sig != last_sem_sig
             keepalive_due = (
                 current_ts - last_edit
             ) >= self.config.timing.draft_keepalive_interval_s
@@ -1066,7 +1680,7 @@ class ThinkingManager:
                 now=current_ts,
             )
             if ok:
-                self._record_draft_edit(key, current_ts, label)
+                self._record_draft_edit(key, current_ts, label, sem_sig)
                 return
             if res.get("rate_limited"):
                 return
@@ -1082,6 +1696,7 @@ class ThinkingManager:
                 now=current_ts,
                 phase_text=label,
                 verbosity=verbosity,
+                initial_phases=phases,
             )
 
     def _tick_bubble(
@@ -1110,12 +1725,33 @@ class ThinkingManager:
 
             ui_lang = str(latest.get("lang") or self.store.resolve_language())
             if elapsed > self.config.timing.thinking_timeout_s:
+                phases, _stage, approval_info, _has_specific, _changed = self._sync_phases_for_tick(
+                    key, latest, ui_lang, current_ts
+                )
+                if approval_info is not None:
+                    timeout_text = self.render_sequence(
+                        phases,
+                        ui_lang,
+                        verbosity=verbosity,
+                        elapsed_s=max(0.0, elapsed),
+                        outcome="active",
+                        approval_info=approval_info,
+                    )
+                else:
+                    timeout_text = self.render_sequence(
+                        phases,
+                        ui_lang,
+                        verbosity=verbosity,
+                        elapsed_s=max(0.0, elapsed),
+                        outcome="failed",
+                        reason=t("status.reason.timeout", ui_lang),
+                    )
                 self.transport.call(
                     "editMessageText",
                     {
                         "chat_id": chat_id,
                         "message_id": bubble_id,
-                        "text": self._render_timeout_text(key, latest, current_ts),
+                        "text": timeout_text,
                         "parse_mode": "HTML",
                         "reply_markup": build_keyboard([]),
                     },
@@ -1129,20 +1765,43 @@ class ThinkingManager:
             if current_ts - last_edit < self.config.timing.thinking_edit_interval_s:
                 return
 
-            stage, info = self.resolve_stage(key, latest, current_ts)
-            rendered = self.render_status_text(
-                stage,
-                info,
+            phases, stage, approval_info, has_specific, changed = self._sync_phases_for_tick(
+                key, latest, ui_lang, current_ts
+            )
+            if changed:
+                self._persist_phases(key, phases, has_specific)
+                latest = {**latest, "phases": phases, "has_specific_phase": has_specific}
+            rendered = self.render_sequence(
+                phases,
                 ui_lang,
                 verbosity=verbosity,
-                steps=latest.get("steps") or (),
-                busy_ack=bool(latest.get("busy_ack_shown", False)),
+                elapsed_s=max(0.0, elapsed),
+                approval_info=approval_info,
+                busy_tip=bool(latest.get("busy_tip_shown", False)),
             )
             last_phase = str(latest.get("last_phase") or "")
             if rendered == last_phase:
                 return
+            sem_sig = self._semantic_signature(stage, phases, approval_info)
+            self._push_bubble_update(key, latest, rendered, current_ts, stage, semantic_sig=sem_sig)
 
-            self._push_bubble_update(key, latest, rendered, current_ts, stage)
+    def _persist_phases(
+        self, target_key: str, phases: list[dict[str, Any]], has_specific: bool
+    ) -> None:
+        def _apply(cur: dict[str, Any]) -> dict[str, Any]:
+            existing = cur.get(target_key)
+            if not isinstance(existing, dict):
+                return cur
+            return {
+                **cur,
+                target_key: {
+                    **existing,
+                    "phases": phases,
+                    "has_specific_phase": has_specific or bool(existing.get("has_specific_phase")),
+                },
+            }
+
+        self.store.update_dict(self.store.paths.thinking, _apply)
 
     def _mark_key_done(self, target_key: str) -> None:
         def _apply(cur: dict[str, Any]) -> dict[str, Any]:
@@ -1166,16 +1825,22 @@ class ThinkingManager:
 
         self.store.update_dict(self.store.paths.thinking, _apply)
 
-    def _record_draft_edit(self, target_key: str, edit_ts: float, phase_label: str) -> None:
+    def _record_draft_edit(
+        self,
+        target_key: str,
+        edit_ts: float,
+        phase_label: str,
+        semantic_sig: str | None = None,
+    ) -> None:
         def _apply(cur: dict[str, Any]) -> dict[str, Any]:
-            return {
-                k: (
-                    {**v, "last_edit": edit_ts, "last_phase": phase_label}
-                    if k == target_key and isinstance(v, dict)
-                    else v
-                )
-                for k, v in cur.items()
-            }
+            out = dict(cur)
+            existing = out.get(target_key)
+            if isinstance(existing, dict):
+                updated = {**existing, "last_edit": edit_ts, "last_phase": phase_label}
+                if semantic_sig is not None:
+                    updated["last_semantic_sig"] = semantic_sig
+                out[target_key] = updated
+            return out
 
         self.store.update_dict(self.store.paths.thinking, _apply)
 

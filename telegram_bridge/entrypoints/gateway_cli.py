@@ -68,6 +68,8 @@ def build_arg_parser(default_owner_id: int) -> argparse.ArgumentParser:
     s.add_argument("--no-thinking", action="store_true")
     s.add_argument("--no-timer", action="store_true")
     s.add_argument("--keep-typing", action="store_true")
+    s.add_argument("--failed", action="store_true")
+    s.add_argument("--fail-reason")
     s.add_argument("--no-log", action="store_true")
 
     e = sub.add_parser("edit")
@@ -300,6 +302,8 @@ def dispatch_cli(gateway: TelegramGateway, args: argparse.Namespace) -> ApiRespo
             suggest=args.suggest,
             rich=args.rich,
             idempotency_key=getattr(args, "idempotency_key", None),
+            failed=getattr(args, "failed", False),
+            fail_reason=getattr(args, "fail_reason", None),
         )
 
     if cmd == "edit":
