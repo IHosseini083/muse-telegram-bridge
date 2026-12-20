@@ -67,12 +67,16 @@ def test_stop_cancel_continue_and_clean_bubble_cleanup(bridge_env: BridgeEnv) ->
     # Log progress step
     bridge_env.daemon.thinking.update_phase(owner, 60, "🔎 step 1", progress=50)
 
-    # Stop active task -> deletes thinking bubble, records cancel, offers Continue
-    # Note: "do heavy task" auto-detected English so stop UI renders in English.
+    # Stop active task -> preserves bubble sequence (edits with stopped status), records cancel,
+    # offers Continue. Note: "do heavy task" auto-detected English so stop UI renders in English.
     bridge_env.transport.clear()
     bridge_env.daemon.commands.stop_flow(owner, f"{owner}:60")
     assert bridge_env.store.is_cancelled(owner, 60)
-    assert any(m == "deleteMessage" for m, _ in bridge_env.transport.calls)
+    assert not any(m == "deleteMessage" for m, _ in bridge_env.transport.calls)
+    edits = [p for m, p in bridge_env.transport.calls if m == "editMessageText"]
+    assert edits
+    assert "step 1" in edits[-1]["text"]
+    assert edits[-1]["reply_markup"] == {"inline_keyboard": []}
     assert any("Continue" in str(p) for _, p in bridge_env.transport.calls)
 
     # Cancelled task refuses further sends

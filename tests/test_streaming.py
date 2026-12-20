@@ -214,12 +214,13 @@ def test_draft_rejection_falls_back_silently_to_bubble(tmp_path: Path) -> None:
     rec = store.read_dict(store.paths.thinking)[f"{owner}:80"]
     assert rec["mode"] == "bubble"
 
-    # Final single-part reply edits the fallback bubble in place (no lost reply, no draft calls)
+    # Normal tier deletes the fallback bubble and delivers the final reply (no draft calls)
     transport.clear()
     res = gateway.send_text(owner, "پاسخ نهایی برای کاربر بعد از بازگشت به حباب.", reply_to=80)
     assert res["ok"] is True
     assert not any(m == "sendMessageDraft" for m, _ in transport.calls)
-    assert any(m == "editMessageText" and p["message_id"] == bubble_id for m, p in transport.calls)
+    assert any(m == "deleteMessage" and p["message_id"] == bubble_id for m, p in transport.calls)
+    assert any(m == "sendMessage" for m, _ in transport.calls)
 
 
 def test_stopped_message_generation_matches_draft_id_and_tiebreaker(tmp_path: Path) -> None:
