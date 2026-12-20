@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-20
+
 ### Added
 - **Heartbeat probe provisioning lifecycle (`telegram_bridge/domain/heartbeat.py`, `domain/router.py`, `domain/commands_status.py`, `entrypoints/daemon.py`, `entrypoints/gateway_cli.py`, `models.py`, `logging_utils.py`, `presentation/i18n.py`):**
   - Enabling `/heartbeat` or re-arming after 12 h dormancy records durable `pending_provision` state in `heartbeat.json`; disabling records `pending_removal`. Pending directives are surfaced to workers via `probe_action` in `inbox.jsonl` and `bin/tg.py probe-status`.
