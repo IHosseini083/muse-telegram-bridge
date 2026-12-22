@@ -212,7 +212,7 @@ class UserSettings(TypedDict, total=False):
     idle_threshold_day_min: int
     idle_threshold_night_min: int
     probe_min_interval_min: int
-    max_wakes_per_day: int
+    max_wakes_per_day: int | None
     task_no_progress_s: int
     learned_routine_enabled: bool
     auto_update: bool
@@ -337,6 +337,11 @@ class HeartbeatState(TypedDict, total=False):
     last_error_class: str
     wakes: list[HeartbeatWakeRecord]
     wake_counts_by_day: dict[str, int]
+    probe_counts_by_day: dict[str, int]
+    last_probe_cron_ts: float
+    last_probe_skip_reason: str
+    last_probe_skip_ts: float
+    consecutive_skipped_probes: int
     owner_hour_histogram: dict[str, int]
     learned_quiet_from: str
     learned_quiet_to: str
@@ -378,6 +383,15 @@ class HeartbeatSnapshot(TypedDict):
     inbox_overflow_count: int
     probe_schedule_state: str
     last_probe_check_ts: float
+    probes_today: int
+    max_probes_per_day: int
+    probe_cron_alive: bool
+    last_probe_cron_ts: float
+    last_probe_ts: float
+    probe_skip_reason: str
+    last_probe_skip_reason: str
+    last_probe_skip_ts: float
+    consecutive_skipped_probes: int
     live_verified: bool
     probe_provisioning_state: str
     probe_id: str

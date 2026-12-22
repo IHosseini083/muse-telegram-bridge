@@ -10,6 +10,7 @@ from typing import Any
 
 from telegram_bridge import __version__
 from telegram_bridge.config import BridgeConfig
+from telegram_bridge.domain.heartbeat import HeartbeatService
 from telegram_bridge.logging_utils import scrub_secrets
 from telegram_bridge.state.locking import ensure_private_dir, set_private_mode
 from telegram_bridge.state.metrics import MetricsStore
@@ -28,7 +29,7 @@ def build_redacted_diag_bundle(
     config: BridgeConfig,
     store: StateStore,
     metrics: MetricsStore,
-    heartbeat: Any = None,
+    heartbeat: HeartbeatService | None = None,
     *,
     last_error: str = "",
     last_error_class: str = "",
@@ -150,7 +151,7 @@ def export_redacted_diag_bundle(
     config: BridgeConfig,
     store: StateStore,
     metrics: MetricsStore,
-    heartbeat: Any = None,
+    heartbeat: HeartbeatService | None = None,
     *,
     last_error: str = "",
     last_error_class: str = "",

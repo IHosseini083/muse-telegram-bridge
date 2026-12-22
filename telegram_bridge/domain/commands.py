@@ -66,7 +66,7 @@ class CommandHandler:
         last_error_getter: Callable[[], str] | None = None,
         send_media_fn: Callable[..., ApiResponse] | None = None,
         metrics: MetricsStore | None = None,
-        heartbeat: Any = None,
+        heartbeat: HeartbeatService | None = None,
         presence: PresenceService | None = None,
         updater: Any = None,
     ) -> None:

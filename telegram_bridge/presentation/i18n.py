@@ -133,6 +133,7 @@ FA_CATALOG: dict[str, str] = {
     "status.muse_unverified": "تأیید نشده — ممکن است خواب باشد",
     "status.queue_summary": "ورودی {inbox_n} · سرریز {overflow_n} · فعال {pending_n}",
     "probe.state.active": "فعال ✅",
+    "probe.state.skipped": "ردشده (پایش واقعی اجرا نشد) ⏭",
     "probe.state.pending_provision": "در انتظار راه‌اندازی توسط Muse ⏳",
     "probe.state.stale": "قدیمی / متوقف — خراب ⚠️",
     "probe.state.pending_removal": "در انتظار حذف توسط Muse ⏳",
@@ -220,6 +221,10 @@ FA_CATALOG: dict[str, str] = {
         f"بیداری بعدی Muse باید زمان‌بندی را تعمیر و با {LRI}bin/tg.py probe-provisioned{PDI} "
         "ثبت کند."
     ),
+    "doctor.chk.probe_skipped": "پایش ضربان رد شد ({probe_state} — {skip_reason})",
+    "doctor.fix.probe_skipped": (
+        f"دلیل ردشدن را در {LRI}/heartbeat{PDI} ببین (مثل سقف روزانه، خواب مجاز یا قطع ۱۲ ساعته)."
+    ),
     "doctor.chk.probe_remove": "حذف پایش ضربان در انتظار تأیید ({probe_state})",
     "doctor.fix.probe_remove": (
         f"در بیداری بعدی Muse، پایش زمان‌بندی‌شده حذف و با {LRI}bin/tg.py probe-removed{PDI} "
@@ -285,6 +290,9 @@ FA_CATALOG: dict[str, str] = {
         "حالت: <b>{mode}</b>\n"
         "دلیل سطح: {reason}\n"
         "زمان‌بندی پایش (Probe): {probe_state}\n"
+        "وضعیت کران: {cron_status}\n"
+        "آخرین بررسی واقعی: {last_real_probe} · امروز: {probes_today}\n"
+        "دلیل ردشدن: {skip_reason}\n"
         "منطقه زمانی: {tz} · ساعت محلی: {local_time}\n"
         "انقضای اجاره فعال: {lease_expiry}\n"
         "آخرین تعامل مالک: {last_owner_ago} · تا قطع ۱۲ ساعته: {cutoff_remaining}\n"
@@ -310,6 +318,13 @@ FA_CATALOG: dict[str, str] = {
     "hb.mode.dormant_manual_wake": "غیرفعال ۱۲ ساعته (نیاز به بیداری دستی)",
     "hb.mode.provisioning_pending": "روشن — در انتظار راه‌اندازی پایش توسط Muse",
     "hb.mode.probe_broken": "روشن — پایش متوقف/خراب (پوشش بیداری کار نمی‌کند)",
+    "hb.mode.probe_skipped": "روشن — کران فعال اما پایش واقعی رد شد",
+    "hb.cron.running": "در حال اجرا (آخرین تیک {ago} پیش)",
+    "hb.cron.stopped": "متوقف / قدیمی (آخرین تیک {ago} پیش)",
+    "hb.cron.never": "هنوز اجرا نشده",
+    "hb.probe.last_real": "{time} ({ago} پیش)",
+    "hb.probe.last_real_never": "هرگز اجرا نشده",
+    "hb.skip.none": "ندارد",
     "hb.probe.meta": "شناسه: {probe_id} · برنامه: {schedule}",
     "hb.probe.broken_fix": (
         "⚠️ <b>اقدام لازم:</b> پایش زمان‌بندی‌شده متوقف است؛ تا وقتی Muse دوباره بیدار نشود "
@@ -322,6 +337,7 @@ FA_CATALOG: dict[str, str] = {
     ),
     "hb.reason.kill_switch": "ضربان با دستور خاموش شده است",
     "hb.reason.dormant_cutoff": "بیش از ۱۲ ساعت بدون تعامل مالک",
+    "hb.reason.no_owner_interaction": "هنوز تعاملی از مالک ثبت نشده است",
     "hb.reason.explicit_awake": f"اجاره دستی {LRI}/awake{PDI} فعال است",
     "hb.reason.active_lease": "تعامل اخیر مالک در پنجره اجاره کامل",
     "hb.reason.active_task": "کار در حال اجرا یا یادآوری/تأیید پیش‌رو مانع خواب است",
@@ -733,6 +749,7 @@ EN_CATALOG: dict[str, str] = {
     "status.muse_unverified": "unverified — may be asleep",
     "status.queue_summary": "inbox {inbox_n} · overflow {overflow_n} · active {pending_n}",
     "probe.state.active": "active ✅",
+    "probe.state.skipped": "skipped (real probe did not run) ⏭",
     "probe.state.pending_provision": "pending provisioning by Muse ⏳",
     "probe.state.stale": "stale / stopped — broken ⚠️",
     "probe.state.pending_removal": "pending removal by Muse ⏳",
@@ -822,6 +839,11 @@ EN_CATALOG: dict[str, str] = {
         "Repair the scheduled probe on next Muse wake and record it with "
         "bin/tg.py probe-provisioned."
     ),
+    "doctor.chk.probe_skipped": "Heartbeat probe skipped ({probe_state} — {skip_reason})",
+    "doctor.fix.probe_skipped": (
+        "Check /heartbeat for the active skip reason "
+        "(e.g. daily cap, sleep-allowed, or 12h cutoff)."
+    ),
     "doctor.chk.probe_remove": "Heartbeat probe removal pending ({probe_state})",
     "doctor.fix.probe_remove": (
         "On next Muse wake, remove/disable the scheduled probe and run bin/tg.py probe-removed."
@@ -886,6 +908,9 @@ EN_CATALOG: dict[str, str] = {
         "Mode: <b>{mode}</b>\n"
         "Tier reason: {reason}\n"
         "Probe schedule: {probe_state}\n"
+        "Cron status: {cron_status}\n"
+        "Last real probe: {last_real_probe} · Today: {probes_today}\n"
+        "Skip reason: {skip_reason}\n"
         "Timezone: {tz} · Local time: {local_time}\n"
         "Active lease expiry: {lease_expiry}\n"
         "Last owner activity: {last_owner_ago} · Until 12h cutoff: {cutoff_remaining}\n"
@@ -911,6 +936,13 @@ EN_CATALOG: dict[str, str] = {
     "hb.mode.dormant_manual_wake": "Dormant (12h cutoff — manual wake required)",
     "hb.mode.provisioning_pending": "On — probe provisioning pending (waiting for Muse)",
     "hb.mode.probe_broken": "On — probe stale/stopped (wake coverage NOT working)",
+    "hb.mode.probe_skipped": "On — cron alive, but real probe skipped",
+    "hb.cron.running": "running (last tick {ago} ago)",
+    "hb.cron.stopped": "stopped / stale (last tick {ago} ago)",
+    "hb.cron.never": "never ran",
+    "hb.probe.last_real": "{time} ({ago} ago)",
+    "hb.probe.last_real_never": "never ran",
+    "hb.skip.none": "none",
     "hb.probe.meta": "id: {probe_id} · schedule: {schedule}",
     "hb.probe.broken_fix": (
         "⚠️ <b>Fix required:</b> The scheduled probe is stale/stopped, so wake coverage is NOT "
@@ -924,6 +956,7 @@ EN_CATALOG: dict[str, str] = {
     ),
     "hb.reason.kill_switch": "Heartbeat disabled via kill switch",
     "hb.reason.dormant_cutoff": "12+ hours with no owner interaction",
+    "hb.reason.no_owner_interaction": "No owner interaction recorded yet",
     "hb.reason.explicit_awake": "Explicit /awake lease is active",
     "hb.reason.active_lease": "Recent owner activity within full-rate lease window",
     "hb.reason.active_task": (

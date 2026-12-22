@@ -7,7 +7,7 @@
 # 2. Ensure `listener.py` is running (`ensure-listener.sh`) and let it settle (${TG_PROBE_SETTLE_S:-4}s)
 #    so Telegram pending updates land in `inbox.jsonl`.
 # 3. Atomic drain under shared `drain.lock` + `inbox.lock` (`heartbeat-probe --drain`):
-#    - Counts every executed probe against `max_wakes_per_day` (even if empty).
+#    - Counts every executed probe against `probe_counts_by_day` (interval-derived daily cap, overridable via `max_wakes_per_day`, even if empty).
 #    - Moves `inbox.jsonl` -> `inbox.archive.jsonl` (promoting `inbox.overflow.jsonl` if present).
 #    - Coordinates with `hooks/telegram-inbox.sh` via `drain.lock` (`already_draining` -> exits 0).
 # 4. Outputs JSON (including `"messages"`) to stdout ONLY when `"action": "process_inbox"`,

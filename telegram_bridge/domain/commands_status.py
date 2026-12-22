@@ -303,16 +303,26 @@ class StatusCommands:
 
         hb_enabled = bool(hb_snap["enabled"])
         probe_raw = str(hb_snap.get("probe_schedule_state") or "inactive")
+        skip_code = str(
+            hb_snap.get("probe_skip_reason") or hb_snap.get("last_probe_skip_reason") or ""
+        )
         if not hb_enabled:
             hb_mode_key = "hb.mode.off"
         elif probe_raw == "stale":
             hb_mode_key = "hb.mode.probe_broken"
         elif probe_raw == "pending_provision":
             hb_mode_key = "hb.mode.provisioning_pending"
+        elif probe_raw == "skipped" and hb_snap["state"] not in (
+            "dormant_manual_wake",
+            "sleep_allowed",
+        ):
+            hb_mode_key = "hb.mode.probe_skipped"
         else:
             hb_mode_key = f"hb.mode.{hb_snap['state']}"
         hb_state = t(hb_mode_key, lang)
-        probe_state = t(f"probe.state.{probe_raw}", lang)
+        probe_state_html = html.escape(t(f"probe.state.{probe_raw}", lang))
+        if probe_raw == "skipped" and skip_code:
+            probe_state_html += f" ({bidi_ltr(html.escape(skip_code))})"
 
         inbox_n = len(self.ctx.store.read_jsonl(self.ctx.store.paths.inbox))
         overflow_n = self.ctx.store.overflow_count()
@@ -331,7 +341,7 @@ class StatusCommands:
             "listener_state": listener_state,
             "muse_state": muse_state,
             "hb_state": html.escape(hb_state),
-            "probe_state": html.escape(probe_state),
+            "probe_state": probe_state_html,
             "queue_state": queue_str,
             "last_owner_ago": last_owner_str,
             "live_verified": "1" if hb_snap.get("live_verified") else "0",
@@ -540,11 +550,24 @@ class StatusCommands:
         )
 
         hb_enabled = bool(settings.get("heartbeat_enabled", False))
-        probe_state, _probe_ts = self._heartbeat_svc().probe_schedule_state(now)
+        hb_snap = self._heartbeat_svc().status_snapshot(now)
+        probe_state = str(hb_snap.get("probe_schedule_state") or "inactive")
         probe_label = t(f"probe.state.{probe_state}", lang)
+        skip_code = str(
+            hb_snap.get("probe_skip_reason") or hb_snap.get("last_probe_skip_reason") or ""
+        )
+        skip_reason_label = ""
+        if skip_code:
+            skip_reason_label = (
+                f"{t(f'hb.reason.{skip_code}', lang, threshold=hb_snap['threshold_min'])}"
+                f" ({bidi_ltr(html.escape(skip_code))})"
+            )
         if hb_enabled and probe_state == "active":
             probe_ok = True
             probe_chk_key, probe_fix_key = "doctor.chk.probe", "doctor.fix.probe"
+        elif hb_enabled and probe_state == "skipped":
+            probe_ok = False
+            probe_chk_key, probe_fix_key = "doctor.chk.probe_skipped", "doctor.fix.probe_skipped"
         elif hb_enabled and probe_state == "pending_provision":
             probe_ok = False
             probe_chk_key, probe_fix_key = "doctor.chk.probe_pending", "doctor.fix.probe_pending"
@@ -560,7 +583,12 @@ class StatusCommands:
         checks.append(
             (
                 probe_ok,
-                t(probe_chk_key, lang, probe_state=probe_label),
+                t(
+                    probe_chk_key,
+                    lang,
+                    probe_state=probe_label,
+                    skip_reason=skip_reason_label or t("hb.skip.none", lang),
+                ),
                 t(probe_fix_key, lang),
             )
         )

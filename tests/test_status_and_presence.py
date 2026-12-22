@@ -349,14 +349,31 @@ def test_heartbeat_probe_updates_probe_schedule_and_shows_unproven(bridge_env: B
     bridge_env.store.update_settings({"heartbeat_enabled": True})
     assert hb.probe_schedule_state()[0] == "pending_provision"
 
-    # Check-only touches probe.heartbeat without counting against daily wake cap
+    # Skipped check-only updates cron liveness without pretending a real probe executed.
     hb.run_probe(check_only=True)
-    assert hb.probe_schedule_state()[0] == "active"
+    assert hb.probe_schedule_state()[0] == "skipped"
+    snap_skip = hb.status_snapshot()
+    assert snap_skip["probe_cron_alive"] is True
+    assert snap_skip["last_probe_ts"] == 0.0
+    assert snap_skip["probe_skip_reason"] == "no_owner_interaction"
 
-    # Report explicitly shows probe schedule and unproven notice
+    # Once owner interacts and a real probe executes, state becomes active.
+    hb.record_owner_interaction()
+    res = hb.run_probe()
+    assert res["probed"] is True
+    assert hb.probe_schedule_state()[0] == "active"
+    assert hb.status_snapshot()["last_probe_ts"] > 0.0
+
+    # Report explicitly shows probe schedule, cron status, last real probe, and unproven notice.
     rep_en = hb.render_report("en")
     assert "Probe schedule:" in rep_en
+    assert "Cron status:" in rep_en
+    assert "Last real probe:" in rep_en
+    assert "Skip reason:" in rep_en
     assert "NOT yet proven" in rep_en
     rep_fa = hb.render_report("fa")
     assert "زمان‌بندی پایش" in rep_fa
+    assert "وضعیت کران" in rep_fa
+    assert "آخرین بررسی واقعی" in rep_fa
+    assert "دلیل ردشدن" in rep_fa
     assert "هنوز در تست زنده اثبات نشده" in rep_fa
