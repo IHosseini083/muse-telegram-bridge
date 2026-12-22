@@ -569,9 +569,25 @@ class StateStore:
     # ---------- Typed domain state helpers ----------
 
     def get_settings(self) -> dict[str, Any]:
-        """Return merged user settings (defaults overlaid by persisted settings)."""
+        """Return merged user settings (defaults overlaid by persisted settings).
+
+        One-time migration: settings persisted by v1.5.0 carry the old seeded
+        default ``max_wakes_per_day: 32``. That value was a default, not an
+        owner choice, so it is migrated to ``None`` (interval-derived cap)
+        unless a later explicit update marked it as chosen.
+        """
         merged = self.config.default_settings()
         stored = self.read_dict(self.paths.settings)
+        if stored.get("max_wakes_per_day") == 32 and not stored.get("max_wakes_per_day_explicit"):
+
+            def _migrate(current: dict[str, Any]) -> dict[str, Any]:
+                out = dict(current)
+                if out.get("max_wakes_per_day") == 32 and not out.get("max_wakes_per_day_explicit"):
+                    out["max_wakes_per_day"] = None
+                    out["max_wakes_per_day_explicit"] = True
+                return out
+
+            stored = self.update_dict(self.paths.settings, _migrate)
         merged.update(stored)
         return merged
 
@@ -584,6 +600,8 @@ class StateStore:
             merged = self.config.default_settings()
             merged.update(current)
             merged.update(patch)
+            if "max_wakes_per_day" in patch:
+                merged["max_wakes_per_day_explicit"] = True
             return merged
 
         return self.update_dict(self.paths.settings, _apply)

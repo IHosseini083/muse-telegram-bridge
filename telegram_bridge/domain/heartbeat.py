@@ -8,13 +8,18 @@ import logging
 import os
 import re
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
+from pathlib import Path
 from typing import Any
 
-from telegram_bridge.config import BridgeConfig
+from telegram_bridge.config import (
+    BridgeConfig,
+    normalize_probe_min_interval_min,
+    resolve_max_probes_per_day,
+)
 from telegram_bridge.domain.approvals import ApprovalService
 from telegram_bridge.domain.reminders import ReminderService
 from telegram_bridge.errors import ErrorClass, ValidationError
@@ -39,6 +44,16 @@ from telegram_bridge.tz import format_local_time, is_in_clock_window, resolve_ow
 _LOGGER = get_logger("telegram_bridge.heartbeat")
 _MIN_PROBE_FLOOR_S = 300.0  # Never probe more frequently than once per 5 minutes.
 _DURATION_RE = re.compile(r"^(\d+)\s*(m|min|mins|h|hr|hrs|d)?$", re.I)
+_BLOCKING_OR_PAUSED_SKIP_REASONS: frozenset[str] = frozenset(
+    {
+        "daily_wake_cap",
+        "dormant_cutoff",
+        "sleep_threshold",
+        "timezone_unset",
+        "no_owner_interaction",
+        "kill_switch",
+    }
+)
 
 
 def _boottime_now() -> float:
@@ -143,8 +158,8 @@ class HeartbeatService:
         reminders: ReminderService | None = None,
         approvals: ApprovalService | None = None,
         metrics: MetricsStore | None = None,
-        clock_fn: Any = time.time,
-        mono_fn: Any = _boottime_now,
+        clock_fn: Callable[[], float] = time.time,
+        mono_fn: Callable[[], float] = _boottime_now,
     ) -> None:
         self.config = config
         self.store = store
@@ -199,7 +214,7 @@ class HeartbeatService:
     def _read_hb(self) -> HeartbeatState:
         return dict(self.store.read_dict(self.store.paths.heartbeat))  # type: ignore[return-value]
 
-    def _update_hb(self, updater: Any) -> HeartbeatState:
+    def _update_hb(self, updater: Callable[[dict[str, Any]], dict[str, Any]]) -> HeartbeatState:
         return dict(self.store.update_dict(self.store.paths.heartbeat, updater))  # type: ignore[return-value]
 
     def _effective_policy_bounds(
@@ -388,16 +403,20 @@ class HeartbeatService:
         self._update_hb(_clear)
 
     def _stale_threshold_s(self, settings: Mapping[str, Any]) -> float:
-        base_min = max(5, int(settings.get("probe_min_interval_min") or 15))
+        base_min = normalize_probe_min_interval_min(settings.get("probe_min_interval_min"))
         return max(1800.0, float(base_min * 60) * 3.0)
 
-    def _best_probe_ts(self, hb: Mapping[str, Any]) -> float:
-        last_probe_ts = float(hb.get("last_probe_ts") or 0.0)
-        last_verified_ts = float(hb.get("probe_last_verified_ts") or 0.0)
-        check_ts = 0.0
+    def _touch_probe_file(self, path: Path, now: float) -> None:
+        self.store.touch_heartbeat(path, now)
         with contextlib.suppress(OSError):
-            check_ts = float(self.store.paths.probe_heartbeat.stat().st_mtime)
-        return max(check_ts, last_probe_ts, last_verified_ts)
+            os.utime(path, (now, now))
+
+    def _last_cron_ts(self, hb: Mapping[str, Any]) -> float:
+        rec_ts = float(hb.get("last_probe_cron_ts") or 0.0)
+        file_ts = 0.0
+        with contextlib.suppress(OSError):
+            file_ts = float(self.store.paths.probe_cron_heartbeat.stat().st_mtime)
+        return max(rec_ts, file_ts)
 
     def _request_probe_provision(self, now: float, *, reason: str) -> HeartbeatState:
         def _req(cur: dict[str, Any]) -> dict[str, Any]:
@@ -425,7 +444,11 @@ class HeartbeatService:
             out = dict(cur)
             prov_state = str(cur.get("probe_provisioning_state") or "none")
             probe_id = str(cur.get("probe_id") or "")
-            best_ts = self._best_probe_ts(cur)
+            best_ts = max(
+                float(cur.get("last_probe_ts") or 0.0),
+                float(cur.get("probe_last_verified_ts") or 0.0),
+                self._last_cron_ts(cur),
+            )
             is_fresh_active = (
                 prov_state == "verified_active" and best_ts > 0.0 and (now - best_ts) <= stale_thr
             )
@@ -484,12 +507,13 @@ class HeartbeatService:
             out["probe_last_verified_ts"] = now
             out["probe_stale_notified_ts"] = 0.0
             out["probe_reprovision_requested"] = False
+            out["last_probe_skip_reason"] = ""
+            out["last_probe_skip_ts"] = 0.0
+            out["consecutive_skipped_probes"] = 0
             return out
 
         updated = self._update_hb(_apply)
-        self.store.touch_heartbeat(self.store.paths.probe_heartbeat, now)
-        with contextlib.suppress(OSError):
-            os.utime(self.store.paths.probe_heartbeat, (now, now))
+        self._touch_probe_file(self.store.paths.probe_heartbeat, now)
         self.store.record_muse_activity(source="probe_provisioned", now=now)
         log_event(
             _LOGGER,
@@ -517,11 +541,17 @@ class HeartbeatService:
             out["probe_last_verified_ts"] = now
             out["probe_stale_notified_ts"] = 0.0
             out["probe_reprovision_requested"] = False
+            out["last_probe_cron_ts"] = 0.0
+            out["last_probe_skip_reason"] = ""
+            out["last_probe_skip_ts"] = 0.0
+            out["consecutive_skipped_probes"] = 0
             return out
 
         updated = self._update_hb(_apply)
         with contextlib.suppress(OSError):
             self.store.paths.probe_heartbeat.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            self.store.paths.probe_cron_heartbeat.unlink(missing_ok=True)
         self.store.record_muse_activity(source="probe_removed", now=now)
         log_event(_LOGGER, logging.INFO, "heartbeat_probe_removed", probe_id=removed_id)
         return updated
@@ -533,7 +563,7 @@ class HeartbeatService:
         hb = self._read_hb()
         enabled = bool(settings.get("heartbeat_enabled", False))
         state, _best_ts = self.probe_schedule_state(now)
-        base_min = max(5, int(settings.get("probe_min_interval_min") or 15))
+        base_min = normalize_probe_min_interval_min(settings.get("probe_min_interval_min"))
         if enabled and (
             state in ("pending_provision", "stale") or bool(hb.get("probe_reprovision_requested"))
         ):
@@ -716,7 +746,7 @@ class HeartbeatService:
             reason = "timezone_unset"
         elif last_owner <= 0.0:
             new_state = PresenceState.AWAKE
-            reason = "active_lease"
+            reason = "no_owner_interaction"
         elif explicit_active:
             new_state = PresenceState.LEASE_ACTIVE
             reason = "explicit_awake"
@@ -785,12 +815,15 @@ class HeartbeatService:
         self,
         now_utc: float | None = None,
         now_mono: float | None = None,
+        *,
+        persist: bool = True,
+        record_metrics: bool = True,
     ) -> ProbeDecision:
         """Evaluate whether a scheduled probe is permitted under adaptive & safety guardrails."""
         now = self._now_utc(now_utc)
         mono = self._now_mono(now_mono, now_utc)
         settings = self.store.get_settings()
-        base_min = max(5, int(settings.get("probe_min_interval_min") or 15))
+        base_min = normalize_probe_min_interval_min(settings.get("probe_min_interval_min"))
         base_interval_s = max(_MIN_PROBE_FLOOR_S, float(base_min * 60))
 
         if not settings.get("heartbeat_enabled", False):
@@ -800,27 +833,30 @@ class HeartbeatService:
 
         zone, tz_name, tz_err = resolve_owner_timezone(settings, self.config.timezone)
         if tz_err is not None and tz_name == "UNSET":
-            self.metrics.inc_labeled("probes_skipped_by_tier", "timezone_unset")
+            if record_metrics:
+                self.metrics.inc_labeled("probes_skipped_by_tier", "timezone_unset")
             return ProbeDecision(
                 False, PresenceState.AWAKE, "timezone_unset", None, base_interval_s, 0
             )
 
-        state, reason, threshold_min = self.evaluate_state(now, mono)
+        state, reason, threshold_min = self.evaluate_state(now, mono, persist=persist)
         hb = self._read_hb()
         last_owner = float(hb.get("last_owner_interaction_ts") or 0.0)
         if (
             state in (PresenceState.DORMANT_MANUAL_WAKE, PresenceState.SLEEP_ALLOWED)
             or last_owner <= 0.0
         ):
-            self.metrics.inc_labeled("probes_skipped_by_tier", state.value)
+            if record_metrics:
+                self.metrics.inc_labeled("probes_skipped_by_tier", state.value)
             return ProbeDecision(False, state, reason, None, base_interval_s, threshold_min)
 
         day_key = datetime.fromtimestamp(now, zone).strftime("%Y-%m-%d")
-        raw_day_counts = hb.get("wake_counts_by_day")
+        raw_day_counts = hb.get("probe_counts_by_day")
         day_counts: dict[str, Any] = raw_day_counts if isinstance(raw_day_counts, dict) else {}
-        max_wakes = max(1, int(settings.get("max_wakes_per_day") or 32))
-        if int(day_counts.get(day_key, 0)) >= max_wakes:
-            self.metrics.inc_labeled("probes_skipped_by_tier", "daily_wake_cap")
+        max_probes = resolve_max_probes_per_day(settings)
+        if int(day_counts.get(day_key, 0)) >= max_probes:
+            if record_metrics:
+                self.metrics.inc_labeled("probes_skipped_by_tier", "daily_wake_cap")
             return ProbeDecision(
                 False, state, "daily_wake_cap", None, base_interval_s, threshold_min
             )
@@ -845,11 +881,12 @@ class HeartbeatService:
         streak = int(hb.get("consecutive_empty_probes") or 0) + int(
             hb.get("consecutive_failed_probes") or 0
         )
-        effective_interval = min(14400.0, tier_interval_s * (2 ** min(streak, 3)))
+        effective_interval = min(14400.0, tier_interval_s * float(1 << min(max(0, streak), 3)))
         last_probe = float(hb.get("last_probe_ts") or 0.0)
         if last_probe > 0.0 and (now - last_probe) < effective_interval:
             next_at = last_probe + effective_interval
-            self.metrics.inc_labeled("probes_skipped_by_tier", "interval_backoff")
+            if record_metrics:
+                self.metrics.inc_labeled("probes_skipped_by_tier", "interval_backoff")
             return ProbeDecision(
                 False, state, "interval_backoff", next_at, effective_interval, threshold_min
             )
@@ -870,8 +907,6 @@ class HeartbeatService:
         now = self._now_utc(now_utc)
         mono = self._now_mono(None, now_utc)
         settings = self.store.get_settings()
-        zone, _tz_name, _err = resolve_owner_timezone(settings, self.config.timezone)
-        day_key = datetime.fromtimestamp(now, zone).strftime("%Y-%m-%d")
         cutoff_s = max(3600.0, float(settings.get("inactivity_cutoff_hours") or 12) * 3600.0)
 
         def _apply(cur: dict[str, Any]) -> dict[str, Any]:
@@ -888,13 +923,6 @@ class HeartbeatService:
             }
             wakes.append(dict(wake_rec))
             out["wakes"] = wakes[-100:]
-            counts = (
-                dict(cur.get("wake_counts_by_day") or {})
-                if isinstance(cur.get("wake_counts_by_day"), dict)
-                else {}
-            )
-            counts[day_key] = int(counts.get(day_key, 0)) + 1
-            out["wake_counts_by_day"] = dict(sorted(counts.items())[-7:])
             out["last_wake_processed"] = int(inbox_depth)
             last_owner = float(cur.get("last_owner_interaction_ts") or 0.0)
             elapsed_s = self._elapsed_since_owner(cur, now, mono) if last_owner > 0.0 else 0.0
@@ -927,32 +955,46 @@ class HeartbeatService:
         drain: bool = False,
         check_only: bool = False,
     ) -> ProbeResult:
-        """Minimal silent probe body; counts every executed probe toward the daily wake cap."""
+        """Minimal silent probe body; tracks cron liveness separately from executed probes."""
         now = self._now_utc(now_utc)
         mono = self._now_mono(now_mono, now_utc)
-        # Touch probe.heartbeat so /status, /heartbeat, and /doctor can detect an active cron
-        # (never resets the 12h owner clock and never counts check-only against daily wake cap).
-        self.store.touch_heartbeat(self.store.paths.probe_heartbeat, now)
+        # Touch probe.cron.heartbeat only so skipped runs prove cron is alive without faking
+        # last executed probe freshness or resetting the 12h owner clock.
+        self._touch_probe_file(self.store.paths.probe_cron_heartbeat, now)
         decision = self.should_probe(now, mono)
-        if check_only:
+        if check_only and decision.allowed:
+            self._update_hb(lambda cur: {**cur, "last_probe_cron_ts": now})
             return {
                 "ok": True,
-                "allowed": decision.allowed,
+                "allowed": True,
                 "probed": False,
-                "action": "allow" if decision.allowed else "skipped",
+                "action": "allow",
                 "state": decision.state.value,
                 "reason": decision.reason,
                 "threshold_min": decision.threshold_min,
             }
         if not decision.allowed:
+
+            def _record_skip(cur: dict[str, Any]) -> dict[str, Any]:
+                out = dict(cur)
+                out["last_probe_cron_ts"] = now
+                out["last_probe_skip_reason"] = decision.reason
+                out["last_probe_skip_ts"] = now
+                out["consecutive_skipped_probes"] = (
+                    int(cur.get("consecutive_skipped_probes") or 0) + 1
+                )
+                return out
+
+            self._update_hb(_record_skip)
             log_event(
                 _LOGGER,
                 logging.INFO,
                 "heartbeat_probe_skipped",
                 state=decision.state.value,
                 reason=decision.reason,
+                check_only=check_only,
             )
-            return {
+            skip_res: ProbeResult = {
                 "ok": True,
                 "allowed": False,
                 "probed": False,
@@ -960,6 +1002,9 @@ class HeartbeatService:
                 "state": decision.state.value,
                 "reason": decision.reason,
             }
+            if check_only:
+                skip_res["threshold_min"] = decision.threshold_min
+            return skip_res
 
         settings = self.store.get_settings()
         zone, _tz_name, _err = resolve_owner_timezone(settings, self.config.timezone)
@@ -981,22 +1026,27 @@ class HeartbeatService:
             if inbox_depth > 0
             else ("probe_already_draining" if drain_status == "already_draining" else "probe_empty")
         )
+        self._touch_probe_file(self.store.paths.probe_heartbeat, now)
 
         def _record_probe(cur: dict[str, Any]) -> dict[str, Any]:
             out = dict(cur)
             out["last_probe_ts"] = now
+            out["last_probe_cron_ts"] = now
+            out["last_probe_skip_reason"] = ""
+            out["last_probe_skip_ts"] = 0.0
+            out["consecutive_skipped_probes"] = 0
             if inbox_depth > 0:
                 out["consecutive_empty_probes"] = 0
                 out["consecutive_failed_probes"] = 0
             elif drain_status != "already_draining":
                 out["consecutive_empty_probes"] = int(cur.get("consecutive_empty_probes") or 0) + 1
             counts = (
-                dict(cur.get("wake_counts_by_day") or {})
-                if isinstance(cur.get("wake_counts_by_day"), dict)
+                dict(cur.get("probe_counts_by_day") or {})
+                if isinstance(cur.get("probe_counts_by_day"), dict)
                 else {}
             )
             counts[day_key] = int(counts.get(day_key, 0)) + 1
-            out["wake_counts_by_day"] = dict(sorted(counts.items())[-7:])
+            out["probe_counts_by_day"] = dict(sorted(counts.items())[-7:])
             wakes = list(cur.get("wakes") or []) if isinstance(cur.get("wakes"), list) else []
             wakes.append(
                 {
@@ -1041,45 +1091,88 @@ class HeartbeatService:
             out_res["messages"] = drained_msgs
         return out_res
 
-    def probe_schedule_state(self, now_utc: float | None = None) -> tuple[str, float | None]:
-        """Return effective probe lifecycle state and latest timestamp."""
+    def probe_schedule_state(
+        self,
+        now_utc: float | None = None,
+        now_mono: float | None = None,
+    ) -> tuple[str, float | None]:
+        """Return honest probe lifecycle state separating cron liveness from executed probes."""
         now = self._now_utc(now_utc)
+        mono = self._now_mono(now_mono, now_utc)
         settings = self.store.get_settings()
         enabled = bool(settings.get("heartbeat_enabled", False))
         hb = self._read_hb()
         prov_state = str(hb.get("probe_provisioning_state") or "none")
         probe_id = str(hb.get("probe_id") or "")
         req_at = float(hb.get("probe_requested_at") or 0.0)
-        best_ts = self._best_probe_ts(hb)
+        verified_ts = float(hb.get("probe_last_verified_ts") or 0.0)
+        executed_ts = float(hb.get("last_probe_ts") or 0.0)
+        cron_ts = self._last_cron_ts(hb)
+        any_ts = max(executed_ts, cron_ts, verified_ts)
         stale_threshold_s = self._stale_threshold_s(settings)
 
         if not enabled:
             if prov_state == "pending_removal":
-                return "pending_removal", (best_ts if best_ts > 0.0 else None)
+                return "pending_removal", (any_ts if any_ts > 0.0 else None)
             if prov_state == "removed":
-                return "removed", (best_ts if best_ts > 0.0 else None)
-            return "inactive", (best_ts if best_ts > 0.0 else None)
+                return "removed", (any_ts if any_ts > 0.0 else None)
+            return "inactive", (any_ts if any_ts > 0.0 else None)
+
+        decision = self.should_probe(now, mono, persist=False, record_metrics=False)
+        base_min = normalize_probe_min_interval_min(settings.get("probe_min_interval_min"))
+        base_interval_s = max(_MIN_PROBE_FLOOR_S, float(base_min * 60))
+        probe_fresh_window_s = max(stale_threshold_s, decision.interval_s + base_interval_s)
+        cron_fresh = cron_ts > 0.0 and (now - cron_ts) <= stale_threshold_s
+        executed_fresh = executed_ts > 0.0 and (now - executed_ts) <= probe_fresh_window_s
+        verified_fresh = verified_ts > 0.0 and (now - verified_ts) <= stale_threshold_s
+        last_skip_ts = float(hb.get("last_probe_skip_ts") or 0.0)
+        last_skip_reason = str(hb.get("last_probe_skip_reason") or "")
+        skipped_since_probe = (
+            int(hb.get("consecutive_skipped_probes") or 0) > 0 and last_skip_ts > executed_ts
+        )
 
         if prov_state == "pending_provision":
-            if probe_id and best_ts >= req_at and (now - best_ts) <= stale_threshold_s:
-                return "active", best_ts
-            return "pending_provision", (best_ts if best_ts > 0.0 else None)
+            if probe_id and (
+                (executed_fresh and executed_ts >= req_at)
+                or (verified_fresh and verified_ts >= req_at and not skipped_since_probe)
+            ):
+                return "active", max(executed_ts, verified_ts)
+            exec_or_ver = max(executed_ts, verified_ts)
+            return "pending_provision", (exec_or_ver if exec_or_ver > 0.0 else None)
 
         if prov_state == "verified_active":
-            if best_ts > 0.0 and (now - best_ts) <= stale_threshold_s:
-                return "active", best_ts
-            return "stale", (best_ts if best_ts > 0.0 else None)
+            if skipped_since_probe and last_skip_reason in _BLOCKING_OR_PAUSED_SKIP_REASONS:
+                if cron_fresh or verified_fresh:
+                    return "skipped", (executed_ts if executed_ts > 0.0 else None)
+                return "stale", (any_ts if any_ts > 0.0 else None)
+            if executed_fresh:
+                return "active", executed_ts
+            if cron_fresh:
+                return "skipped", (executed_ts if executed_ts > 0.0 else None)
+            if verified_fresh and not skipped_since_probe:
+                return "active", verified_ts
+            return "stale", (any_ts if any_ts > 0.0 else None)
 
         if prov_state == "stale":
-            if best_ts > req_at and (now - best_ts) <= stale_threshold_s:
-                return "active", best_ts
-            return "stale", (best_ts if best_ts > 0.0 else None)
+            if executed_fresh and executed_ts > req_at:
+                return "active", executed_ts
+            if cron_fresh and cron_ts > req_at:
+                return "skipped", (executed_ts if executed_ts > 0.0 else None)
+            return "stale", (any_ts if any_ts > 0.0 else None)
 
         # Legacy / none / removed while heartbeat is enabled.
-        if best_ts > 0.0:
-            if (now - best_ts) <= stale_threshold_s:
-                return "active", best_ts
-            return "stale", best_ts
+        if (
+            skipped_since_probe
+            and last_skip_reason in _BLOCKING_OR_PAUSED_SKIP_REASONS
+            and cron_fresh
+        ):
+            return "skipped", (executed_ts if executed_ts > 0.0 else None)
+        if executed_fresh:
+            return "active", executed_ts
+        if cron_fresh:
+            return "skipped", (executed_ts if executed_ts > 0.0 else None)
+        if any_ts > 0.0:
+            return "stale", any_ts
         return "pending_provision", None
 
     def is_dormant(self, now_utc: float | None = None, now_mono: float | None = None) -> bool:
@@ -1164,7 +1257,7 @@ class HeartbeatService:
         mono = self._now_mono(now_mono, now_utc)
         settings = self.store.get_settings()
         zone, tz_name, tz_err = resolve_owner_timezone(settings, self.config.timezone)
-        decision = self.should_probe(now, mono)
+        decision = self.should_probe(now, mono, persist=False, record_metrics=False)
         hb = self._read_hb()
 
         cutoff_s = max(3600.0, float(settings.get("inactivity_cutoff_hours") or 12) * 3600.0)
@@ -1191,7 +1284,21 @@ class HeartbeatService:
             else {}
         )
 
-        probe_state, probe_ts = self.probe_schedule_state(now)
+        day_key = datetime.fromtimestamp(now, zone).strftime("%Y-%m-%d")
+        raw_probe_counts = hb.get("probe_counts_by_day")
+        probe_counts: dict[str, Any] = (
+            raw_probe_counts if isinstance(raw_probe_counts, dict) else {}
+        )
+        probes_today = int(probe_counts.get(day_key, 0))
+        max_probes_per_day = resolve_max_probes_per_day(settings)
+        last_cron_ts = self._last_cron_ts(hb)
+        probe_cron_alive = last_cron_ts > 0.0 and (now - last_cron_ts) <= self._stale_threshold_s(
+            settings
+        )
+        last_probe_ts = float(hb.get("last_probe_ts") or 0.0)
+        probe_skip_reason = "" if decision.allowed else decision.reason
+
+        probe_state, probe_ts = self.probe_schedule_state(now, mono)
         return {
             "enabled": bool(settings.get("heartbeat_enabled", False)),
             "state": decision.state.value,
@@ -1214,6 +1321,15 @@ class HeartbeatService:
             "inbox_overflow_count": self.store.overflow_count(),
             "probe_schedule_state": probe_state,
             "last_probe_check_ts": probe_ts or 0.0,
+            "probes_today": probes_today,
+            "max_probes_per_day": max_probes_per_day,
+            "probe_cron_alive": probe_cron_alive,
+            "last_probe_cron_ts": last_cron_ts,
+            "last_probe_ts": last_probe_ts,
+            "probe_skip_reason": probe_skip_reason,
+            "last_probe_skip_reason": str(hb.get("last_probe_skip_reason") or ""),
+            "last_probe_skip_ts": float(hb.get("last_probe_skip_ts") or 0.0),
+            "consecutive_skipped_probes": int(hb.get("consecutive_skipped_probes") or 0),
             "live_verified": bool(hb.get("live_verified", False)),
             "probe_provisioning_state": str(hb.get("probe_provisioning_state") or "none"),
             "probe_id": str(hb.get("probe_id") or ""),
@@ -1244,10 +1360,52 @@ class HeartbeatService:
             mode_key = "hb.mode.probe_broken"
         elif probe_state == "pending_provision":
             mode_key = "hb.mode.provisioning_pending"
+        elif probe_state == "skipped" and snap["state"] not in (
+            PresenceState.DORMANT_MANUAL_WAKE.value,
+            PresenceState.SLEEP_ALLOWED.value,
+        ):
+            mode_key = "hb.mode.probe_skipped"
         else:
             mode_key = f"hb.mode.{snap['state']}"
         mode_label = t(mode_key, ui_lang)
         reason_label = t(f"hb.reason.{snap['reason']}", ui_lang, threshold=snap["threshold_min"])
+
+        last_cron_ts = float(snap["last_probe_cron_ts"])
+        if snap["probe_cron_alive"]:
+            cron_status = t(
+                "hb.cron.running",
+                ui_lang,
+                ago=_format_duration_short(max(0.0, now - last_cron_ts), ui_lang),
+            )
+        elif last_cron_ts > 0.0:
+            cron_status = t(
+                "hb.cron.stopped",
+                ui_lang,
+                ago=_format_duration_short(max(0.0, now - last_cron_ts), ui_lang),
+            )
+        else:
+            cron_status = t("hb.cron.never", ui_lang)
+
+        last_probe_ts = float(snap["last_probe_ts"])
+        if last_probe_ts > 0.0:
+            last_real_probe = t(
+                "hb.probe.last_real",
+                ui_lang,
+                time=bidi_ltr(format_local_time(last_probe_ts, zone, "%H:%M")),
+                ago=_format_duration_short(max(0.0, now - last_probe_ts), ui_lang),
+            )
+        else:
+            last_real_probe = t("hb.probe.last_real_never", ui_lang)
+
+        probes_today = bidi_ltr(f"{snap['probes_today']}/{snap['max_probes_per_day']}")
+        skip_code = str(snap["probe_skip_reason"] or "")
+        if skip_code:
+            skip_reason = (
+                f"{t(f'hb.reason.{skip_code}', ui_lang, threshold=snap['threshold_min'])}"
+                f" ({bidi_ltr(html.escape(skip_code))})"
+            )
+        else:
+            skip_reason = t("hb.skip.none", ui_lang)
 
         lease_ts = float(snap["lease_expires_ts"])
         lease_str = bidi_ltr(format_local_time(lease_ts, zone, "%H:%M")) if lease_ts > now else "—"
@@ -1294,6 +1452,10 @@ class HeartbeatService:
             mode=html.escape(mode_label),
             reason=reason_label,
             probe_state=probe_label,
+            cron_status=cron_status,
+            last_real_probe=last_real_probe,
+            probes_today=probes_today,
+            skip_reason=skip_reason,
             tz=bidi_ltr(html.escape(tz_name)),
             local_time=bidi_ltr(str(snap["local_time"])),
             lease_expiry=lease_str,

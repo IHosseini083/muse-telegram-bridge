@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+import pytest
 from telegram_bridge.config import BridgeConfig
 from telegram_bridge.domain.heartbeat import HeartbeatService, PresenceState
 from telegram_bridge.entrypoints.daemon import ListenerDaemon
@@ -464,3 +465,168 @@ def test_reaction_and_group_non_mention_do_not_reset_clock_and_monotonic_immunit
     clock_now[0] += 15 * 3600
     mono_now[0] += 3600.0
     assert hb_clock.is_dormant() is False
+
+
+def test_sleep_gaps_never_exhaust_daily_probe_cap_and_cap_derives_from_interval(
+    tmp_path: Path,
+) -> None:
+    """Sleep gaps go to metrics/telemetry only and never block should_probe() via daily cap."""
+    from telegram_bridge.config import resolve_max_probes_per_day
+
+    _cfg, store, _transport, daemon, hb = _make_hb_env(tmp_path, tz="UTC")
+    assert resolve_max_probes_per_day(store.get_settings()) == 96
+    store.update_settings({"probe_min_interval_min": 30})
+    assert resolve_max_probes_per_day(store.get_settings()) == 48
+    store.update_settings({"probe_min_interval_min": 5})
+    assert resolve_max_probes_per_day(store.get_settings()) == 288
+    store.update_settings({"probe_min_interval_min": 15, "max_wakes_per_day": 2})
+    assert resolve_max_probes_per_day(store.get_settings()) == 2
+    store.update_settings({"max_wakes_per_day": None})
+    assert resolve_max_probes_per_day(store.get_settings()) == 96
+
+    t0 = datetime(2026, 12, 22, 8, 0, tzinfo=ZoneInfo("UTC")).timestamp()
+    day_key = "2026-12-22"
+    hb.record_owner_interaction(now_utc=t0, now_mono=0.0)
+    # Seed legacy polluted wake_counts_by_day to simulate upgrading live state.
+    store.update_dict(
+        store.paths.heartbeat,
+        lambda cur: {**cur, "wake_counts_by_day": {day_key: 75}},
+    )
+
+    for i in range(40):
+        hb.record_sleep_gap(808.0, now_utc=t0 + i * 60, reason="vm_wake")
+
+    hb_state = hb._read_hb()
+    assert not hb_state.get("probe_counts_by_day")
+    assert daemon.metrics.snapshot()["counters"]["sleep_gaps_detected"] == 40
+
+    dec = hb.should_probe(now_utc=t0 + 2500, now_mono=2500.0)
+    assert dec.allowed is True
+    assert dec.reason != "daily_wake_cap"
+
+    items = daemon.router.dispatch(_owner_msg(mid=201, text="still awake?"))
+    daemon.router.queue_items(items)
+    res = hb.run_probe(now_utc=t0 + 2505, now_mono=2505.0, drain=True)
+    assert res["probed"] is True
+    assert res["action"] == "process_inbox"
+    assert res["inbox_depth"] == 1
+    assert hb._read_hb().get("probe_counts_by_day", {}).get(day_key) == 1
+
+
+def test_probe_freshness_honest_under_repeated_skips(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cron liveness and last executed probe are tracked separately across repeated skips."""
+    _cfg, store, _transport, daemon, hb = _make_hb_env(tmp_path, tz="UTC")
+    t0 = datetime(2026, 12, 22, 8, 0, tzinfo=ZoneInfo("UTC")).timestamp()
+
+    # Repeated check_only runs before any owner interaction / real probe must show skipped,
+    # never active, with last_probe_ts == 0.0 and cron alive.
+    for step in range(4):
+        chk = hb.run_probe(now_utc=t0 + step * 900, now_mono=float(step * 900), check_only=True)
+        assert chk["allowed"] is False
+        assert chk["reason"] == "no_owner_interaction"
+    snap_never = hb.status_snapshot(now_utc=t0 + 2760, now_mono=2760.0)
+    assert snap_never["probe_schedule_state"] == "skipped"
+    assert snap_never["probe_cron_alive"] is True
+    assert snap_never["last_probe_ts"] == 0.0
+    assert snap_never["probe_skip_reason"] == "no_owner_interaction"
+    assert "never" in hb.render_report("en", now_utc=t0 + 2760, now_mono=2760.0).lower()
+    assert "هرگز اجرا نشده" in hb.render_report("fa", now_utc=t0 + 2760, now_mono=2760.0)
+
+    # Read-only inspection must not increment skipped metrics.
+    before_metrics = daemon.metrics.snapshot().get("labeled", {}).get("probes_skipped_by_tier", {})
+    hb.status_snapshot(now_utc=t0 + 2760, now_mono=2760.0)
+    hb.render_report("en", now_utc=t0 + 2760, now_mono=2760.0)
+    after_metrics = daemon.metrics.snapshot().get("labeled", {}).get("probes_skipped_by_tier", {})
+    assert after_metrics == before_metrics
+
+    # Provision probe, record owner interaction, cap at 1 probe/day, run 1 real probe.
+    store.update_settings({"max_wakes_per_day": 1})
+    hb.record_owner_interaction(now_utc=t0, now_mono=0.0)
+    hb.record_probe_provisioned("probe_honest", "*/15 * * * *", now_utc=t0 + 60)
+    first_probe_ts = t0 + 900
+    res = hb.run_probe(now_utc=first_probe_ts, now_mono=900.0)
+    assert res["probed"] is True
+    snap_ok = hb.status_snapshot(now_utc=first_probe_ts + 10, now_mono=910.0)
+    assert snap_ok["probe_schedule_state"] == "active"
+    assert snap_ok["probe_cron_alive"] is True
+    assert snap_ok["last_probe_ts"] == first_probe_ts
+
+    # Advance across 3+ hours calling check_only and normal run_probe every 15m -> all skipped.
+    last_cron = first_probe_ts
+    for ts_offset in range(1800, 12601, 900):
+        cur_ts = t0 + ts_offset
+        chk = hb.run_probe(now_utc=cur_ts, now_mono=float(ts_offset), check_only=True)
+        assert chk["allowed"] is False
+        assert chk["reason"] == "daily_wake_cap"
+        skipped = hb.run_probe(now_utc=cur_ts, now_mono=float(ts_offset))
+        assert skipped["probed"] is False
+        assert skipped["reason"] == "daily_wake_cap"
+        last_cron = cur_ts
+
+    check_ts = t0 + 12660
+    snap_skip = hb.status_snapshot(now_utc=check_ts, now_mono=12660.0)
+    assert snap_skip["probe_schedule_state"] == "skipped"
+    assert snap_skip["probe_cron_alive"] is True
+    assert snap_skip["last_probe_cron_ts"] == last_cron
+    assert snap_skip["last_probe_ts"] == first_probe_ts
+    assert snap_skip["probe_skip_reason"] == "daily_wake_cap"
+    assert snap_skip["probes_today"] == 1
+    assert snap_skip["max_probes_per_day"] == 1
+
+    # Cron is alive -> do NOT fire a false "cron stopped/broken" stale alert.
+    assert hb.check_probe_health(now_utc=check_ts) is False
+
+    # /heartbeat reports in both EN and FA show cron running, last real probe, skip reason, 1/1.
+    rep_en = hb.render_report("en", now_utc=check_ts, now_mono=12660.0)
+    rep_fa = hb.render_report("fa", now_utc=check_ts, now_mono=12660.0)
+    for rep in (rep_en, rep_fa):
+        assert "daily_wake_cap" in rep
+        assert "1/1" in rep
+        assert "08:15" in rep
+        assert "active ✅" not in rep
+        assert "فعال ✅" not in rep
+    assert "running" in rep_en.lower()
+    assert "در حال اجرا" in rep_fa
+
+    # /doctor fails the probe check with daily_wake_cap rather than claiming active (EN & FA).
+    monkeypatch.setattr("telegram_bridge.domain.commands_status.time.time", lambda: check_ts)
+    for lang in ("en", "fa"):
+        daemon.language.set_mode(lang)
+        checks = daemon.commands.status_cmds.doctor_checks()
+        probe_chk = [c for c in checks if "probe" in c[1].lower() or "پایش" in c[1]]
+        assert len(probe_chk) == 1
+        assert probe_chk[0][0] is False
+        assert "daily_wake_cap" in probe_chk[0][1]
+
+    # Dormancy skips also keep probe_schedule_state == "skipped" and preserve last_probe_ts.
+    dormant_ts = t0 + 13 * 3600
+    d_chk = hb.run_probe(now_utc=dormant_ts, now_mono=13 * 3600.0, check_only=True)
+    assert d_chk["allowed"] is False
+    assert d_chk["reason"] == "dormant_cutoff"
+    snap_dormant = hb.status_snapshot(now_utc=dormant_ts + 30, now_mono=13 * 3600.0 + 30)
+    assert snap_dormant["probe_schedule_state"] == "skipped"
+    assert snap_dormant["probe_cron_alive"] is True
+    assert snap_dormant["last_probe_ts"] == first_probe_ts
+    assert snap_dormant["probe_skip_reason"] == "dormant_cutoff"
+
+
+def test_legacy_seeded_max_wakes_default_migrates_to_interval_cap(tmp_path: Path) -> None:
+    """v1.5.0 persisted the seeded default 32; it must not pin the new cap."""
+    from telegram_bridge.config import resolve_max_probes_per_day
+
+    _cfg, store, _transport, _daemon, _hb = _make_hb_env(tmp_path, tz="UTC")
+    # Simulate a pre-upgrade settings file carrying the old seeded default.
+    store.update_dict(
+        store.paths.settings,
+        lambda cur: {**cur, "max_wakes_per_day": 32, "probe_min_interval_min": 15},
+    )
+    settings = store.get_settings()
+    assert settings["max_wakes_per_day"] is None
+    assert resolve_max_probes_per_day(settings) == 96
+    # Migration persisted: a later read stays migrated.
+    assert store.read_dict(store.paths.settings)["max_wakes_per_day"] is None
+    # An explicit owner choice of 32 after migration is honored.
+    store.update_settings({"max_wakes_per_day": 32})
+    assert resolve_max_probes_per_day(store.get_settings()) == 32

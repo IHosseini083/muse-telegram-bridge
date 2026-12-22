@@ -176,7 +176,7 @@ def compute_backoff_s(
     """Compute bounded exponential backoff with jitter, honoring `retry_after` in full."""
     if retry_after is not None:
         return max(1.0, float(retry_after))
-    exp = min(max_s, base_s * (2 ** max(0, attempt)))
+    exp = min(max_s, base_s * float(1 << min(max(0, attempt), 30)))
     spread = exp * max(0.0, min(jitter_ratio, 0.5))
     delta = (rand_fn() * 2.0 - 1.0) * spread
     return max(0.1, min(max_s, exp + delta))

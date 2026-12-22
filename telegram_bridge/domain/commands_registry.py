@@ -8,6 +8,7 @@ from typing import Any
 
 from telegram_bridge.config import BridgeConfig
 from telegram_bridge.domain.approvals import ApprovalService
+from telegram_bridge.domain.heartbeat import HeartbeatService
 from telegram_bridge.domain.language import LanguageService
 from telegram_bridge.domain.presence import PresenceService
 from telegram_bridge.domain.reminders import ReminderService
@@ -130,7 +131,7 @@ class CommandContext:
     send_media_fn: Callable[..., ApiResponse] | None
     send_local: Callable[..., ApiResponse]
     metrics: MetricsStore | None = None
-    heartbeat: Any = None
+    heartbeat: HeartbeatService | None = None
     presence: PresenceService | None = None
     updater: Any = None
 

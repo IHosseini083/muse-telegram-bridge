@@ -35,6 +35,8 @@ MAX_UPDATE_CHECK_INTERVAL_HOURS: int = 168
 UPDATE_CHECK_INTERVAL_CHOICES: tuple[int, ...] = (6, 12, 24, 72, 168)
 UPDATE_HEALTH_CHECK_TIMEOUT_S: float = 30.0
 UPDATE_TARBALL_MAX_BYTES: int = 25 * 1024 * 1024
+DEFAULT_PROBE_MIN_INTERVAL_MIN: int = 15
+MIN_PROBE_INTERVAL_MIN: int = 5
 
 ALLOWED_UPDATES: tuple[str, ...] = (
     "message",
@@ -365,6 +367,10 @@ class BridgePaths:
         return self.state_dir / "probe.heartbeat"
 
     @property
+    def probe_cron_heartbeat(self) -> Path:
+        return self.state_dir / "probe.cron.heartbeat"
+
+    @property
     def tool_progress(self) -> Path:
         return self.state_dir / "tool_progress.jsonl"
 
@@ -481,8 +487,8 @@ class BridgeConfig:
             "sleep_quiet_to": "07:00",
             "idle_threshold_day_min": 240,
             "idle_threshold_night_min": 90,
-            "probe_min_interval_min": 15,
-            "max_wakes_per_day": 32,
+            "probe_min_interval_min": DEFAULT_PROBE_MIN_INTERVAL_MIN,
+            "max_wakes_per_day": None,
             "task_no_progress_s": 900,
             "learned_routine_enabled": False,
             "auto_update": False,
@@ -723,3 +729,44 @@ def normalize_update_check_interval_hours(value: Any) -> int:
     else:
         return DEFAULT_UPDATE_CHECK_INTERVAL_HOURS
     return max(MIN_UPDATE_CHECK_INTERVAL_HOURS, min(MAX_UPDATE_CHECK_INTERVAL_HOURS, val))
+
+
+def normalize_probe_min_interval_min(value: Any) -> int:
+    """Normalize probe minimum interval in minutes; invalid values fall back to default."""
+    if isinstance(value, bool):
+        return DEFAULT_PROBE_MIN_INTERVAL_MIN
+    if isinstance(value, int):
+        val = value
+    elif isinstance(value, str) and value.strip():
+        try:
+            val = int(value.strip())
+        except ValueError:
+            return DEFAULT_PROBE_MIN_INTERVAL_MIN
+    else:
+        return DEFAULT_PROBE_MIN_INTERVAL_MIN
+    if val <= 0:
+        return DEFAULT_PROBE_MIN_INTERVAL_MIN
+    return max(MIN_PROBE_INTERVAL_MIN, val)
+
+
+def derive_max_probes_per_day(
+    probe_min_interval_min: Any = DEFAULT_PROBE_MIN_INTERVAL_MIN,
+) -> int:
+    """Derive maximum daily probes from probe interval (e.g. 15m -> 96/day, 30m -> 48/day)."""
+    interval_min = normalize_probe_min_interval_min(probe_min_interval_min)
+    return max(1, (24 * 60) // interval_min)
+
+
+def resolve_max_probes_per_day(settings: Mapping[str, Any]) -> int:
+    """Return explicit positive override for `max_wakes_per_day`, else interval-derived cap."""
+    raw = settings.get("max_wakes_per_day")
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
+        return raw
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = int(raw.strip())
+        except ValueError:
+            parsed = 0
+        if parsed > 0:
+            return parsed
+    return derive_max_probes_per_day(settings.get("probe_min_interval_min"))
