@@ -418,14 +418,6 @@ class HeartbeatService:
             file_ts = float(self.store.paths.probe_cron_heartbeat.stat().st_mtime)
         return max(rec_ts, file_ts)
 
-    def _best_probe_ts(self, hb: Mapping[str, Any]) -> float:
-        last_probe_ts = float(hb.get("last_probe_ts") or 0.0)
-        last_verified_ts = float(hb.get("probe_last_verified_ts") or 0.0)
-        check_ts = 0.0
-        with contextlib.suppress(OSError):
-            check_ts = float(self.store.paths.probe_heartbeat.stat().st_mtime)
-        return max(check_ts, last_probe_ts, last_verified_ts, self._last_cron_ts(hb))
-
     def _request_probe_provision(self, now: float, *, reason: str) -> HeartbeatState:
         def _req(cur: dict[str, Any]) -> dict[str, Any]:
             out = dict(cur)

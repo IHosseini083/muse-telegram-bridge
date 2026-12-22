@@ -610,3 +610,23 @@ def test_probe_freshness_honest_under_repeated_skips(
     assert snap_dormant["probe_cron_alive"] is True
     assert snap_dormant["last_probe_ts"] == first_probe_ts
     assert snap_dormant["probe_skip_reason"] == "dormant_cutoff"
+
+
+def test_legacy_seeded_max_wakes_default_migrates_to_interval_cap(tmp_path: Path) -> None:
+    """v1.5.0 persisted the seeded default 32; it must not pin the new cap."""
+    from telegram_bridge.config import resolve_max_probes_per_day
+
+    _cfg, store, _transport, _daemon, _hb = _make_hb_env(tmp_path, tz="UTC")
+    # Simulate a pre-upgrade settings file carrying the old seeded default.
+    store.update_dict(
+        store.paths.settings,
+        lambda cur: {**cur, "max_wakes_per_day": 32, "probe_min_interval_min": 15},
+    )
+    settings = store.get_settings()
+    assert settings["max_wakes_per_day"] is None
+    assert resolve_max_probes_per_day(settings) == 96
+    # Migration persisted: a later read stays migrated.
+    assert store.read_dict(store.paths.settings)["max_wakes_per_day"] is None
+    # An explicit owner choice of 32 after migration is honored.
+    store.update_settings({"max_wakes_per_day": 32})
+    assert resolve_max_probes_per_day(store.get_settings()) == 32
