@@ -396,7 +396,6 @@ FA_CATALOG: dict[str, str] = {
     "settings.rich": "{on} 📄 پیام پیشرفته (Rich)",
     "settings.rich_locked": f"🔒 📄 پیام پیشرفته (قفل با {LRI}TG_NO_RICH=1{PDI})",
     "settings.quiet": "{on} 🌙 سکوت شب",
-    "settings.anim": "{on} ایموجی",
     "settings.auto_topic": "{on} 🗂 موضوع خودکار",
     "settings.auto_update": "{on} ⬆️ بررسی خودکار آپدیت",
     "settings.auto_apply": "{on} ⚡️ نصب خودکار آپدیت",
@@ -749,6 +748,97 @@ FA_CATALOG: dict[str, str] = {
     ),
     "privacy.purged": "✅ پاک‌سازی «{label}» انجام شد ({count} مورد).",
     "privacy.cancelled": "↩️ پاک‌سازی لغو شد.",
+    # Phase 5A: onboarding, about, redesigned menu, sectioned settings, honest status & suggestions
+    "onboarding.welcome": (
+        "سلام! من <b>Buddy</b> هستم 🤝\n\n"
+        "<b>چیزهایی که بهتر است بدانی:</b>\n"
+        "• این پل غیررسمی و فقط برای خودِ تو است (بقیه هیچ پاسخی نمی‌گیرند).\n"
+        "• وقتی Muse خواب است، پیام‌ها در صف می‌مانند تا بیدار شود.\n"
+        "• دستورهای داخلی رایگان‌اند، اما پیام‌های عادی از سهمیه Muse کم می‌کنند.\n"
+        "• کارت‌های اجازه/ورود/پرداختِ اپ Muse فقط داخل اپ Muse تأیید می‌شوند.\n"
+        "• ورودی صوتی به‌صورت پیش‌فرض قفل است.\n\n"
+        "برای شروع یکی از این کارها را بزن:"
+    ),
+    "onboarding.btn.test": "🧪 آزمایش پیام",
+    "onboarding.btn.language": "🌐 زبان",
+    "onboarding.btn.status": "📡 وضعیت",
+    "onboarding.btn.help": "❓ راهنما",
+    "onboarding.test_ok": "✅ پیام آزمایشی درست کار کرد (بدون مصرف سهمیه).",
+    "about.body": (
+        "ℹ️ <b>درباره و محدودیت‌ها</b>\n"
+        "• پل غیررسمی و خصوصی بین تلگرام و Muse (فقط مالک).\n"
+        "• اگر Muse خواب باشد، پیام‌ها تا زمان بیدار شدن در صف می‌مانند.\n"
+        "• دستورهای داخلی بدون مصرف سهمیه اجرا می‌شوند.\n"
+        "• مجوزها، ورود و پرداختِ اپ Muse فقط داخل اپ Muse تأیید می‌شوند.\n"
+        "• ورودی صوتی تا وقتی خودت باز نکنی قفل است."
+    ),
+    "menu.btn.new": "🆕 گفت‌وگوی تازه",
+    "menu.btn.reminders": "⏰ یادآورها",
+    "menu.btn.history": "📜 تاریخچه",
+    "menu.btn.about": "ℹ️ درباره و محدودیت‌ها",
+    "menu.btn.back": "↩️ بازگشت به منو",
+    "settings.hub.body": (
+        "⚙️ <b>تنظیمات</b>\n"
+        "یک بخش را انتخاب کن:\n"
+        "زبان: {lang_label} · نمایش: {verbosity} · سکوت: {quiet}"
+    ),
+    "settings.sec.conversation.btn": "💬 گفت‌وگو",
+    "settings.sec.conversation.body": (
+        "💬 <b>گفت‌وگو</b>\nزبان رابط، اندازه پاسخ و قفل ورودی صوتی را تنظیم کن."
+    ),
+    "settings.sec.display.btn": "🖥 نمایش وضعیت",
+    "settings.sec.display.body": (
+        "🖥 <b>نمایش وضعیت</b>\nروش نمایش پیشرفت کار، تایمر و پیام پیشرفته را مشخص کن."
+    ),
+    "settings.sec.notifications.btn": "🔔 اعلان‌ها",
+    "settings.sec.notifications.body": ("🔔 <b>اعلان‌ها</b>\nساعات سکوت و افکت پیام‌ها را تنظیم کن."),
+    "settings.sec.system.btn": "⚙️ سیستم",
+    "settings.sec.system.body": (
+        "⚙️ <b>سیستم</b>\nبه‌روزرسانی خودکار و ساخت خودکار موضوع را تنظیم کن."
+    ),
+    "settings.sec.advanced.btn": "🧰 پیشرفته",
+    "settings.sec.advanced.body": (
+        "🧰 <b>پیشرفته</b>\nدکمه‌های پایین پاسخ، پیشنهادها و گزینه‌های اختیاری."
+    ),
+    "settings.btn.back": "↩️ بازگشت به تنظیمات",
+    "settings.pick.length.title": "📝 <b>اندازه پاسخ</b>\nگزینه دلخواه را انتخاب کن:",
+    "settings.pick.interval.title": "⏱ <b>فاصله بررسی آپدیت</b>\nبازه را انتخاب کن:",
+    "settings.pick.quiet_from.title": "🕘 <b>شروع ساعات سکوت</b>\nساعت را انتخاب کن:",
+    "settings.pick.quiet_to.title": "🕖 <b>پایان ساعات سکوت</b>\nساعت را انتخاب کن:",
+    "settings.quiet_range": f"🌙 سکوت شب: {{on}} ({LRI}{{start}}–{{end}}{PDI})",
+    "settings.quiet_from.btn": f"🕘 شروع: {LRI}{{time}}{PDI}",
+    "settings.quiet_to.btn": f"🕖 پایان: {LRI}{{time}}{PDI}",
+    "settings.wake_notice": "{on} 🔔 اعلان بیداری",
+    "settings.ephemeral": "{on} 💨 پیام موقت",
+    "settings.ephemeral_locked": f"🔒 💨 پیام موقت (قفل با {LRI}TG_NO_EPHEMERAL=1{PDI})",
+    "settings.interval_opt": "هر {hours} ساعت",
+    "status.summary": (
+        "📡 <b>وضعیت پل</b>\n"
+        "{verdict}\n\n"
+        "{next_step}\n\n"
+        "ربات: {bot}\n"
+        "صف: {queue_state}\n"
+        "مجوزهای فعال: {grants}"
+    ),
+    "status.btn.tech": "🔧 جزئیات فنی",
+    "panel.btn.tech": "🔧 جزئیات فنی",
+    "status.next.normal": "همه‌چیز مرتب است؛ پیام بعدی را بفرست.",
+    "status.next.listener_only": (
+        "شنونده بیدار است ولی فعالیت تازه از Muse دیده نشده؛ پیام‌ها در صف می‌مانند تا بیدار شود."
+    ),
+    "status.next.waiting_wake": "پیام‌ها در صف می‌مانند و وقتی Muse بیدار شود بررسی می‌شوند.",
+    "status.next.rate_limited": "چند لحظه صبر کن؛ تلگرام موقتاً محدودیت سرعت گذاشته است.",
+    "status.next.auth_error": "اتصال توکن ربات مشکل دارد و باید دوباره تنظیم شود.",
+    "status.next.conflict": f"تداخل دریافت ({LRI}409{PDI})؛ فقط یک شنونده باید فعال باشد.",
+    "status.next.degraded": (
+        "ارتباط موقتاً ناپایدار است؛ جزئیات فنی را ببین یا کمی بعد دوباره چک کن."
+    ),
+    "status.next.dormant": "پل در خواب طولانی است؛ برای بیدار کردن یک پیام تازه بفرست.",
+    "status.next.tz_invalid": f"منطقه زمانی معتبر نیست؛ با {LRI}/timezone{PDI} تنظیمش کن.",
+    "cmd.unknown_suggest": "دستور ناشناخته است. منظورت {suggestion} بود؟",
+    "cmd.unknown.btn.try": "▶️ {cmd}",
+    "cmd.unknown.btn.help": "❓ راهنما",
+    "status.phase.working": "در حال انجام",
 }
 
 EN_CATALOG: dict[str, str] = {
@@ -1084,7 +1174,6 @@ EN_CATALOG: dict[str, str] = {
     "settings.rich": "{on} 📄 Rich messages",
     "settings.rich_locked": "🔒 📄 Rich messages (TG_NO_RICH=1)",
     "settings.quiet": "{on} 🌙 Quiet",
-    "settings.anim": "{on} Emoji",
     "settings.auto_topic": "{on} 🗂 Auto topic",
     "settings.auto_update": "{on} ⬆️ Auto-update check",
     "settings.auto_apply": "{on} ⚡️ Auto-apply updates",
@@ -1437,6 +1526,97 @@ EN_CATALOG: dict[str, str] = {
     ),
     "privacy.purged": "✅ Purged “{label}” ({count} item(s)).",
     "privacy.cancelled": "↩️ Purge cancelled.",
+    # Phase 5A: onboarding, about, redesigned menu, sectioned settings, honest status & suggestions
+    "onboarding.welcome": (
+        "Hi! I'm <b>Buddy</b> 🤝\n\n"
+        "<b>A few honest things to know:</b>\n"
+        "• Unofficial, owner-only bridge (everyone else gets zero replies).\n"
+        "• When Muse is asleep, messages wait in the queue until it wakes.\n"
+        "• Local commands are free; regular messages consume Muse quota.\n"
+        "• Muse app Allow/login/payment cards can only be approved in the Muse app.\n"
+        "• Voice input is locked by default.\n\n"
+        "Pick a quick first step:"
+    ),
+    "onboarding.btn.test": "🧪 Send test",
+    "onboarding.btn.language": "🌐 Language",
+    "onboarding.btn.status": "📡 Status",
+    "onboarding.btn.help": "❓ Help",
+    "onboarding.test_ok": "✅ Test message worked (zero quota used).",
+    "about.body": (
+        "ℹ️ <b>About &amp; Limits</b>\n"
+        "• Unofficial, private Telegram bridge to Muse (owner-only).\n"
+        "• While Muse is asleep, messages stay queued until it wakes.\n"
+        "• Local commands run with zero Muse quota.\n"
+        "• Muse app Allow/login/payment cards work only inside the Muse app.\n"
+        "• Voice input stays locked until you unlock it."
+    ),
+    "menu.btn.new": "🆕 New chat",
+    "menu.btn.reminders": "⏰ Reminders",
+    "menu.btn.history": "📜 History",
+    "menu.btn.about": "ℹ️ About & limits",
+    "menu.btn.back": "↩️ Back to menu",
+    "settings.hub.body": (
+        "⚙️ <b>Settings</b>\n"
+        "Choose a section:\n"
+        "Language: {lang_label} · Display: {verbosity} · Quiet: {quiet}"
+    ),
+    "settings.sec.conversation.btn": "💬 Conversation",
+    "settings.sec.conversation.body": (
+        "💬 <b>Conversation</b>\nConfigure language, response length, and voice input lock."
+    ),
+    "settings.sec.display.btn": "🖥 Status display",
+    "settings.sec.display.body": (
+        "🖥 <b>Status Display</b>\nChoose progress verbosity, timer, streaming, and Rich messages."
+    ),
+    "settings.sec.notifications.btn": "🔔 Notifications",
+    "settings.sec.notifications.body": (
+        "🔔 <b>Notifications</b>\nEdit quiet hours range and message effects."
+    ),
+    "settings.sec.system.btn": "⚙️ System",
+    "settings.sec.system.body": (
+        "⚙️ <b>System</b>\nControl update checks, interval, and auto-topics."
+    ),
+    "settings.sec.advanced.btn": "🧰 Advanced",
+    "settings.sec.advanced.body": (
+        "🧰 <b>Advanced</b>\nReply buttons, suggestions, and optional flags."
+    ),
+    "settings.btn.back": "↩️ Back to settings",
+    "settings.pick.length.title": "📝 <b>Response Length</b>\nPick your default:",
+    "settings.pick.interval.title": "⏱ <b>Update Check Interval</b>\nPick a schedule:",
+    "settings.pick.quiet_from.title": "🕘 <b>Quiet Hours Start</b>\nPick a time:",
+    "settings.pick.quiet_to.title": "🕖 <b>Quiet Hours End</b>\nPick a time:",
+    "settings.quiet_range": "🌙 Quiet hours: {on} ({start}–{end})",
+    "settings.quiet_from.btn": "🕘 Start: {time}",
+    "settings.quiet_to.btn": "🕖 End: {time}",
+    "settings.wake_notice": "{on} 🔔 Wake notice",
+    "settings.ephemeral": "{on} 💨 Ephemeral msgs",
+    "settings.ephemeral_locked": "🔒 💨 Ephemeral msgs (TG_NO_EPHEMERAL=1)",
+    "settings.interval_opt": "Every {hours}h",
+    "status.summary": (
+        "📡 <b>Bridge Status</b>\n"
+        "{verdict}\n\n"
+        "{next_step}\n\n"
+        "Bot: {bot}\n"
+        "Queue: {queue_state}\n"
+        "Active grants: {grants}"
+    ),
+    "status.btn.tech": "🔧 Technical details",
+    "panel.btn.tech": "🔧 Technical details",
+    "status.next.normal": "Everything looks good — send your next message.",
+    "status.next.listener_only": (
+        "The listener is up, but Muse activity isn't verified yet; messages queue until it wakes."
+    ),
+    "status.next.waiting_wake": "Messages are queued and will be processed when Muse wakes.",
+    "status.next.rate_limited": "Wait a moment — Telegram temporarily rate-limited requests.",
+    "status.next.auth_error": "Bot token authentication failed and needs to be reconnected.",
+    "status.next.conflict": "Polling conflict (409) — only one listener may run.",
+    "status.next.degraded": "Connection is temporarily degraded; check technical details.",
+    "status.next.dormant": "Long sleep mode — send a fresh message to wake the bridge.",
+    "status.next.tz_invalid": "Timezone is invalid — set it with /timezone.",
+    "cmd.unknown_suggest": "Unknown command. Did you mean {suggestion}?",
+    "cmd.unknown.btn.try": "▶️ {cmd}",
+    "cmd.unknown.btn.help": "❓ Help",
+    "status.phase.working": "Working",
 }
 
 CATALOGS: dict[Locale, dict[str, str]] = {
@@ -1669,26 +1849,26 @@ COMMAND_CATALOG: tuple[CommandMeta, ...] = (
     CommandMeta(
         name="status",
         group="diagnostics",
-        desc_fa="📡 وضعیت پل",
-        desc_en="📡 Bridge status",
+        desc_fa="📡 خلاصه وضعیت و قدم بعدی",
+        desc_en="📡 Plain-language status & next step",
     ),
     CommandMeta(
         name="panel",
         group="diagnostics",
-        desc_fa="🎛 پنل وضعیت",
-        desc_en="🎛 Status panel",
+        desc_fa="🎛 هاب تنظیمات، مجوزها و گروه‌ها",
+        desc_en="🎛 Hub for settings, grants & groups",
     ),
     CommandMeta(
         name="diag",
         group="diagnostics",
-        desc_fa="🩺 عیب‌یابی",
-        desc_en="🩺 Diagnostics",
+        desc_fa="🩺 جزئیات فنی و گزارش خطا",
+        desc_en="🩺 Technical details & error bundle",
     ),
     CommandMeta(
         name="doctor",
         group="diagnostics",
-        desc_fa="🩺 بررسی سلامت",
-        desc_en="🩺 Health check",
+        desc_fa="🩺 بررسی سریع سلامت پل",
+        desc_en="🩺 Automated bridge health check",
     ),
     CommandMeta(
         name="heartbeat",
@@ -1805,13 +1985,8 @@ EN_CATALOG["help.body"] = render_help("en")
 
 
 def thinking_phases(lang: str = DEFAULT_LOCALE) -> tuple[tuple[int, str], ...]:
-    """Return localized `(elapsed_seconds, label)` thinking phase thresholds."""
-    return (
-        (0, t("thinking.phase.0", lang)),
-        (7, t("thinking.phase.1", lang)),
-        (20, t("thinking.phase.2", lang)),
-        (60, t("thinking.phase.3", lang)),
-    )
+    """Return honest elapsed-only status label (no timer-invented activity labels)."""
+    return ((0, t("status.phase.working", lang)),)
 
 
 def format_language_mode_label(mode: str, ui_lang: str, detected_lang: Locale | None = None) -> str:

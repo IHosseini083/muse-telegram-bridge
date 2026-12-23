@@ -2924,3 +2924,16 @@ class StateStore:
             self.invalidate_cache(path)
             removed[cls_name] = cleared
         return removed
+
+    def is_onboarding_shown(self) -> bool:
+        """Return True once the first-run honest welcome card has been shown."""
+        data = self.read_dict(self.paths.onboarding)
+        return bool(data.get("shown"))
+
+    def mark_onboarding_shown(self, now: float | None = None) -> None:
+        """Record that the first-run honest welcome card has been shown."""
+        ts = float(now) if now is not None else time.time()
+        self.update_dict(
+            self.paths.onboarding,
+            lambda cur: cur if cur.get("shown") else {"shown": True, "shown_at": ts},
+        )

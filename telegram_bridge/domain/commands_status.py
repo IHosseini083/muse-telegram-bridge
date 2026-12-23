@@ -28,7 +28,6 @@ from telegram_bridge.presentation.i18n import (
     DEFAULT_LOCALE,
     SUPPORTED_LOCALES,
     bidi_ltr,
-    format_language_mode_label,
     render_help,
     t,
 )
@@ -36,6 +35,7 @@ from telegram_bridge.presentation.keyboards import (
     build_heartbeat_buttons,
     build_keyboard,
     build_menu_buttons,
+    build_onboarding_buttons,
     build_panel_buttons,
 )
 from telegram_bridge.tz import (
@@ -53,7 +53,8 @@ class StatusCommands:
         self.ctx = ctx
 
     def register(self, registry: CommandRegistry) -> None:
-        registry.register(("/start", "/menu"), group="status", handler=self._cmd_menu)
+        registry.register(("/start",), group="status", handler=self._cmd_start)
+        registry.register(("/menu",), group="status", handler=self._cmd_menu)
         registry.register(("/help",), group="status", handler=self._cmd_help)
         registry.register(("/panel",), group="status", handler=self._cmd_panel)
         registry.register(("/status",), group="status", handler=self._cmd_status)
@@ -62,6 +63,22 @@ class StatusCommands:
         registry.register(("/heartbeat",), group="status", handler=self._cmd_heartbeat)
         registry.register(("/awake",), group="status", handler=self._cmd_awake)
         registry.register(("/test",), group="status", handler=self._cmd_test)
+
+    def _cmd_start(
+        self, msg: Mapping[str, Any], chat_id: int | str, args: str, lang: str
+    ) -> list[InboxItem]:
+        chat = msg.get("chat")
+        chat_type = chat.get("type") if isinstance(chat, Mapping) else None
+        is_private_owner = chat_type == "private" and str(chat_id) == str(self.ctx.config.owner_id)
+        if is_private_owner and not self.ctx.store.is_onboarding_shown():
+            self.ctx.store.mark_onboarding_shown()
+            self.ctx.send_local(
+                chat_id,
+                t("onboarding.welcome", lang),
+                buttons=build_onboarding_buttons(lang),
+            )
+            return []
+        return self._cmd_menu(msg, chat_id, args, lang)
 
     def _cmd_menu(
         self, msg: Mapping[str, Any], chat_id: int | str, _args: str, lang: str
@@ -74,6 +91,10 @@ class StatusCommands:
             reply_to=reply_to,
         )
         return []
+
+    def about_text(self, lang: str | None = None) -> str:
+        """Render the honest About & limits card."""
+        return t("about.body", lang or self.ctx.language.resolve())
 
     def _cmd_help(
         self, msg: Mapping[str, Any], chat_id: int | str, _args: str, lang: str
@@ -98,19 +119,10 @@ class StatusCommands:
         rows: ButtonRows = [
             [
                 {"text": t("status.btn.refresh", lang), "data": "cmd:status"},
-                {"text": t("status.btn.diag", lang), "data": "cmd:diag"},
+                {"text": t("status.btn.panel", lang), "data": "panel:main"},
             ],
-            [{"text": t("status.btn.panel", lang), "data": "panel:main"}],
+            [{"text": t("status.btn.tech", lang), "data": "panel:diag"}],
         ]
-        if self.ctx.approvals.list_grants():
-            rows.append(
-                [
-                    {
-                        "text": t("status.btn.revoke_grants", lang),
-                        "data": "grant:revoke_all",
-                    }
-                ]
-            )
         self.ctx.send_local(chat_id, self.status_text(), buttons=rows)
         return []
 
@@ -351,36 +363,13 @@ class StatusCommands:
         }
 
     def status_text(self) -> str:
-        """Render plain-language localized bridge status leading with an honest verdict."""
+        """Render clean plain-language bridge status leading with verdict and next step."""
         lang = self.ctx.language.resolve()
         now = time.time()
-        settings = self.ctx.store.get_settings()
-        _, tz_name, _ = resolve_owner_timezone(settings, self.ctx.config.timezone)
         verdict_key, _ = self._verdict_and_fault(now)
-        lang_label = format_language_mode_label(
-            self.ctx.language.mode(), lang, self.ctx.language.detected()
-        )
-        verb = normalize_status_verbosity(settings.get("status_verbosity", "normal"))
-        verb_label = t(f"settings.verbosity.{verb}", lang)
+        next_key = verdict_key.replace("verdict.", "status.next.", 1)
         fields = self._presence_fields(lang, now)
         bot_handle = bidi_ltr(f"@{html.escape(self.ctx.config.bot_username)}")
-        body = t(
-            "status.body",
-            lang,
-            verdict=t(verdict_key, lang),
-            bot=bot_handle,
-            listener_state=fields["listener_state"],
-            muse_state=fields["muse_state"],
-            hb_state=fields["hb_state"],
-            probe_state=fields["probe_state"],
-            queue_state=fields["queue_state"],
-            last_owner_ago=fields["last_owner_ago"],
-            verbosity=html.escape(verb_label),
-            lang_label=html.escape(lang_label),
-            tz=bidi_ltr(html.escape(tz_name)),
-        )
-        if fields["live_verified"] != "1":
-            body += "\n" + t("hb.unproven_notice", lang)
         grants = self.ctx.approvals.list_grants(now)
         if grants:
             parts: list[str] = []
@@ -398,7 +387,18 @@ class StatusCommands:
             listing = ", ".join(parts)
         else:
             listing = t("status.grants.none", lang)
-        return body + "\n" + t("status.grants", lang, grants=listing)
+        body = t(
+            "status.summary",
+            lang,
+            verdict=t(verdict_key, lang),
+            next_step=t(next_key, lang),
+            bot=bot_handle,
+            queue_state=fields["queue_state"],
+            grants=listing,
+        )
+        if fields["live_verified"] != "1":
+            body += "\n" + t("hb.unproven_notice", lang)
+        return body
 
     def diag_text(self) -> str:
         """Render plain-language verdict + detailed operational diagnostics (no secrets)."""

@@ -85,11 +85,9 @@ def _format_elapsed(seconds: float) -> str:
 
 
 def _elapsed_thinking_label(elapsed_s: float, ui_lang: str) -> str:
-    label = ""
-    for threshold, text in thinking_phases(ui_lang):
-        if elapsed_s >= threshold:
-            label = text
-    return label or t("status.stage.worker_running", ui_lang)
+    """Return honest elapsed-only label until a real worker phase arrives (zero guessing)."""
+    _ = elapsed_s
+    return t("status.phase.working", ui_lang)
 
 
 def _format_progress_bar(progress: int | None) -> str:
@@ -125,6 +123,7 @@ class ThinkingState:
     verbosity: StatusVerbosity = "normal"
     lang: str = "fa"
     phases: tuple[dict[str, Any], ...] = ()
+    source_message_id: int | None = None
 
 
 class ThinkingManager:
@@ -1859,6 +1858,16 @@ class ThinkingManager:
                 found_start[0] = pending[target_key]
             self.store.clear_pending(chat_id, task_id)
 
+        src_mid: int | None = None
+        if isinstance(task_id, int) and not isinstance(task_id, bool):
+            src_mid = task_id
+        elif isinstance(task_id, str) and task_id.isdigit():
+            src_mid = int(task_id)
+        elif matched_out and ":" in matched_out[0]:
+            tail = matched_out[0].rsplit(":", 1)[-1]
+            if tail.isdigit():
+                src_mid = int(tail)
+
         return ThinkingState(
             bubble_id=found_bubble[0],
             start_ts=found_start[0],
@@ -1868,6 +1877,7 @@ class ThinkingManager:
             verbosity=found_verbosity[0],
             lang=found_lang[0],
             phases=found_phases[0],
+            source_message_id=src_mid,
         )
 
     def consume(
@@ -1945,6 +1955,30 @@ class ThinkingManager:
                 no_log=True,
             )
 
+    def _set_quiet_completion_reaction(
+        self, chat_id: int | str, message_id: int, outcome: str
+    ) -> None:
+        primary, fallback = ("❌", "👎") if outcome in ("failed", "cancelled") else ("✅", "👌")
+        res = self.transport.call(
+            "setMessageReaction",
+            {
+                "chat_id": chat_id,
+                "message_id": message_id,
+                "reaction": [{"type": "emoji", "emoji": primary}],
+            },
+            no_log=True,
+        )
+        if not res.get("ok") and "reaction_invalid" in str(res.get("description") or "").lower():
+            self.transport.call(
+                "setMessageReaction",
+                {
+                    "chat_id": chat_id,
+                    "message_id": message_id,
+                    "reaction": [{"type": "emoji", "emoji": fallback}],
+                },
+                no_log=True,
+            )
+
     def finalize_bubble(
         self,
         chat_id: int | str,
@@ -1956,7 +1990,7 @@ class ThinkingManager:
     ) -> None:
         """Finalize a task's status bubble according to verbosity tier and outcome.
 
-        - `quiet`: zero chat output (deletes any leftover bubble silently).
+        - `quiet`: zero chat output (deletes any leftover bubble silently; updates reaction).
         - `normal`: deletes bubble on success (edits to short completed line if delete fails);
           keeps & edits sequence on failure/cancellation.
         - `verbose`: keeps completed sequence bubble with all lines checked and total elapsed
@@ -1985,6 +2019,13 @@ class ThinkingManager:
             )
 
         if state.bubble_id is None:
+            if (
+                (verbosity == "quiet" or state.verbosity == "quiet")
+                and verbosity != "log"
+                and state.verbosity != "log"
+                and state.source_message_id is not None
+            ):
+                self._set_quiet_completion_reaction(chat_id, state.source_message_id, outcome)
             return
 
         if verbosity == "quiet":

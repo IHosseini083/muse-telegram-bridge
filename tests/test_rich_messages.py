@@ -213,7 +213,7 @@ def test_rich_secret_guard_and_feature_flags_disable_rich(
     bridge_env.gateway.send_text(owner, sample, reply_to=22, rich=True)
     assert not any(m == "sendRichMessage" for m, _ in bridge_env.transport.calls)
 
-    fa_rows = build_settings_buttons(bridge_env.store.get_settings(), "fa")
-    en_rows = build_settings_buttons(bridge_env.store.get_settings(), "en")
+    fa_rows = build_settings_buttons(bridge_env.store.get_settings(), "fa", section="display")
+    en_rows = build_settings_buttons(bridge_env.store.get_settings(), "en", section="display")
     assert any("TG_NO_RICH=1" in b["text"] for row in fa_rows for b in row)
     assert any("TG_NO_RICH=1" in b["text"] for row in en_rows for b in row)

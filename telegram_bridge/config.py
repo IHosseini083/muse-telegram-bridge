@@ -52,6 +52,25 @@ DEFAULT_DEAD_LETTER_RETENTION_DAYS: int = 30
 RETENTION_DAY_CHOICES: tuple[int, ...] = (7, 30, 90, 365)
 MIN_RETENTION_DAYS: int = 1
 MAX_RETENTION_DAYS: int = 3650
+DEFAULT_STREAM: bool = False
+DEFAULT_RICH: bool = True
+DEFAULT_EPHEMERAL: bool = True
+DEFAULT_VOICE_LOCK: bool = True
+DEFAULT_STATUS_VERBOSITY: Literal["quiet", "normal", "verbose", "log"] = "normal"
+DEFAULT_QUIET_FROM: str = "23:00"
+DEFAULT_QUIET_TO: str = "07:30"
+QUIET_HOUR_CHOICES: tuple[str, ...] = (
+    "21:00",
+    "22:00",
+    "23:00",
+    "00:00",
+    "06:00",
+    "07:00",
+    "07:30",
+    "08:00",
+    "09:00",
+)
+LENGTH_CHOICES: tuple[str, ...] = ("short", "normal", "detailed")
 
 _HOSTNAME_RE = re.compile(r"^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
 _CREDENTIAL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
@@ -467,6 +486,10 @@ class BridgePaths:
     def update_backups_dir(self) -> Path:
         return self.state_dir / "update_backups"
 
+    @property
+    def onboarding(self) -> Path:
+        return self.state_dir / "onboarding.json"
+
 
 def validate_api_host(
     host: str,
@@ -634,22 +657,21 @@ class BridgeConfig:
         return {
             "length": "normal",
             "language": "auto",
-            "anim": True,
             "actions": True,
             "effects": True,
             "suggest": True,
             "timer": True,
-            "stream": False,
-            "rich": True,
-            "ephemeral": True,
+            "stream": DEFAULT_STREAM,
+            "rich": DEFAULT_RICH,
+            "ephemeral": DEFAULT_EPHEMERAL,
             "quiet": False,
-            "quiet_from": "23:00",
-            "quiet_to": "07:30",
+            "quiet_from": DEFAULT_QUIET_FROM,
+            "quiet_to": DEFAULT_QUIET_TO,
             "timezone": self.timezone,
             "auto_topic": False,
             "max_dispatch_attempts": DEFAULT_MAX_DISPATCH_ATTEMPTS,
-            "voice_lock": True,
-            "status_verbosity": "normal",
+            "voice_lock": DEFAULT_VOICE_LOCK,
+            "status_verbosity": DEFAULT_STATUS_VERBOSITY,
             "busy_ack": True,
             "presence_short_desc": True,
             "wake_notice": False,
@@ -847,7 +869,7 @@ def is_streaming_enabled(settings: Mapping[str, Any]) -> bool:
     """Return True when draft streaming is allowed by both env and user settings."""
     if is_stream_env_disabled():
         return False
-    return bool(settings.get("stream", True))
+    return bool(settings.get("stream", DEFAULT_STREAM))
 
 
 def is_rich_env_disabled() -> bool:
@@ -859,7 +881,7 @@ def is_rich_enabled(settings: Mapping[str, Any]) -> bool:
     """Return True when Bot API 10.5 Rich Messages are allowed by env and user settings."""
     if is_rich_env_disabled():
         return False
-    return bool(settings.get("rich", True))
+    return bool(settings.get("rich", DEFAULT_RICH))
 
 
 def is_ephemeral_env_disabled() -> bool:
@@ -871,7 +893,7 @@ def is_ephemeral_enabled(settings: Mapping[str, Any]) -> bool:
     """Return True when Bot API 10.5 ephemeral messages are allowed by env and user settings."""
     if is_ephemeral_env_disabled():
         return False
-    return bool(settings.get("ephemeral", True))
+    return bool(settings.get("ephemeral", DEFAULT_EPHEMERAL))
 
 
 def is_voice_env_disabled() -> bool:

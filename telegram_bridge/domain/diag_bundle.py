@@ -47,7 +47,6 @@ def build_redacted_diag_bundle(
         in (
             "length",
             "language",
-            "anim",
             "actions",
             "effects",
             "suggest",

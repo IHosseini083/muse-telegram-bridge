@@ -1167,13 +1167,17 @@ class UpdateRouter:
             concurrent=bool(item.get("concurrent")),
         )
         if not self.thinking.has_visible_indicator(cid, mid):
-            self.transport.call(
-                "setMessageReaction",
-                {
-                    "chat_id": cid,
-                    "message_id": mid,
-                    "reaction": [{"type": "emoji", "emoji": "👀"}],
-                },
+            verbosity = normalize_status_verbosity(
+                self.store.get_settings().get("status_verbosity", "normal")
             )
+            if verbosity == "quiet":
+                self.transport.call(
+                    "setMessageReaction",
+                    {
+                        "chat_id": cid,
+                        "message_id": mid,
+                        "reaction": [{"type": "emoji", "emoji": "👀"}],
+                    },
+                )
             if self.approvals.get_pending_for(cid, mid) is None:
                 self.transport.call("sendChatAction", {"chat_id": cid, "action": "typing"})

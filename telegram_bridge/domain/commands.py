@@ -18,6 +18,7 @@ from telegram_bridge.domain.commands_registry import (
     _as_map,
     message_to_item,
     normalize_persian,
+    suggest_command,
 )
 from telegram_bridge.domain.commands_reminders import ReminderCommands
 from telegram_bridge.domain.commands_settings import SettingsCommands
@@ -35,10 +36,10 @@ from telegram_bridge.errors import (
     classify_exception,
 )
 from telegram_bridge.logging_utils import correlation_scope, get_logger, log_event
-from telegram_bridge.models import InboxItem
+from telegram_bridge.models import ButtonRows, InboxItem
 from telegram_bridge.presentation.error_ui import format_user_error
 from telegram_bridge.presentation.html_render import strip_html
-from telegram_bridge.presentation.i18n import t
+from telegram_bridge.presentation.i18n import COMMAND_CATALOG, bidi_ltr, t
 from telegram_bridge.presentation.keyboards import build_keyboard
 from telegram_bridge.state.metrics import MetricsStore
 from telegram_bridge.state.store import StateStore
@@ -308,5 +309,31 @@ class CommandHandler:
 
             log_event(_LOGGER, logging.INFO, "command_handled", command=cmd, group="unknown")
             reply_to = msg_id if str(chat_id) != str(self.config.owner_id) else None
-            self.send_local(chat_id, t("cmd.unknown", lang), reply_to=reply_to)
+            alias_map: dict[str, str] = {}
+            for meta in COMMAND_CATALOG:
+                alias_map[meta.name] = meta.name
+                for alias in meta.aliases:
+                    alias_map[alias] = meta.name
+            suggestion = suggest_command(cmd, alias_map)
+            is_private = self._is_private_owner_chat(
+                chat_id, str(chat_type) if chat_type is not None else None
+            )
+            sug_btns: ButtonRows = []
+            if suggestion is not None and (
+                is_private or f"/{suggestion}" not in PRIVATE_ONLY_COMMANDS
+            ):
+                sug_disp = bidi_ltr(f"/{suggestion}") if lang == "fa" else f"/{suggestion}"
+                text_out = t("cmd.unknown_suggest", lang, suggestion=sug_disp)
+                sug_btns.append(
+                    [
+                        {
+                            "text": t("cmd.unknown.btn.try", lang, cmd=f"/{suggestion}"),
+                            "data": f"cmd:{suggestion}",
+                        }
+                    ]
+                )
+            else:
+                text_out = t("cmd.unknown", lang)
+            sug_btns.append([{"text": t("cmd.unknown.btn.help", lang), "data": "cmd:help"}])
+            self.send_local(chat_id, text_out, buttons=sug_btns, reply_to=reply_to)
             return []

@@ -200,7 +200,6 @@ class UserSettings(TypedDict, total=False):
 
     length: str
     language: str
-    anim: bool
     actions: bool
     effects: bool
     suggest: bool

@@ -238,18 +238,14 @@ def test_honest_presence_short_description_and_status_doctor_fields(bridge_env: 
     assert pres.listener_alive is True
     assert pres.muse_verified_online is False
 
-    # /status reports all 6 required fields plainly in en and fa
+    # /status renders concise honest verdict + next step + queue + grants in en and fa
     bridge_env.transport.clear()
     assert router.dispatch(_owner_msg(bridge_env, "/status", mid=10)) == []
     st_en = bridge_env.transport.calls[-1][1]["text"]
     assert "unverified" in st_en.lower()
-    assert "Listener:" in st_en
-    assert "Last verified Muse activity:" in st_en
-    assert "Heartbeat:" in st_en
-    assert "Probe schedule:" in st_en
-    assert "Queue depth:" in st_en
-    assert "Last owner interaction:" in st_en
-    assert "inactive" in st_en.lower()
+    assert "messages queue until it wakes" in st_en.lower()
+    assert "Queue:" in st_en
+    assert "Active grants:" in st_en
     assert "NOT yet proven" in st_en
 
     # Persian /status
@@ -258,9 +254,8 @@ def test_honest_presence_short_description_and_status_doctor_fields(bridge_env: 
     assert router.dispatch(_owner_msg(bridge_env, "/status", mid=11)) == []
     st_fa = bridge_env.transport.calls[-1][1]["text"]
     assert "تأیید نشده" in st_fa
-    assert "شنونده:" in st_fa
-    assert "زمان‌بندی پایش" in st_fa
-    assert "عمق صف:" in st_fa
+    assert "صف:" in st_fa
+    assert "مجوزهای فعال:" in st_fa
 
     # /doctor surfaces telemetry metrics + probe alignment failure when heartbeat ON + no probe
     bridge_env.daemon.language.set_mode("en")

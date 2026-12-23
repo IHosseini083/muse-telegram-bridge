@@ -410,8 +410,8 @@ def test_stream_setting_off_and_env_override_zero_draft_calls(
     gateway.send_text(owner, body, reply_to=21)
     assert not any(m == "sendMessageDraft" for m, _ in transport.calls)
 
-    fa_rows = build_settings_buttons(store.get_settings(), "fa")
-    en_rows = build_settings_buttons(store.get_settings(), "en")
+    fa_rows = build_settings_buttons(store.get_settings(), "fa", section="display")
+    en_rows = build_settings_buttons(store.get_settings(), "en", section="display")
     assert any("TG_NO_STREAM=1" in b["text"] for row in fa_rows for b in row)
     assert any("TG_NO_STREAM=1" in b["text"] for row in en_rows for b in row)
 
