@@ -351,23 +351,26 @@ def build_update_buttons(
     lang: str = DEFAULT_LOCALE,
     *,
     confirm_step: bool = False,
+    confirm_token: str = "",
 ) -> ButtonRows:
     """Build inline confirmation buttons for `/update` notifications and prompts."""
     ui_lang = normalize_locale(lang)
     safe_tag = tag.strip()[:40]
     if confirm_step:
-        return [
-            [
-                {
-                    "text": t("update.btn.confirm", ui_lang, tag=safe_tag),
-                    "data": f"upd:confirm:{safe_tag}",
-                },
-                {
-                    "text": t("update.btn.cancel", ui_lang),
-                    "data": "upd:cancel",
-                },
+        if confirm_token.strip():
+            return [
+                [
+                    {
+                        "text": t("update.btn.confirm", ui_lang, tag=safe_tag),
+                        "data": f"upd:c:{confirm_token.strip()}",
+                    },
+                    {
+                        "text": t("update.btn.cancel", ui_lang),
+                        "data": "upd:cancel",
+                    },
+                ]
             ]
-        ]
+        return [[{"text": t("update.btn.cancel", ui_lang), "data": "upd:cancel"}]]
     return [
         [
             {

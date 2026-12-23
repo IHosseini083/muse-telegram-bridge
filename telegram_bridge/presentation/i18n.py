@@ -636,12 +636,24 @@ FA_CATALOG: dict[str, str] = {
     "update.confirm_prompt": (
         "❓ <b>تأیید نصب به‌روزرسانی</b>\n"
         "نسخه فعلی: {current}\n"
-        "نسخه هدف: {latest} ({tag})\n\n"
+        "نسخه هدف: {latest} ({tag})\n"
+        "شناسه کامیت: {sha}\n"
+        "چکیده SHA-256: {digest}\n"
+        "امضاکننده تأییدشده: {signer}\n\n"
         "<b>خلاصه تغییرات:</b>\n{changelog}{warning}\n\n"
-        "مراحل امن: دانلود ← بررسی هش و تست‌ها ← پشتیبان‌گیری ← جایگزینی ← "
-        "راه‌اندازی مجدد ← بررسی سلامت (با بازگشت خودکار در صورت خطا)."
+        "مراحل امن: دانلود از کامیت ثابت ← بررسی امضا و هش ← بررسی ایستا در محیط محدود ← "
+        "پشتیبان‌گیری ← جایگزینی ← راه‌اندازی مجدد ← بررسی سلامت (با بازگشت خودکار در صورت خطا)."
     ),
     "update.check_failed": "⚠️ بررسی به‌روزرسانی ناموفق بود: {error}",
+    "update.confirm_expired": (
+        "⚠️ این دکمه تأیید منقضی یا نامعتبر است. لطفاً دوباره دستور {cmd} را اجرا کن."
+    ),
+    "update.unsigned_refused": (
+        "⛔️ نصب متوقف شد: امضا یا تأییدیه معتبر برای این نسخه پیدا نشد ({reason})."
+    ),
+    "update.auto_unsigned_refused": (
+        "⛔️ به‌روزرسانی خودکار انجام نشد چون نسخه {tag} امضای معتبر ندارد ({reason})."
+    ),
     "update.applying": "⏳ در حال دریافت، بررسی و نصب نسخه {tag}…",
     "update.applied": (
         "✅ <b>به‌روزرسانی انجام شد</b>\n"
@@ -1271,12 +1283,25 @@ EN_CATALOG: dict[str, str] = {
     "update.confirm_prompt": (
         "❓ <b>Confirm update</b>\n"
         "Current version: {current}\n"
-        "Target version: {latest} ({tag})\n\n"
+        "Target version: {latest} ({tag})\n"
+        "Commit SHA: {sha}\n"
+        "SHA-256 digest: {digest}\n"
+        "Verified signer: {signer}\n\n"
         "<b>Changelog:</b>\n{changelog}{warning}\n\n"
-        "Safe sequence: download → verify SHA &amp; tests → backup → swap → restart → "
-        "health check (auto-rollback on any failure)."
+        "Safe sequence: download from pinned SHA → verify signature &amp; digest → "
+        "sandboxed static check → backup → swap → restart → health check "
+        "(auto-rollback on any failure)."
     ),
     "update.check_failed": "⚠️ Update check failed: {error}",
+    "update.confirm_expired": (
+        "⚠️ This confirmation button is expired or invalid. Please run {cmd} again."
+    ),
+    "update.unsigned_refused": (
+        "⛔️ Update refused: no valid signature or attestation found ({reason})."
+    ),
+    "update.auto_unsigned_refused": (
+        "⛔️ Auto-update skipped because {tag} lacks a valid signature ({reason})."
+    ),
     "update.applying": "⏳ Downloading, verifying, and applying {tag}…",
     "update.applied": (
         "✅ <b>Update applied</b>\n"

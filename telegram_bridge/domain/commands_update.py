@@ -51,6 +51,10 @@ def format_update_outcome(
         return t("update.rollback_failed", lang, from_ver=from_ver, to_ver=to_ver, error=err)
     if res.stage == "downgrade_refused":
         return t("update.downgrade_refused", lang, current=from_ver, target=to_ver)
+    if res.stage == "unsigned_refused":
+        if auto:
+            return t("update.auto_unsigned_refused", lang, tag=to_ver, reason=err)
+        return t("update.unsigned_refused", lang, reason=err)
     return t("update.aborted", lang, from_ver=from_ver, error=err)
 
 
@@ -61,7 +65,7 @@ def format_update_available_text(
     confirm_step: bool = False,
     auto_notify: bool = False,
 ) -> str:
-    """Format an UpdateCheckResult with changelog and optional major-version warning."""
+    """Format an UpdateCheckResult with changelog, digest/signer metadata, and major warning."""
     cur_v = bidi_ltr(html.escape(res.current_version))
     lat_v = bidi_ltr(html.escape(res.latest_version))
     tag = bidi_ltr(html.escape(res.latest_tag))
@@ -69,12 +73,18 @@ def format_update_available_text(
     changelog = html.escape(raw_log)
     warning = t("update.major_warning", lang) if res.major_gate else ""
     if confirm_step:
+        sha = bidi_ltr(html.escape(res.commit_sha or "—"))
+        digest = bidi_ltr(html.escape(res.sha256_digest or "—"))
+        signer = bidi_ltr(html.escape(res.signer or "—"))
         return t(
             "update.confirm_prompt",
             lang,
             current=cur_v,
             latest=lat_v,
             tag=tag,
+            sha=sha,
+            digest=digest,
+            signer=signer,
             changelog=changelog,
             warning=warning,
         )
@@ -150,7 +160,22 @@ class UpdateCommands:
             )
             return []
         want_apply = args.strip().lower() == "apply"
+        if want_apply and not res.signed:
+            reason = bidi_ltr(html.escape(res.signature_error or "unsigned release"))
+            self.ctx.send_local(chat_id, t("update.unsigned_refused", lang, reason=reason))
+            return []
+        token = ""
+        if want_apply:
+            token = updater.create_confirmation(res, chat_id=chat_id)
         text = format_update_available_text(res, lang, confirm_step=want_apply)
-        btns = build_update_buttons(res.latest_tag, lang, confirm_step=want_apply)
-        self.ctx.send_local(chat_id, text, buttons=btns)
+        btns = build_update_buttons(
+            res.latest_tag, lang, confirm_step=want_apply, confirm_token=token
+        )
+        sent = self.ctx.send_local(chat_id, text, buttons=btns)
+        if token:
+            result = sent.get("result") if isinstance(sent, Mapping) else None
+            if isinstance(result, Mapping) and isinstance(result.get("message_id"), int):
+                updater.bind_confirmation_message(token, int(result["message_id"]))
+            else:
+                updater.discard_confirmation(token)
         return []

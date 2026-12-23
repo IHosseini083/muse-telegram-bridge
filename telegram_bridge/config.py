@@ -32,12 +32,17 @@ DEFAULT_MAX_DISPATCH_ATTEMPTS: int = 5
 MIN_DISPATCH_ATTEMPTS: int = 1
 MAX_DISPATCH_ATTEMPTS_BOUND: int = 20
 DEFAULT_UPDATE_REPO: str = "IHosseini083/muse-telegram-bridge"
+PINNED_UPDATE_SIGNER: str = "IHosseini083"
+PINNED_UPDATE_WORKFLOW_PREFIX: str = f"https://github.com/{DEFAULT_UPDATE_REPO}/.github/workflows/"
 DEFAULT_UPDATE_CHECK_INTERVAL_HOURS: int = 24
 MIN_UPDATE_CHECK_INTERVAL_HOURS: int = 1
 MAX_UPDATE_CHECK_INTERVAL_HOURS: int = 168
 UPDATE_CHECK_INTERVAL_CHOICES: tuple[int, ...] = (6, 12, 24, 72, 168)
 UPDATE_HEALTH_CHECK_TIMEOUT_S: float = 30.0
 UPDATE_TARBALL_MAX_BYTES: int = 25 * 1024 * 1024
+UPDATE_MAX_UNCOMPRESSED_BYTES: int = 100 * 1024 * 1024
+UPDATE_MAX_FILE_BYTES: int = 10 * 1024 * 1024
+UPDATE_MAX_FILES: int = 2000
 DEFAULT_PROBE_MIN_INTERVAL_MIN: int = 15
 MIN_PROBE_INTERVAL_MIN: int = 5
 
@@ -204,6 +209,7 @@ class BridgeTiming:
     dlq_replay_lease_s: float = 120.0
     send_claim_lease_s: float = 120.0
     group_allowance_ttl_s: float = 1800.0  # 30 min expiring owner-invoked group window
+    update_confirm_ttl_s: float = 600.0  # 10 min TTL for digest-bound update confirm tokens
 
 
 @dataclass(frozen=True, slots=True)
