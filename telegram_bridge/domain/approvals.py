@@ -408,6 +408,12 @@ class ApprovalService:
     def expire_and_list(self, now: float | None = None) -> list[ApprovalRecord]:
         """Atomically prune expired approval records and return the removed entries."""
         current_ts = now if now is not None else time.time()
+        snapshot = self.store.read_dict(self.store.paths.approvals)
+        if not snapshot or all(
+            isinstance(v, dict) and float(v.get("expires", 0)) > current_ts
+            for v in snapshot.values()
+        ):
+            return []
         expired: list[ApprovalRecord] = []
 
         def _prune(cur: dict[str, Any]) -> dict[str, Any]:

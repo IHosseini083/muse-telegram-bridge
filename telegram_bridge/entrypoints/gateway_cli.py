@@ -757,7 +757,7 @@ def dispatch_cli(gateway: TelegramGateway, args: argparse.Namespace) -> ApiRespo
         return {"ok": True, "timezone": updated["timezone"]}
 
     if cmd == "set-profile":
-        return gateway.set_profile()
+        return gateway.set_profile(verify=True)
 
     if cmd == "get-commands":
         return gateway.get_commands(language_code=args.lang)

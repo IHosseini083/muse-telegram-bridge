@@ -138,7 +138,13 @@ class MetricsStore:
             self._pending_ops = 0
             self._last_flush = float(self._mono())
 
+        now_ts = time.time()
+
         def _update(cur: dict[str, Any]) -> dict[str, Any]:
+            since_ts = _safe_float(cur.get("since_ts"))
+            if since_ts is None or since_ts <= 0.0:
+                since_ts = now_ts
+
             raw_counters = cur.get("counters")
             counters: dict[str, int] = {}
             if isinstance(raw_counters, dict):
@@ -176,12 +182,32 @@ class MetricsStore:
                 series.extend(new_vals)
                 samples[mk] = series[-_MAX_SAMPLES:]
 
-            return {"counters": counters, "labeled": labeled, "samples": samples}
+            return {
+                "since_ts": since_ts,
+                "counters": counters,
+                "labeled": labeled,
+                "samples": samples,
+            }
 
-        with contextlib.suppress(OSError, ValueError, TypeError):
+        try:
             self.store.update_dict(self.store.paths.metrics, _update)
             return True
-        return False
+        except (OSError, ValueError, TypeError):
+            with self._lock:
+                for k, delta in d_counters.items():
+                    self._pending_counters[k] = self._pending_counters.get(k, 0) + delta
+                    self._pending_ops += 1
+                for gk, bucket_delta in d_labeled.items():
+                    bucket = self._pending_labeled.setdefault(gk, {})
+                    for lk, delta in bucket_delta.items():
+                        bucket[lk] = bucket.get(lk, 0) + delta
+                        self._pending_ops += 1
+                for mk, old_vals in d_samples.items():
+                    cur_vals = self._pending_samples.get(mk, [])
+                    combined = list(old_vals) + cur_vals
+                    self._pending_samples[mk] = combined[-_MAX_SAMPLES:]
+                    self._pending_ops += len(old_vals)
+            return False
 
     def snapshot(self) -> MetricsSnapshot:
         """Flush buffered metrics and return counters, labeled counters, and latency stats."""
@@ -190,8 +216,9 @@ class MetricsStore:
         with contextlib.suppress(OSError, ValueError, TypeError):
             raw = self.store.read_dict(self.store.paths.metrics)
         if not isinstance(raw, dict):
-            return {"counters": {}, "labeled": {}, "latencies": {}}
+            return {"since_ts": 0.0, "counters": {}, "labeled": {}, "latencies": {}}
 
+        since_ts = _safe_float(raw.get("since_ts")) or 0.0
         counters = (
             {
                 str(k): _safe_int(v)
@@ -223,4 +250,9 @@ class MetricsStore:
                         "p95": _percentile(vals, 0.95),
                         "max": round(vals[-1], 2),
                     }
-        return {"counters": counters, "labeled": labeled, "latencies": latencies}
+        return {
+            "since_ts": since_ts,
+            "counters": counters,
+            "labeled": labeled,
+            "latencies": latencies,
+        }

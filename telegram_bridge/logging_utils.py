@@ -11,7 +11,7 @@ import re
 import sys
 import threading
 import time
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -39,11 +39,13 @@ EVENT_TAXONOMY: frozenset[str] = frozenset(
         "command_handled",
         "callback_handled",
         "api_error",
+        "api_error_summary",
         "api_retry",
         "api_method_blocked",
         "api_schema_rejected",
         "circuit_open",
         "circuit_closed",
+        "circuit_rejected",
         "state_quarantined",
         "state_migrated",
         "state_read_failed",
@@ -89,6 +91,7 @@ EVENT_TAXONOMY: frozenset[str] = frozenset(
         "approval_resolved",
         "startup_reconciled",
         "profile_synced",
+        "profile_sync_skipped",
         "profile_sync_failed",
         "update_check_started",
         "update_check_completed",
@@ -367,6 +370,140 @@ class PollSuppressionTracker:
                 self._last_flush = current
                 return count
             return None
+
+
+class RepeatedEventAggregator:
+    """Coalesce repeated structured events within a time window into periodic summaries."""
+
+    def __init__(
+        self,
+        window_s: float = 60.0,
+        *,
+        clock_fn: Callable[[], float] = time.time,
+    ) -> None:
+        self._window_s = max(1.0, float(window_s))
+        self._clock = clock_fn
+        self._lock = threading.Lock()
+        self._buckets: dict[tuple[Any, ...], dict[str, Any]] = {}
+
+    def record(
+        self,
+        key: tuple[Any, ...],
+        *,
+        fields: Mapping[str, Any],
+        now: float | None = None,
+    ) -> tuple[bool, dict[str, Any] | None]:
+        """Record an event occurrence.
+
+        Returns `(should_emit_now, summary_fields_or_none)`:
+        - First occurrence for `key`: emits immediately (`(True, None)`).
+        - Subsequent occurrences inside `window_s`: suppressed (`(False, None)`).
+        - Occurrence after `window_s`: emits a summary of suppressed repeats and resets window.
+        """
+        current = float(self._clock() if now is None else now)
+        with self._lock:
+            entry = self._buckets.get(key)
+            if entry is None:
+                self._buckets[key] = {
+                    "count": 0,
+                    "first_ts": current,
+                    "last_ts": current,
+                    "window_start": current,
+                    "fields": dict(fields),
+                }
+                return True, None
+
+            elapsed = current - float(entry["window_start"])
+            if elapsed >= self._window_s:
+                suppressed = int(entry["count"]) + 1
+                summary = {
+                    **entry["fields"],
+                    **dict(fields),
+                    "suppressed_count": suppressed,
+                    "first_ts": round(float(entry["first_ts"]), 3),
+                    "last_ts": round(current, 3),
+                }
+                self._buckets[key] = {
+                    "count": 0,
+                    "first_ts": current,
+                    "last_ts": current,
+                    "window_start": current,
+                    "fields": dict(fields),
+                }
+                return False, summary
+
+            if int(entry["count"]) == 0:
+                entry["first_ts"] = current
+            entry["count"] = int(entry["count"]) + 1
+            entry["last_ts"] = current
+            entry["fields"] = {**entry["fields"], **dict(fields)}
+            return False, None
+
+    def clear(
+        self,
+        key: tuple[Any, ...],
+        *,
+        now: float | None = None,
+    ) -> dict[str, Any] | None:
+        """Clear a key's bucket and return a summary if any repeats were suppressed."""
+        _ = now
+        with self._lock:
+            entry = self._buckets.pop(key, None)
+        if entry is None or int(entry["count"]) <= 0:
+            return None
+        return {
+            **entry["fields"],
+            "suppressed_count": int(entry["count"]),
+            "first_ts": round(float(entry["first_ts"]), 3),
+            "last_ts": round(float(entry["last_ts"]), 3),
+        }
+
+    def clear_prefix(self, prefix: Any) -> list[dict[str, Any]]:
+        """Clear all buckets whose tuple key starts with `prefix`, returning due summaries."""
+        summaries: list[dict[str, Any]] = []
+        with self._lock:
+            keys = [k for k in self._buckets if k and k[0] == prefix]
+            for key in keys:
+                entry = self._buckets.pop(key)
+                if int(entry["count"]) > 0:
+                    summaries.append(
+                        {
+                            **entry["fields"],
+                            "suppressed_count": int(entry["count"]),
+                            "first_ts": round(float(entry["first_ts"]), 3),
+                            "last_ts": round(float(entry["last_ts"]), 3),
+                        }
+                    )
+        return summaries
+
+    def flush(
+        self,
+        now: float | None = None,
+        *,
+        force: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Drain and return summaries for expired windows (or all non-empty if `force=True`)."""
+        current = float(self._clock() if now is None else now)
+        summaries: list[dict[str, Any]] = []
+        with self._lock:
+            to_delete: list[tuple[Any, ...]] = []
+            for key, entry in self._buckets.items():
+                elapsed = current - float(entry["window_start"])
+                if not force and elapsed < self._window_s:
+                    continue
+                if int(entry["count"]) > 0:
+                    summaries.append(
+                        {
+                            **entry["fields"],
+                            "suppressed_count": int(entry["count"]),
+                            "first_ts": round(float(entry["first_ts"]), 3),
+                            "last_ts": round(float(entry["last_ts"]), 3),
+                        }
+                    )
+                to_delete.append(key)
+            for key in to_delete:
+                self._buckets.pop(key, None)
+        return summaries
 
 
 def _parse_log_level(level: str | int | None) -> int:

@@ -102,6 +102,12 @@ class ModeCommands:
         """Auto-close unanswered mode prompts after mode_prompt_ttl_s (clean finish)."""
         current_ts = now if now is not None else time.time()
         ttl = self.ctx.config.timing.mode_prompt_ttl_s
+        snapshot = self.ctx.store.read_dict(self.ctx.store.paths.modes)
+        if not snapshot or all(
+            isinstance(v, dict) and current_ts - float(v.get("ts", 0)) < ttl
+            for v in snapshot.values()
+        ):
+            return 0
         expired: list[tuple[str, dict[str, Any]]] = []
 
         def _extract(cur: dict[str, Any]) -> dict[str, Any]:

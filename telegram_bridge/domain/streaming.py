@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import threading
 import time
 from collections.abc import Callable, Mapping
 from typing import Any
@@ -44,7 +45,11 @@ def derive_draft_id(chat_id: int | str, message_id: int | str) -> int:
 
 
 class DraftRateLimiter:
-    """Cross-process, per-chat draft rate limiter enforcing `min_interval >= 0.5s` (<= 2/s)."""
+    """Per-chat draft rate limiter enforcing `min_interval >= 0.5s` (<= 2/s).
+
+    Frame spacing stays in-process (zero disk writes/fsyncs on allowed or denied frames);
+    only Telegram 429 `blocked_until` cooldowns are persisted to `draft_rate.json`.
+    """
 
     def __init__(
         self,
@@ -56,34 +61,32 @@ class DraftRateLimiter:
         self.store = store
         self.min_interval_s = max(0.5, float(min_interval_s))
         self._clock = clock_fn
+        self._lock = threading.Lock()
+        self._last_ts: dict[str, float] = {}
+        self._blocked_until: dict[str, float] = {}
+
+    def _persisted_blocked_until(self, chat_key: str) -> float:
+        data = self.store.read_dict(self.store.paths.draft_rate)
+        rec = data.get(chat_key)
+        if isinstance(rec, dict):
+            raw = rec.get("blocked_until", 0.0)
+            return (
+                float(raw) if isinstance(raw, (int, float)) and not isinstance(raw, bool) else 0.0
+            )
+        return 0.0
 
     def try_acquire(self, chat_id: int | str, *, now: float | None = None) -> bool:
-        """Atomically claim a draft slot for `chat_id` or return False to coalesce/skip."""
+        """Claim a draft slot for `chat_id` in-process or return False to coalesce/skip."""
         current = float(now) if now is not None else self._clock()
         chat_key = str(chat_id)
-        allowed = [False]
-
-        def _update(cur: dict[str, Any]) -> dict[str, Any]:
-            rec = cur.get(chat_key)
-            last_ts = 0.0
-            blocked_until = 0.0
-            if isinstance(rec, dict):
-                last_ts = float(rec.get("last_ts", 0.0))
-                blocked_until = float(rec.get("blocked_until", 0.0))
-            elif isinstance(rec, (int, float)):
-                last_ts = float(rec)
-
+        persisted_blocked = self._persisted_blocked_until(chat_key)
+        with self._lock:
+            last_ts = self._last_ts.get(chat_key, 0.0)
+            blocked_until = max(self._blocked_until.get(chat_key, 0.0), persisted_blocked)
             if current < blocked_until or (current - last_ts) < self.min_interval_s:
-                return cur
-
-            allowed[0] = True
-            return {
-                **cur,
-                chat_key: {"last_ts": current, "blocked_until": blocked_until},
-            }
-
-        self.store.update_dict(self.store.paths.draft_rate, _update)
-        return allowed[0]
+                return False
+            self._last_ts[chat_key] = current
+            return True
 
     def record_retry_after(
         self,
@@ -97,18 +100,20 @@ class DraftRateLimiter:
         delay = max(1.0, float(retry_after_s))
         until = current + delay
         chat_key = str(chat_id)
+        with self._lock:
+            effective = max(self._blocked_until.get(chat_key, 0.0), until)
+            self._blocked_until[chat_key] = effective
 
         def _apply(cur: dict[str, Any]) -> dict[str, Any]:
             rec = cur.get(chat_key)
-            last_ts = float(rec.get("last_ts", current)) if isinstance(rec, dict) else current
             prev_until = float(rec.get("blocked_until", 0.0)) if isinstance(rec, dict) else 0.0
             return {
                 **cur,
-                chat_key: {"last_ts": last_ts, "blocked_until": max(prev_until, until)},
+                chat_key: {"blocked_until": max(prev_until, effective)},
             }
 
         self.store.update_dict(self.store.paths.draft_rate, _apply)
-        return until
+        return effective
 
 
 class DraftStreamer:

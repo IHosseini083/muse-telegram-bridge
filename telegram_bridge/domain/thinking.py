@@ -455,6 +455,8 @@ class ThinkingManager:
         rec: Mapping[str, Any],
         ui_lang: str,
         now: float,
+        *,
+        inbox_keys: set[str] | None = None,
     ) -> tuple[list[dict[str, Any]], str, dict[str, Any] | None, bool, bool]:
         """Advance queued/generic/approval phase entries without overwriting specific phases.
 
@@ -529,7 +531,11 @@ class ThinkingManager:
                 changed = True
 
         if not has_specific and approval_info is None:
-            in_inbox = self.store.is_task_in_inbox(chat_id, src)
+            in_inbox = (
+                key in inbox_keys
+                if inbox_keys is not None
+                else self.store.is_task_in_inbox(chat_id, src)
+            )
             if in_inbox:
                 snap = self.presence.snapshot(now)
                 asleep = not snap.muse_verified_online and (
@@ -654,6 +660,8 @@ class ThinkingManager:
         key: str,
         rec: Mapping[str, Any],
         now: float,
+        *,
+        inbox_keys: set[str] | None = None,
     ) -> tuple[str, dict[str, Any]]:
         """Determine the honest real stage for an active task from persistent state."""
         chat_id = rec.get("chat_id", self.config.owner_id)
@@ -677,7 +685,12 @@ class ThinkingManager:
             return "worker_running", {"phase": phase}
 
         # 4. Task still sitting in inbox/overflow queue.
-        if self.store.is_task_in_inbox(chat_id, src):
+        in_inbox = (
+            key in inbox_keys
+            if inbox_keys is not None
+            else self.store.is_task_in_inbox(chat_id, src)
+        )
+        if in_inbox:
             snap = self.presence.snapshot(now)
             if not snap.muse_verified_online and (
                 elapsed >= self.config.timing.wake_grace_s or self._heartbeat_is_asleep_or_dormant()
@@ -2065,6 +2078,19 @@ class ThinkingManager:
             payload["reply_markup"] = build_keyboard(buttons, limits=self.config.limits)
         return self.transport.call("sendMessage", payload, no_log=True)
 
+    def has_visible_indicator(self, chat_id: int | str, message_id: int | str | None) -> bool:
+        """Return True when a live visible bubble or draft is active for this task."""
+        if message_id is None:
+            return False
+        key = task_key(chat_id, message_id)
+        rec = self.store.read_dict(self.store.paths.thinking).get(key)
+        return bool(
+            isinstance(rec, dict)
+            and not rec.get("done")
+            and rec.get("mode") in ("bubble", "draft")
+            and (rec.get("bubble_id") or rec.get("draft_id"))
+        )
+
     def tick(
         self,
         now: float | None = None,
@@ -2072,10 +2098,13 @@ class ThinkingManager:
         fallback_send_fn: Callable[..., ApiResponse] | None = None,
     ) -> None:
         """Advance active status bubbles/drafts honestly using real stages (zero dot spam)."""
-        current_ts = float(now) if now is not None else self._clock()
         snapshot = self.store.read_dict(self.store.paths.thinking)
+        if not any(isinstance(rec, dict) and not rec.get("done") for rec in snapshot.values()):
+            return
+        current_ts = float(now) if now is not None else self._clock()
         last_send = self.store.read_last_send()
         verbosity = self._effective_verbosity()
+        inbox_keys = self.store.inbox_key_set()
 
         for key, rec in list(snapshot.items()):
             if not isinstance(rec, dict) or rec.get("done"):
@@ -2113,9 +2142,16 @@ class ThinkingManager:
                     current_ts,
                     fallback_send_fn or self._default_fallback_send,
                     verbosity=verbosity,
+                    inbox_keys=inbox_keys,
                 )
             else:
-                self._tick_bubble(key, rec, current_ts, verbosity=verbosity)
+                self._tick_bubble(
+                    key,
+                    rec,
+                    current_ts,
+                    verbosity=verbosity,
+                    inbox_keys=inbox_keys,
+                )
 
     def _tick_draft(
         self,
@@ -2124,6 +2160,7 @@ class ThinkingManager:
         fallback_send_fn: Callable[..., ApiResponse],
         *,
         verbosity: StatusVerbosity,
+        inbox_keys: set[str] | None = None,
     ) -> None:
         # Phase 1: snapshot state and decide action under short bubble lock (no network I/O).
         action = "noop"
@@ -2160,7 +2197,7 @@ class ThinkingManager:
                 text_payload = self._render_timeout_text(key, latest, current_ts)
             else:
                 phases, stage, approval_info, has_specific, changed = self._sync_phases_for_tick(
-                    key, latest, ui_lang, current_ts
+                    key, latest, ui_lang, current_ts, inbox_keys=inbox_keys
                 )
                 if changed:
                     self._persist_phases(key, phases, has_specific)
@@ -2247,6 +2284,7 @@ class ThinkingManager:
         current_ts: float,
         *,
         verbosity: StatusVerbosity,
+        inbox_keys: set[str] | None = None,
     ) -> None:
         if not rec.get("bubble_id"):
             return
@@ -2274,7 +2312,7 @@ class ThinkingManager:
             ui_lang = str(latest.get("lang") or self.store.resolve_language())
             if elapsed > self.config.timing.thinking_timeout_s:
                 phases, _stage, approval_info, _has_specific, _changed = self._sync_phases_for_tick(
-                    key, latest, ui_lang, current_ts
+                    key, latest, ui_lang, current_ts, inbox_keys=inbox_keys
                 )
                 if approval_info is not None:
                     rendered = self.render_sequence(
@@ -2300,7 +2338,7 @@ class ThinkingManager:
                 if current_ts - last_edit < self.config.timing.thinking_edit_interval_s:
                     return
                 phases, stage, approval_info, has_specific, changed = self._sync_phases_for_tick(
-                    key, latest, ui_lang, current_ts
+                    key, latest, ui_lang, current_ts, inbox_keys=inbox_keys
                 )
                 if changed:
                     self._persist_phases(key, phases, has_specific)

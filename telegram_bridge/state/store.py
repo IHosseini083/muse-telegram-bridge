@@ -11,6 +11,7 @@ Concurrency ownership:
 from __future__ import annotations
 
 import contextlib
+import copy
 import gzip
 import json
 import logging
@@ -61,6 +62,55 @@ class InboxAppendResult(NamedTuple):
     overflow_total: int
 
 
+def _read_jsonl_tail(
+    path: Path,
+    limit: int,
+    *,
+    chunk_size: int = 8192,
+) -> list[dict[str, Any]]:
+    """Read up to the last `limit` valid JSON object lines by seeking backwards from EOF."""
+    if limit <= 0 or not path.exists():
+        return []
+    try:
+        with open(path, "rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            pos = handle.tell()
+            if pos == 0:
+                return []
+            buf = b""
+            parsed_rev: list[dict[str, Any]] = []
+            while pos > 0 and len(parsed_rev) < limit:
+                read_len = min(chunk_size, pos)
+                pos -= read_len
+                handle.seek(pos)
+                chunk = handle.read(read_len)
+                buf = chunk + buf
+                parts = buf.split(b"\n")
+                # If not at BOF, keep parts[0] as incomplete prefix for the next chunk.
+                if pos > 0:
+                    buf = parts[0]
+                    complete_lines = parts[1:]
+                else:
+                    buf = b""
+                    complete_lines = parts
+                for raw_line in reversed(complete_lines):
+                    line_bytes = raw_line.strip()
+                    if not line_bytes:
+                        continue
+                    try:
+                        parsed = json.loads(line_bytes.decode("utf-8", errors="replace"))
+                    except (json.JSONDecodeError, ValueError):
+                        continue
+                    if isinstance(parsed, dict):
+                        parsed_rev.append(parsed)
+                        if len(parsed_rev) >= limit:
+                            break
+            parsed_rev.reverse()
+            return parsed_rev
+    except OSError:
+        return []
+
+
 def migrate_state_payload(filename: str, from_version: int, data: Any) -> Any:
     """Migrate a decoded state payload from `from_version` to `STATE_SCHEMA_VERSION`."""
     _ = (filename, from_version)
@@ -73,6 +123,34 @@ class StateStore:
     def __init__(self, config: BridgeConfig) -> None:
         self.config = config
         self.paths: BridgePaths = config.paths
+        self._cache_lock = threading.Lock()
+        self._json_cache: dict[str, tuple[int, int, int, Any]] = {}
+        self._jsonl_meta_cache: dict[
+            str, tuple[int, int, int, int, frozenset[str], frozenset[str]]
+        ] = {}
+        self._last_hb_sec: dict[str, int] = {}
+
+    def invalidate_cache(self, path: Path | None = None) -> None:
+        """Invalidate cached JSON/JSONL metadata for one path or the entire store."""
+        with self._cache_lock:
+            if path is None:
+                self._json_cache.clear()
+                self._jsonl_meta_cache.clear()
+                return
+            key = os.path.abspath(str(path))
+            self._json_cache.pop(key, None)
+            self._jsonl_meta_cache.pop(key, None)
+
+    def _cache_json_value(self, path: Path, value: Any) -> None:
+        key = os.path.abspath(str(path))
+        try:
+            st = path.stat()
+        except OSError:
+            with self._cache_lock:
+                self._json_cache.pop(key, None)
+            return
+        with self._cache_lock:
+            self._json_cache[key] = (st.st_ino, st.st_mtime_ns, st.st_size, copy.deepcopy(value))
 
     def ensure_dir(self) -> None:
         """Ensure the bridge state directory exists with private permissions."""
@@ -81,15 +159,16 @@ class StateStore:
     def _lock_for(self, path: Path, lock_path: Path | None = None) -> Path:
         return lock_path if lock_path is not None else Path(f"{path}.lock")
 
-    def atomic_write_text(self, path: Path, content: str) -> None:
-        """Atomically write UTF-8 text via temp file, fsync, and os.replace."""
+    def atomic_write_text(self, path: Path, content: str, *, fsync: bool = True) -> None:
+        """Atomically write UTF-8 text via temp file, optional fsync, and os.replace."""
         ensure_private_dir(path.parent)
         tmp = Path(f"{path}.tmp.{os.getpid()}.{threading.get_ident()}")
         try:
             with open(tmp, "w", encoding="utf-8", newline="\n") as handle:
                 handle.write(content)
                 handle.flush()
-                os.fsync(handle.fileno())
+                if fsync:
+                    os.fsync(handle.fileno())
             set_private_mode(tmp, 0o600)
             os.replace(tmp, path)
             set_private_mode(path, 0o600)
@@ -100,9 +179,11 @@ class StateStore:
             except OSError:
                 pass
             raise
+        self.invalidate_cache(path)
 
     def _quarantine_corrupt(self, path: Path, *, reason: str = "corrupt_json") -> None:
         """Move an unreadable/corrupted state file aside so recovery never loops."""
+        self.invalidate_cache(path)
         try:
             if path.exists():
                 dest = Path(f"{path}.corrupt.{int(time.time())}.{os.getpid()}")
@@ -222,28 +303,55 @@ class StateStore:
                     f"(supported <= v{STATE_SCHEMA_VERSION}); refusing to start or reset state."
                 )
 
-    def _read_json_unlocked(self, path: Path, default_factory: Callable[[], T]) -> T:
+    def _read_json_unlocked(
+        self, path: Path, default_factory: Callable[[], T]
+    ) -> tuple[T, str | None, bool]:
+        """Read and unwrap a JSON state file; returns `(value, prev_raw, cacheable)`."""
         if not path.exists():
-            return default_factory()
+            return default_factory(), None, False
         try:
-            with open(path, encoding="utf-8") as handle:
-                raw: Any = json.load(handle)
+            prev_raw = path.read_text(encoding="utf-8")
+            raw: Any = json.loads(prev_raw)
         except (OSError, json.JSONDecodeError, ValueError):
             self._quarantine_corrupt(path, reason="decode_error")
-            return default_factory()
+            return default_factory(), None, False
         expected = default_factory()
         ok, payload = self._unwrap_versioned_payload(path, raw, expected)
         if not ok:
             self._quarantine_corrupt(path, reason="invalid_schema_or_type")
-            return expected
-        return payload  # type: ignore[no-any-return]  # validated against expected runtime type
+            return expected, None, False
+        return payload, prev_raw, True
 
     def locked_json_read(self, path: Path, default_factory: Callable[[], T]) -> T:
-        """Read a JSON state file under its exclusive lock with corruption recovery."""
+        """Read a JSON state file using an (ino, mtime_ns, size) cache under exclusive lock."""
+        key = os.path.abspath(str(path))
+        try:
+            st = path.stat()
+        except FileNotFoundError:
+            with self._cache_lock:
+                self._json_cache.pop(key, None)
+            return default_factory()
+        except OSError:
+            st = None
+
+        if st is not None:
+            with self._cache_lock:
+                cached = self._json_cache.get(key)
+                if (
+                    cached is not None
+                    and cached[0] == st.st_ino
+                    and cached[1] == st.st_mtime_ns
+                    and cached[2] == st.st_size
+                ):
+                    return copy.deepcopy(cached[3])  # type: ignore[no-any-return]
+
         self.ensure_dir()
         try:
             with file_lock(self._lock_for(path)):
-                return self._read_json_unlocked(path, default_factory)
+                value, _prev_raw, cacheable = self._read_json_unlocked(path, default_factory)
+                if cacheable:
+                    self._cache_json_value(path, value)
+                return value
         except OSError as exc:
             log_event(
                 _LOGGER,
@@ -261,14 +369,18 @@ class StateStore:
         updater: Callable[[T], T],
         default_factory: Callable[[], T],
     ) -> T:
-        """Atomically read-modify-write a schema-versioned JSON state file under lock."""
+        """Atomically read-modify-write a versioned JSON state file, skipping no-op writes."""
         self.ensure_dir()
         with file_lock(self._lock_for(path)):
-            current = self._read_json_unlocked(path, default_factory)
+            current, prev_raw, _cacheable = self._read_json_unlocked(path, default_factory)
             updated = updater(current)
             envelope = {_SCHEMA_KEY: STATE_SCHEMA_VERSION, _DATA_KEY: updated}
             serialized = json.dumps(envelope, ensure_ascii=False)
+            if prev_raw is not None and serialized == prev_raw:
+                self._cache_json_value(path, updated)
+                return updated
             self.atomic_write_text(path, serialized)
+            self._cache_json_value(path, updated)
             return updated
 
     def read_dict(self, path: Path) -> dict[str, Any]:
@@ -312,16 +424,73 @@ class StateStore:
                 handle.flush()
                 os.fsync(handle.fileno())
             set_private_mode(path, 0o600)
+        self.invalidate_cache(path)
+
+    def _jsonl_index_cached(self, path: Path) -> tuple[int, frozenset[str], frozenset[str]]:
+        """Return `(line_count, idem_keys, task_keys)` cached by `(ino, mtime_ns, size)`."""
+        key = os.path.abspath(str(path))
+        try:
+            st = path.stat()
+        except FileNotFoundError:
+            with self._cache_lock:
+                self._jsonl_meta_cache.pop(key, None)
+            return 0, frozenset(), frozenset()
+        except OSError:
+            return 0, frozenset(), frozenset()
+
+        with self._cache_lock:
+            cached = self._jsonl_meta_cache.get(key)
+            if (
+                cached is not None
+                and cached[0] == st.st_ino
+                and cached[1] == st.st_mtime_ns
+                and cached[2] == st.st_size
+            ):
+                return cached[3], cached[4], cached[5]
+
+        count = 0
+        idem_keys: set[str] = set()
+        task_keys: set[str] = set()
+        try:
+            with open(path, encoding="utf-8", errors="replace") as handle:
+                for raw in handle:
+                    line = raw.strip()
+                    if not line:
+                        continue
+                    count += 1
+                    try:
+                        parsed = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(parsed, dict):
+                        continue
+                    idem = self._extract_item_idem_key(parsed)
+                    if idem is not None:
+                        idem_keys.add(idem)
+                    cid = parsed.get("chat_id")
+                    mid = parsed.get("message_id")
+                    if cid is not None and mid is not None:
+                        task_keys.add(task_key(cid, mid))
+        except OSError:
+            return 0, frozenset(), frozenset()
+
+        frozen_idem = frozenset(idem_keys)
+        frozen_tasks = frozenset(task_keys)
+        with self._cache_lock:
+            self._jsonl_meta_cache[key] = (
+                st.st_ino,
+                st.st_mtime_ns,
+                st.st_size,
+                count,
+                frozen_idem,
+                frozen_tasks,
+            )
+        return count, frozen_idem, frozen_tasks
 
     def overflow_count(self) -> int:
         """Return number of queued owner items currently held in `inbox.overflow.jsonl`."""
-        if not self.paths.inbox_overflow.exists():
-            return 0
-        try:
-            with open(self.paths.inbox_overflow, encoding="utf-8", errors="replace") as handle:
-                return sum(1 for line in handle if line.strip())
-        except OSError:
-            return 0
+        count, _idem, _tasks = self._jsonl_index_cached(self.paths.inbox_overflow)
+        return count
 
     def _promote_overflow_unlocked(self, cap: int) -> int:
         """Caller MUST hold `inbox.lock`. Move overflow lines back into `inbox.jsonl`."""
@@ -476,11 +645,50 @@ class StateStore:
         max_total = inbox_cap + overflow_cap
 
         with file_lock(self._lock_for(self.paths.inbox, self.paths.inbox_lock)):
+            overflow_count, overflow_idem, _overflow_tasks = self._jsonl_index_cached(
+                self.paths.inbox_overflow
+            )
+            _drained_batches, drained_keys = self._read_drained_manifest()
+
+            if overflow_count == 0:
+                inbox_count, inbox_idem, _inbox_tasks = self._jsonl_index_cached(self.paths.inbox)
+                seen_fast = set(drained_keys) | set(inbox_idem)
+                new_lines_fast: list[str] = []
+                deduped_fast = 0
+                for rec in records:
+                    idem = self._extract_item_idem_key(rec)
+                    if idem is not None:
+                        if idem in seen_fast:
+                            deduped_fast += 1
+                            log_event(
+                                _LOGGER,
+                                logging.INFO,
+                                "inbox_item_deduplicated",
+                                stage="append",
+                                idempotency_key=idem,
+                            )
+                            continue
+                        seen_fast.add(idem)
+                    new_lines_fast.append(json.dumps(dict(rec), ensure_ascii=False))
+
+                if not new_lines_fast:
+                    return InboxAppendResult(0, 0, 0, deduped_fast, 0)
+
+                if inbox_count + len(new_lines_fast) <= inbox_cap:
+                    with open(self.paths.inbox, "a", encoding="utf-8", newline="\n") as handle:
+                        for line in new_lines_fast:
+                            handle.write(line + "\n")
+                        handle.flush()
+                        os.fsync(handle.fileno())
+                    set_private_mode(self.paths.inbox, 0o600)
+                    self.invalidate_cache(self.paths.inbox)
+                    return InboxAppendResult(len(new_lines_fast), 0, 0, deduped_fast, 0)
+
             existing_inbox = self._read_jsonl_lines_unlocked(self.paths.inbox)
             existing_overflow = self._read_jsonl_lines_unlocked(self.paths.inbox_overflow)
-            _drained_batches, drained_keys = self._read_drained_manifest()
             seen_keys = (
-                drained_keys
+                set(drained_keys)
+                | set(overflow_idem)
                 | self._extract_jsonl_idem_keys(existing_inbox)
                 | self._extract_jsonl_idem_keys(existing_overflow)
             )
@@ -514,6 +722,7 @@ class StateStore:
                     handle.flush()
                     os.fsync(handle.fileno())
                 set_private_mode(self.paths.inbox, 0o600)
+                self.invalidate_cache(self.paths.inbox)
                 return InboxAppendResult(len(new_lines), 0, 0, deduped, 0)
 
             combined = existing_inbox + existing_overflow + new_lines
@@ -757,6 +966,8 @@ class StateStore:
         """Read valid JSON object lines from a JSONL file, skipping corrupted lines."""
         if not path.exists():
             return []
+        if limit is not None and limit > 0:
+            return _read_jsonl_tail(path, limit)
         rows: list[dict[str, Any]] = []
         try:
             with open(path, encoding="utf-8", errors="replace") as handle:
@@ -772,8 +983,6 @@ class StateStore:
                         rows.append(parsed)
         except OSError:
             return []
-        if limit is not None and limit > 0:
-            return rows[-limit:]
         return rows
 
     def rotate_jsonl(
@@ -1237,12 +1446,14 @@ class StateStore:
         with file_lock(self._lock_for(self.paths.offset)):
             self.atomic_write_text(self.paths.offset, str(int(value)))
 
-    def mark_update_processed(self, update_id: int, now: float | None = None) -> bool:
-        """Record `update_id` idempotently; returns False if already processed."""
+    def mark_updates_processed(self, update_ids: Sequence[int], now: float | None = None) -> int:
+        """Record a batch of `update_id` values in one atomic update; returns new count."""
+        unique_keys = list(dict.fromkeys(str(int(uid)) for uid in update_ids))
+        if not unique_keys:
+            return 0
         current_ts = now if now is not None else time.time()
-        key = str(int(update_id))
         cap = max(10, self.config.limits.processed_updates_max)
-        recorded = [False]
+        recorded = [0]
 
         def _apply(cur: dict[str, Any]) -> dict[str, Any]:
             live: dict[str, float] = {
@@ -1250,10 +1461,14 @@ class StateStore:
                 for k, v in cur.items()
                 if isinstance(v, (int, float)) and (current_ts - float(v)) < _IDEMPOTENCY_TTL_S
             }
-            if key in live:
-                return live
-            recorded[0] = True
-            live[key] = current_ts
+            added = 0
+            for key in unique_keys:
+                if key not in live:
+                    live[key] = current_ts
+                    added += 1
+            if added == 0 and len(live) == len(cur):
+                return cur
+            recorded[0] = added
             if len(live) > cap:
                 ordered = sorted(live.items(), key=lambda pair: pair[1])
                 live = dict(ordered[-cap:])
@@ -1261,6 +1476,10 @@ class StateStore:
 
         self.update_dict(self.paths.processed_updates, _apply)
         return recorded[0]
+
+    def mark_update_processed(self, update_id: int, now: float | None = None) -> bool:
+        """Record `update_id` idempotently; returns False if already processed."""
+        return self.mark_updates_processed([update_id], now=now) > 0
 
     def is_update_processed(self, update_id: int, now: float | None = None) -> bool:
         """Return True if `update_id` was already processed within the idempotency window."""
@@ -1319,16 +1538,25 @@ class StateStore:
         self.update_dict(self.paths.dispatch_attempts, _apply)
         return new_count[0]
 
-    def clear_dispatch_attempts(self, update_id: int) -> None:
-        """Atomically clear the dispatch failure counter for `update_id` if present."""
-        key = str(int(update_id))
+    def clear_dispatch_attempts_batch(self, update_ids: Sequence[int]) -> None:
+        """Clear dispatch failure counters for multiple `update_id` values in at most one write."""
+        keys = {str(int(uid)) for uid in update_ids}
+        if not keys:
+            return
+        cur = self.read_dict(self.paths.dispatch_attempts)
+        if not any(k in cur for k in keys):
+            return
 
-        def _apply(cur: dict[str, Any]) -> dict[str, Any]:
-            if key not in cur:
-                return cur
-            return {k: v for k, v in cur.items() if k != key}
+        def _apply(current: dict[str, Any]) -> dict[str, Any]:
+            if not any(k in current for k in keys):
+                return current
+            return {k: v for k, v in current.items() if k not in keys}
 
         self.update_dict(self.paths.dispatch_attempts, _apply)
+
+    def clear_dispatch_attempts(self, update_id: int) -> None:
+        """Atomically clear the dispatch failure counter for `update_id` if present."""
+        self.clear_dispatch_attempts_batch([update_id])
 
     def record_dead_letter(
         self,
@@ -1841,9 +2069,21 @@ class StateStore:
         return {str(k): dict(v) for k, v in raw.items() if isinstance(v, dict)}
 
     def touch_heartbeat(self, path: Path, now: float | None = None) -> None:
-        """Atomically update a heartbeat timestamp file."""
-        ts = int(now if now is not None else time.time())
-        self.atomic_write_text(path, str(ts))
+        """Update a heartbeat timestamp file without fsync (using os.utime when second matches)."""
+        ts_int = int(now if now is not None else time.time())
+        key = os.path.abspath(str(path))
+        if now is None and path.is_file():
+            with self._cache_lock:
+                same_sec = self._last_hb_sec.get(key) == ts_int
+            if same_sec:
+                try:
+                    os.utime(path, None)
+                    return
+                except OSError:
+                    pass
+        self.atomic_write_text(path, str(ts_int), fsync=False)
+        with self._cache_lock:
+            self._last_hb_sec[key] = ts_int
 
     def file_age(self, path: Path, now: float | None = None) -> float | None:
         """Return age in seconds of a file's mtime, or None if missing."""
@@ -2211,13 +2451,8 @@ class StateStore:
         """Return set of `chat_id:message_id` keys waiting in inbox or overflow queue."""
         keys: set[str] = set()
         for path in (self.paths.inbox, self.paths.inbox_overflow):
-            if not path.exists():
-                continue
-            for row in self.read_jsonl(path):
-                cid = row.get("chat_id")
-                mid = row.get("message_id")
-                if cid is not None and mid is not None:
-                    keys.add(task_key(cid, mid))
+            _count, _idem, task_keys = self._jsonl_index_cached(path)
+            keys.update(task_keys)
         return keys
 
     def is_task_in_inbox(self, chat_id: int | str, message_id: int | str) -> bool:

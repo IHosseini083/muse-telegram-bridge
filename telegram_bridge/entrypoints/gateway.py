@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from telegram_bridge import __version__
 from telegram_bridge.config import BridgeConfig
 from telegram_bridge.domain.approvals import ApprovalService
 from telegram_bridge.domain.ephemeral import EphemeralMessenger
@@ -26,7 +29,28 @@ from telegram_bridge.state.metrics import MetricsStore
 from telegram_bridge.state.store import StateStore
 from telegram_bridge.transport.protocol import ApiResponse, TelegramTransport
 
-__all__ = ["TelegramGateway", "build_arg_parser", "cli_main", "dispatch_cli"]
+__all__ = [
+    "TelegramGateway",
+    "build_arg_parser",
+    "cli_main",
+    "compute_profile_hash",
+    "dispatch_cli",
+]
+
+
+def compute_profile_hash() -> str:
+    """Return a deterministic SHA-256 hash of localized commands, profiles, and version."""
+    canonical = {
+        "version": __version__,
+        "default_locale": DEFAULT_LOCALE,
+        "commands": {loc: COMMANDS_BY_LOCALE[loc] for loc in SUPPORTED_LOCALES},
+        "profiles": {loc: BOT_PROFILE_BY_LOCALE[loc] for loc in SUPPORTED_LOCALES},
+        "menu_button": {"type": "commands"},
+    }
+    blob = json.dumps(canonical, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode(
+        "utf-8"
+    )
+    return hashlib.sha256(blob).hexdigest()
 
 
 class TelegramGateway:
@@ -247,8 +271,12 @@ class TelegramGateway:
             payload["language_code"] = language_code
         return self.transport.call("getMyCommands", payload, no_log=True)
 
-    def set_profile(self) -> ApiResponse:
-        """Set Telegram-native commands & descriptions for fa, en, and default, then verify."""
+    def set_profile(self, *, verify: bool = False) -> ApiResponse:
+        """Set Telegram-native commands & descriptions for fa, en, and default.
+
+        When all setter calls return ok and `verify=False`, skips the redundant
+        `getMyCommands` verification reads to avoid extra startup API calls.
+        """
         results: dict[str, ApiResponse] = {}
 
         for locale in SUPPORTED_LOCALES:
@@ -285,11 +313,13 @@ class TelegramGateway:
             {"menu_button": {"type": "commands"}},
         )
 
+        setters_ok = all(bool(v.get("ok")) for v in results.values())
+        if setters_ok and not verify:
+            return {"ok": True, "results": results, "verified": {}}
+
         verified: dict[str, ApiResponse] = {
             "default": self.get_commands(),
             **{locale: self.get_commands(language_code=locale) for locale in SUPPORTED_LOCALES},
         }
-        all_ok = all(bool(v.get("ok")) for v in results.values()) and all(
-            bool(v.get("ok")) for v in verified.values()
-        )
+        all_ok = setters_ok and all(bool(v.get("ok")) for v in verified.values())
         return {"ok": all_ok, "results": results, "verified": verified}

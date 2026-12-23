@@ -362,7 +362,7 @@ def test_telegram_native_profile_localization_and_get_commands(bridge_env: Bridg
     gw = bridge_env.gateway
 
     transport.clear()
-    res = gw.set_profile()
+    res = gw.set_profile(verify=True)
     assert res["ok"] is True
     assert set(res["verified"].keys()) == {"default", "fa", "en"}
 
