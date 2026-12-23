@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextvars
+import html
 import json
 import logging
 import os
@@ -10,7 +11,7 @@ import re
 import sys
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -100,10 +101,36 @@ EVENT_TAXONOMY: frozenset[str] = frozenset(
         "group_allowance_revoked",
         "private_surface_blocked",
         "group_reply_unbound",
+        "secret_blocked",
     }
 )
 
-# Matches Telegram bot token paths, credential surrogates, and API/private keys.
+_PASSWORD_ASSIGN_PATTERN = (
+    r"(?i:(?:(?<![A-Za-z0-9_])(?:password|passwd|pass|api[_-]?key|secret|token)"  # noqa: S105
+    r"|(?<![\w\u200c])(?:رمز[\s\u200c]*عبور|کلمه[\s\u200c]*عبور|گذرواژه|رمز|پسورد|توکن))"
+    r"\s*[:=：]\s*)(?!\[REDACTED(?:_[A-Z]+)?\])\S{4,}"
+)
+
+# Canonical secret pattern covering bot tokens (even with trailing '-'), API keys,
+# PEM private keys, and English/Persian password/token assignments.
+SECRET_RE: re.Pattern[str] = re.compile(
+    r"("
+    r"(?<![A-Za-z0-9_-])\d{6,15}:[A-Za-z0-9_-]{30,}(?![A-Za-z0-9_-])"
+    r"|\b(?:sk|rk)-(?:proj-|ant-|live_|test_)?[A-Za-z0-9_-]{20,}"
+    r"|\b(?:sk|rk)_live_[A-Za-z0-9]{16,}"
+    r"|\bgh[pousr]_[A-Za-z0-9]{30,}"
+    r"|\bgithub_pat_[A-Za-z0-9_]{30,}"
+    r"|\bglpat-[A-Za-z0-9_-]{20,}"
+    r"|\bhf_[A-Za-z0-9]{20,}"
+    r"|\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"
+    r"|\bxox[abprs]-[A-Za-z0-9-]{10,}"
+    r"|\bAIza[A-Za-z0-9_-]{30,}"
+    r"|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"
+    r"|" + _PASSWORD_ASSIGN_PATTERN + r")"
+)
+
+# Matches Telegram bot token paths, credential surrogates, API/private keys, and
+# English/Persian password/token assignments (aligned with SECRET_RE).
 _SCRUB_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(/file)?/bot[^/\s\"'<>]+/"), r"\1/bot[REDACTED]/"),
     (re.compile(r"\bbot\d{6,15}:[A-Za-z0-9_-]{20,}"), "bot[REDACTED]"),
@@ -121,6 +148,14 @@ _SCRUB_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{10,}"), "[REDACTED_KEY]"),
     (re.compile(r"\bAIza[A-Za-z0-9_-]{30,}"), "[REDACTED_KEY]"),
     (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"), "[REDACTED_KEY]"),
+    (
+        re.compile(
+            r"(?i:((?:(?<![A-Za-z0-9_])(?:password|passwd|pass|api[_-]?key|secret|token)"
+            r"|(?<![\w\u200c])(?:رمز[\s\u200c]*عبور|کلمه[\s\u200c]*عبور|گذرواژه|رمز|پسورد|توکن))"
+            r"\s*[:=：]\s*))(?!\[REDACTED(?:_[A-Z]+)?\])\S{4,}"
+        ),
+        r"\1[REDACTED]",
+    ),
 )
 
 _CORRELATION_VAR: contextvars.ContextVar[str | None] = contextvars.ContextVar(
@@ -165,6 +200,100 @@ def scrub_secrets(text: str) -> str:
     for pattern, replacement in _SCRUB_PATTERNS:
         cleaned = pattern.sub(replacement, cleaned)
     return cleaned
+
+
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+
+
+def contains_secret(text: str | None, pattern: re.Pattern[str] = SECRET_RE) -> bool:
+    """Return True if text (or HTML-stripped/unescaped text) matches any secret pattern."""
+    if not text:
+        return False
+    if pattern.search(text):
+        return True
+    if "<" in text or "&" in text:
+        stripped = html.unescape(_HTML_TAG_RE.sub("", text))
+        if stripped != text and pattern.search(stripped):
+            return True
+    return False
+
+
+OUTBOUND_CONTENT_METHODS: frozenset[str] = frozenset(
+    {
+        "sendMessage",
+        "sendRichMessage",
+        "sendPhoto",
+        "sendVideo",
+        "sendAnimation",
+        "sendDocument",
+        "sendMediaGroup",
+        "sendPoll",
+        "copyMessage",
+        "forwardMessage",
+        "editMessageText",
+        "editMessageCaption",
+        "sendMessageDraft",
+        "sendRichMessageDraft",
+        "editEphemeralMessageText",
+        "sendWidget",
+        "answerInlineQuery",
+        "answerCallbackQuery",
+    }
+)
+
+
+def contains_secret_in_value(value: Any, pattern: re.Pattern[str] = SECRET_RE) -> bool:
+    """Recursively scan strings inside nested mappings, lists, tuples, and sets."""
+    if isinstance(value, str):
+        return contains_secret(value, pattern)
+    if isinstance(value, Mapping):
+        return any(contains_secret_in_value(v, pattern) for v in value.values())
+    if isinstance(value, (list, tuple, set)):
+        return any(contains_secret_in_value(item, pattern) for item in value)
+    return False
+
+
+def contains_secret_in_outbound(
+    method: str,
+    payload: Mapping[str, Any],
+    *,
+    filenames: Sequence[str] = (),
+    pattern: re.Pattern[str] = SECRET_RE,
+) -> bool:
+    """Return True if an outbound Telegram API call or upload filename carries a secret."""
+    for fname in filenames:
+        if fname and contains_secret(fname, pattern):
+            return True
+    if method not in OUTBOUND_CONTENT_METHODS:
+        return False
+    for key in ("text", "caption", "question", "explanation"):
+        val = payload.get(key)
+        if isinstance(val, str) and contains_secret(val, pattern):
+            return True
+    rp = payload.get("reply_parameters")
+    if isinstance(rp, Mapping) and contains_secret_in_value(rp.get("quote"), pattern):
+        return True
+    for key in ("options", "rich_message", "media", "results"):
+        val = payload.get(key)
+        if val is not None and contains_secret_in_value(val, pattern):
+            return True
+    markup = payload.get("reply_markup")
+    if isinstance(markup, Mapping):
+        rows = markup.get("inline_keyboard")
+        if isinstance(rows, Sequence) and not isinstance(rows, (str, bytes)):
+            for row in rows:
+                if not isinstance(row, Sequence) or isinstance(row, (str, bytes)):
+                    continue
+                for btn in row:
+                    if not isinstance(btn, Mapping):
+                        continue
+                    if contains_secret_in_value(btn.get("text"), pattern):
+                        return True
+                    if contains_secret_in_value(btn.get("copy_text"), pattern):
+                        return True
+                    if contains_secret_in_value(btn.get("url"), pattern):
+                        return True
+    return False
 
 
 def scrub_value(value: Any) -> Any:

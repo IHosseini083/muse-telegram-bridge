@@ -951,6 +951,33 @@ class StateStore:
             isinstance(exp, (int, float)) and not isinstance(exp, bool) and float(exp) > current_ts
         )
 
+    @staticmethod
+    def _group_record_allows_reply(
+        rec: Mapping[str, Any], reply_to_message_id: int, current_ts: float
+    ) -> bool:
+        exp = rec.get("expires_at")
+        if not (
+            isinstance(exp, (int, float)) and not isinstance(exp, bool) and float(exp) > current_ts
+        ):
+            return False
+        if str(rec.get("scope") or "group_reply") != "group_reply":
+            return False
+        id_expiries = rec.get("invoked_message_expiries")
+        if isinstance(id_expiries, Mapping):
+            mid_exp = id_expiries.get(str(reply_to_message_id))
+            return (
+                isinstance(mid_exp, (int, float))
+                and not isinstance(mid_exp, bool)
+                and float(mid_exp) > current_ts
+            )
+        invoked = rec.get("invoked_message_ids")
+        if not isinstance(invoked, list):
+            return False
+        return any(
+            isinstance(mid, int) and not isinstance(mid, bool) and mid == reply_to_message_id
+            for mid in invoked
+        )
+
     def is_group_reply_allowed(
         self,
         chat_id: int | str,
@@ -974,20 +1001,93 @@ class StateStore:
         rec = groups.get(str(chat_id))
         if not isinstance(rec, dict):
             return False
-        exp = rec.get("expires_at")
-        if not (
-            isinstance(exp, (int, float)) and not isinstance(exp, bool) and float(exp) > current_ts
-        ):
-            return False
-        if str(rec.get("scope") or "group_reply") != "group_reply":
-            return False
-        invoked = rec.get("invoked_message_ids")
-        if not isinstance(invoked, list):
-            return False
-        return any(
-            isinstance(mid, int) and not isinstance(mid, bool) and mid == reply_to_message_id
-            for mid in invoked
+        return self._group_record_allows_reply(rec, reply_to_message_id, current_ts)
+
+    def verify_outbound_chat(
+        self,
+        chat_id: int | str | None,
+        *,
+        from_chat_id: int | str | None = None,
+        has_chat_id: bool = False,
+        has_from_chat_id: bool = False,
+        require_group_reply_to: int | None = None,
+        check_group_reply: bool = False,
+        owner_only_ephemeral: bool = False,
+        now: float | None = None,
+    ) -> tuple[bool, str]:
+        """Atomically validate chat_id, from_chat_id, expiry, revocation, and group reply binding.
+
+        Returns `(True, "")` when permitted, or `(False, reason)` where `reason` is one of
+        `"chat_id"`, `"from_chat_id"`, or `"group_reply_unbound"`.
+        """
+        if not self.config.is_owner_configured:
+            if has_chat_id:
+                return False, "chat_id"
+            if has_from_chat_id:
+                return False, "from_chat_id"
+            return True, ""
+
+        chat_is_owner = has_chat_id and chat_id is not None and self._is_owner_chat_id(chat_id)
+        from_is_owner = (
+            has_from_chat_id and from_chat_id is not None and self._is_owner_chat_id(from_chat_id)
         )
+        need_lock = (
+            (has_chat_id and not chat_is_owner)
+            or (has_from_chat_id and not from_is_owner)
+            or (
+                check_group_reply and has_chat_id and not chat_is_owner and not owner_only_ephemeral
+            )
+        )
+        if not need_lock:
+            return True, ""
+
+        self.ensure_dir()
+        try:
+            with file_lock(self._lock_for(self.paths.allowed_chats)):
+                current_ts = float(now) if now is not None else time.time()
+                groups = self._read_allowed_groups_unlocked()
+                if has_chat_id and not chat_is_owner:
+                    rec = groups.get(str(chat_id))
+                    exp = rec.get("expires_at") if isinstance(rec, dict) else None
+                    if not (
+                        isinstance(exp, (int, float))
+                        and not isinstance(exp, bool)
+                        and float(exp) > current_ts
+                    ):
+                        return False, "chat_id"
+                if has_from_chat_id and not from_is_owner:
+                    frec = groups.get(str(from_chat_id))
+                    fexp = frec.get("expires_at") if isinstance(frec, dict) else None
+                    if not (
+                        isinstance(fexp, (int, float))
+                        and not isinstance(fexp, bool)
+                        and float(fexp) > current_ts
+                    ):
+                        return False, "from_chat_id"
+                if (
+                    check_group_reply
+                    and has_chat_id
+                    and not chat_is_owner
+                    and not owner_only_ephemeral
+                ):
+                    if (
+                        not isinstance(require_group_reply_to, int)
+                        or isinstance(require_group_reply_to, bool)
+                        or require_group_reply_to <= 0
+                    ):
+                        return False, "group_reply_unbound"
+                    grec = groups.get(str(chat_id))
+                    if not isinstance(grec, dict) or not self._group_record_allows_reply(
+                        grec, require_group_reply_to, current_ts
+                    ):
+                        return False, "group_reply_unbound"
+                return True, ""
+        except OSError:
+            if has_chat_id and not chat_is_owner:
+                return False, "chat_id"
+            if has_from_chat_id and not from_is_owner:
+                return False, "from_chat_id"
+            return False, "group_reply_unbound"
 
     def allow_chat(
         self,
@@ -997,44 +1097,74 @@ class StateStore:
         title: str = "",
         scope: str = "group_reply",
         ttl_s: float | None = None,
+        refresh_expiry: bool = True,
         now: float | None = None,
     ) -> dict[str, Any]:
         """Grant or refresh an expiring, invocation-bound group allowance under lock."""
         if self._is_owner_chat_id(chat_id):
             return {}
         target = str(chat_id)
-        current_ts = float(now) if now is not None else time.time()
         raw_ttl = self.config.timing.group_allowance_ttl_s if ttl_s is None else ttl_s
         eff_ttl = max(60.0, min(3600.0, float(raw_ttl)))
-        expires_at = current_ts + eff_ttl
         clean_title = "".join(ch for ch in str(title or "") if ch.isprintable()).strip()[:64]
         clean_scope = str(scope or "group_reply").strip()[:32] or "group_reply"
+        valid_mid = (
+            message_id
+            if isinstance(message_id, int) and not isinstance(message_id, bool) and message_id > 0
+            else None
+        )
         entry_out: list[dict[str, Any]] = [{}]
 
         def _add(current: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+            current_ts = float(now) if now is not None else time.time()
             live = self._prune_allowed_groups_map(current, current_ts)
             prev = live.get(target) or {}
+            prev_exp = float(prev.get("expires_at") or 0.0) if prev else 0.0
+
+            # Build per-ID expiry map, migrating legacy invoked_message_ids entries.
+            id_expiries: dict[str, float] = {}
+            prev_map = prev.get("invoked_message_expiries")
+            if isinstance(prev_map, Mapping):
+                for k, v in prev_map.items():
+                    if (
+                        str(k).isdigit()
+                        and isinstance(v, (int, float))
+                        and not isinstance(v, bool)
+                        and float(v) > current_ts
+                    ):
+                        id_expiries[str(int(k))] = float(v)
             prev_ids = prev.get("invoked_message_ids")
-            invoked: list[int] = (
-                [
-                    int(mid)
-                    for mid in prev_ids
-                    if isinstance(mid, int) and not isinstance(mid, bool) and mid > 0
-                ]
-                if isinstance(prev_ids, list)
-                else []
-            )
+            if isinstance(prev_ids, list) and prev_exp > current_ts:
+                for mid in prev_ids:
+                    if isinstance(mid, int) and not isinstance(mid, bool) and mid > 0:
+                        id_expiries.setdefault(str(mid), prev_exp)
+
+            already_invoked = valid_mid is not None and str(valid_mid) in id_expiries
+            if prev_exp > current_ts and (not refresh_expiry or already_invoked):
+                expires_at = prev_exp
+            else:
+                expires_at = max(prev_exp, current_ts + eff_ttl)
+
             last_mid = prev.get("last_message_id")
-            if isinstance(message_id, int) and not isinstance(message_id, bool) and message_id > 0:
-                if message_id not in invoked:
-                    invoked.append(message_id)
-                invoked = invoked[-50:]
-                last_mid = message_id
+            if valid_mid is not None:
+                # Never extend an already-recorded message's expiry on replay/edit.
+                if str(valid_mid) not in id_expiries or (refresh_expiry and prev_exp <= current_ts):
+                    id_expiries[str(valid_mid)] = expires_at
+                last_mid = valid_mid
+
+            # Retain all active unexpired IDs (safety cap 500; prune oldest expiry if exceeded).
+            if len(id_expiries) > 500:
+                ordered = sorted(id_expiries.items(), key=lambda pair: (pair[1], int(pair[0])))
+                id_expiries = dict(ordered[-500:])
+            invoked = sorted(int(k) for k in id_expiries)
             rec: dict[str, Any] = {
-                "granted_at": current_ts,
+                "granted_at": float(prev.get("granted_at") or current_ts)
+                if prev_exp > current_ts and not refresh_expiry
+                else current_ts,
                 "expires_at": expires_at,
                 "scope": clean_scope,
                 "invoked_message_ids": invoked,
+                "invoked_message_expiries": id_expiries,
                 "last_message_id": last_mid,
                 "title": clean_title or str(prev.get("title") or ""),
             }
@@ -1049,7 +1179,7 @@ class StateStore:
             "group_allowance_granted",
             chat_id=target,
             scope=clean_scope,
-            expires_at=round(expires_at, 1),
+            expires_at=round(float(entry_out[0].get("expires_at") or 0.0), 1),
         )
         return entry_out[0]
 
@@ -1074,12 +1204,13 @@ class StateStore:
             log_event(_LOGGER, logging.INFO, "group_allowance_revoked", chat_id=target)
         return removed[0]
 
-    def revoke_all_groups(self) -> int:
+    def revoke_all_groups(self, now: float | None = None) -> int:
         """Revoke all active group outbound allowances immediately."""
         count = [0]
 
         def _clear(current: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
-            count[0] = len(current)
+            current_ts = float(now) if now is not None else time.time()
+            count[0] = len(self._prune_allowed_groups_map(current, current_ts))
             return {}
 
         self._update_allowed_groups(_clear)

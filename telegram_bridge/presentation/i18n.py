@@ -539,9 +539,22 @@ FA_CATALOG: dict[str, str] = {
     "approval.risk.medium": "متوسط",
     "approval.risk.high": "بالا",
     "approval.card": "⚠️ <b>تأیید لازم است: {title}</b>\n{details}\n<i>سطح خطر: {risk}</i>",
+    "approval.card_scoped": (
+        "⚠️ <b>تأیید لازم است: {title}</b>\n"
+        "{details}\n"
+        "دامنه: <code>{scope}</code>\n"
+        "{session_note}"
+        "<i>سطح خطر: {risk} · اعتبار کارت تا {expires}</i>"
+    ),
+    "approval.session_scope": "اجازهٔ نشست فقط برای {scope} تا {until}\n",
+    "approval.high_risk_note": "این کار پرخطر است و هر بار تأیید تازه لازم دارد.\n",
     "approval.btn.once": "✅ یک بار",
     "approval.btn.session": "✅ این نشست",
     "approval.btn.deny": "❌ رد",
+    "approval.resolved.once": "✅ یک بار تأیید شد: {title}",
+    "approval.resolved.session": "✅ برای همین کار تا {until} تأیید شد: {scope}",
+    "approval.resolved.deny": "❌ رد شد: {title}",
+    "approval.mismatch": "این دکمه با کارت تأیید فعال مطابقت ندارد.",
     "approval.expired": "این درخواست تأیید منقضی شده.",
     "approval.notify.with_reason": (
         "🔐 <b>نیاز به تأیید در اپ Muse: {site}</b>\n"
@@ -1187,9 +1200,22 @@ EN_CATALOG: dict[str, str] = {
     "approval.risk.medium": "medium",
     "approval.risk.high": "high",
     "approval.card": "⚠️ <b>Approval required: {title}</b>\n{details}\n<i>Risk level: {risk}</i>",
+    "approval.card_scoped": (
+        "⚠️ <b>Approval required: {title}</b>\n"
+        "{details}\n"
+        "Scope: <code>{scope}</code>\n"
+        "{session_note}"
+        "<i>Risk level: {risk} · Card valid until {expires}</i>"
+    ),
+    "approval.session_scope": "Session grant allows only {scope} until {until}\n",
+    "approval.high_risk_note": "High-risk action — requires fresh approval every time.\n",
     "approval.btn.once": "✅ Once",
     "approval.btn.session": "✅ This session",
     "approval.btn.deny": "❌ Deny",
+    "approval.resolved.once": "✅ Approved once: {title}",
+    "approval.resolved.session": "✅ Approved for this scope until {until}: {scope}",
+    "approval.resolved.deny": "❌ Denied: {title}",
+    "approval.mismatch": "This button does not match the active approval card.",
     "approval.expired": "This approval request has expired.",
     "approval.notify.with_reason": (
         "🔐 <b>Approval needed in the Muse app: {site}</b>\n"

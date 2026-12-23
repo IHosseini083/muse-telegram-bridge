@@ -46,6 +46,9 @@ BOT_USERNAME: str = _BASE_CFG.bot_username
 BOT_ID: int = _BASE_CFG.bot_id
 TIMEZONE: str = _BASE_CFG.timezone
 HOST: str = _BASE_CFG.api_host
+ALLOWED_API_HOSTS: tuple[str, ...] = _BASE_CFG.allowed_api_hosts
+UPDATE_REPO: str = _BASE_CFG.update_repo
+ALLOW_CUSTOM_UPDATE_REPO: bool = _BASE_CFG.allow_custom_update_repo
 CRED: str = _BASE_CFG.credential_id
 STATE: str = str(_BASE_CFG.state_dir)
 CLI_MODE: bool = False
@@ -65,6 +68,9 @@ def current_config() -> BridgeConfig:
         bot_id=BOT_ID,
         timezone=TIMEZONE,
         api_host=HOST,
+        allowed_api_hosts=ALLOWED_API_HOSTS,
+        update_repo=UPDATE_REPO,
+        allow_custom_update_repo=ALLOW_CUSTOM_UPDATE_REPO,
         credential_id=CRED,
         state_dir=Path(os.path.expanduser(STATE)),
         sync_bg=os.environ.get("TG_SYNC_BG", "") == "1",

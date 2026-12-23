@@ -6,6 +6,7 @@ import argparse
 import html
 import json
 import sys
+import time
 from collections.abc import Sequence
 from contextlib import suppress
 from pathlib import Path
@@ -20,13 +21,13 @@ from telegram_bridge.domain.diag_bundle import (
 from telegram_bridge.domain.heartbeat import HeartbeatService
 from telegram_bridge.domain.probe105 import run_probe_105
 from telegram_bridge.domain.reminders import parse_when
-from telegram_bridge.domain.security import sanitize_code_lang, validate_https_url
+from telegram_bridge.domain.security import SecretGuard, sanitize_code_lang, validate_https_url
 from telegram_bridge.errors import ErrorClass, SecurityError, StateError, ValidationError
-from telegram_bridge.presentation.i18n import t
+from telegram_bridge.presentation.i18n import bidi_ltr, t
 from telegram_bridge.state.store import StateStore
 from telegram_bridge.transport.client import TelegramClient
 from telegram_bridge.transport.protocol import ApiResponse, TelegramTransport
-from telegram_bridge.tz import resolve_owner_timezone, validate_timezone
+from telegram_bridge.tz import format_local_time, resolve_owner_timezone, validate_timezone
 
 if TYPE_CHECKING:
     from telegram_bridge.entrypoints.gateway import TelegramGateway
@@ -140,15 +141,23 @@ def build_arg_parser(default_owner_id: int) -> argparse.ArgumentParser:
     ap = sub.add_parser("approve")
     ap.add_argument("--chat", required=True)
     ap.add_argument("--reply-to")
+    ap.add_argument("--task")
     ap.add_argument("--title", required=True)
     ap.add_argument("--details", required=True)
     ap.add_argument("--plan", required=True)
     ap.add_argument("--category", required=True)
+    ap.add_argument("--target")
+    ap.add_argument("--amount", type=float)
     ap.add_argument("--risk", default="medium")
     ap.add_argument("--ttl", type=int, default=300)
 
     cg = sub.add_parser("check-grant")
     cg.add_argument("--category", required=True)
+    cg.add_argument("--target", default="")
+    cg.add_argument("--amount", type=float)
+    cg.add_argument("--chat", default=str(default_owner_id))
+    cg.add_argument("--task")
+    cg.add_argument("--risk", default="medium")
 
     sl = sub.add_parser("secure-link")
     sl.add_argument("--chat", required=True)
@@ -340,6 +349,18 @@ def dispatch_cli(gateway: TelegramGateway, args: argparse.Namespace) -> ApiRespo
                 "ok": False,
                 "description": "phase requires --text, --tool, or --waiting-approval",
             }
+        sg = SecretGuard()
+        if (
+            sg.contains_secret(args.text)
+            or sg.contains_secret(getattr(args, "site", None))
+            or sg.contains_secret(getattr(args, "reason", None))
+        ):
+            return {
+                "ok": False,
+                "secret_blocked": True,
+                "error_class": ErrorClass.FORBIDDEN.value,
+                "description": "outbound content blocked by secret policy",
+            }
         gateway.thinking.update_phase(
             args.chat,
             args.task,
@@ -401,6 +422,18 @@ def dispatch_cli(gateway: TelegramGateway, args: argparse.Namespace) -> ApiRespo
             code = fpath.read_text(encoding="utf-8", errors="replace")
         except OSError as exc:
             return {"ok": False, "description": f"cannot read file: {exc}"}
+        sg = SecretGuard()
+        if (
+            sg.contains_secret(code)
+            or sg.contains_secret(args.title)
+            or sg.contains_secret(fpath.name)
+        ):
+            return {
+                "ok": False,
+                "secret_blocked": True,
+                "error_class": ErrorClass.FORBIDDEN.value,
+                "description": "outbound content blocked by secret policy",
+            }
         lang = sanitize_code_lang(args.lang or fpath.suffix.lstrip("."))
         if len(code) <= gateway.config.limits.code_inline_limit:
             heading = html.escape(args.title or fpath.name)
@@ -425,6 +458,18 @@ def dispatch_cli(gateway: TelegramGateway, args: argparse.Namespace) -> ApiRespo
         )
 
     if cmd == "poll":
+        sg = SecretGuard()
+        if (
+            sg.contains_secret(args.question)
+            or sg.contains_secret_in_value(args.option)
+            or sg.contains_secret(args.explanation)
+        ):
+            return {
+                "ok": False,
+                "secret_blocked": True,
+                "error_class": ErrorClass.FORBIDDEN.value,
+                "description": "outbound content blocked by secret policy",
+            }
         payload: dict[str, Any] = {
             "chat_id": args.chat,
             "question": args.question,
@@ -445,17 +490,47 @@ def dispatch_cli(gateway: TelegramGateway, args: argparse.Namespace) -> ApiRespo
                 "error_class": ErrorClass.FORBIDDEN.value,
                 "description": "approval cards are only allowed in the private owner chat",
             }
-        if gateway.approvals.is_granted(args.category):
+        target = (getattr(args, "target", None) or args.title).strip()
+        amount = getattr(args, "amount", None)
+        task_id = getattr(args, "task", None)
+        eff_task = task_id if task_id is not None else args.reply_to
+        sg = SecretGuard()
+        if (
+            sg.contains_secret(args.title)
+            or sg.contains_secret(args.details)
+            or sg.contains_secret(args.plan)
+            or sg.contains_secret(target)
+            or sg.contains_secret(args.category)
+        ):
+            return {
+                "ok": False,
+                "secret_blocked": True,
+                "error_class": ErrorClass.FORBIDDEN.value,
+                "description": "outbound content blocked by secret policy",
+            }
+        if gateway.approvals.is_granted(
+            args.category,
+            target=target,
+            amount=amount,
+            chat_id=args.chat,
+            task_id=eff_task,
+            risk=args.risk,
+        ):
             return {"ok": True, "auto": True}
+        now = time.time()
         appr_rec = gateway.approvals.create(
             chat_id=args.chat,
             reply_to=args.reply_to,
+            task_id=eff_task,
             title=args.title,
             details=args.details,
             plan=args.plan,
             category=args.category,
+            target=target,
+            amount=amount,
             risk=args.risk,
             ttl=args.ttl,
+            now=now,
         )
         aid = appr_rec["id"]
         ui_lang = gateway.language.resolve()
@@ -464,12 +539,45 @@ def dispatch_cli(gateway: TelegramGateway, args: argparse.Namespace) -> ApiRespo
             if args.risk in ("low", "medium", "high")
             else str(args.risk)
         )
+        zone, _tz_name, _ = resolve_owner_timezone(
+            gateway.store.get_settings(), gateway.config.timezone
+        )
+        expires_hhmm = bidi_ltr(format_local_time(float(appr_rec["expires"]), zone, "%H:%M"))
+        until_hhmm = bidi_ltr(
+            format_local_time(now + gateway.config.timing.session_grant_ttl_s, zone, "%H:%M")
+        )
+        scope_safe = html.escape(str(appr_rec.get("scope_label") or args.category))
+        allow_session = bool(appr_rec.get("allow_session", False))
+        session_note = (
+            t("approval.session_scope", ui_lang, scope=bidi_ltr(scope_safe), until=until_hhmm)
+            if allow_session
+            else t("approval.high_risk_note", ui_lang)
+        )
         body = t(
-            "approval.card",
+            "approval.card_scoped",
             ui_lang,
             title=html.escape(args.title),
             details=html.escape(args.details),
+            scope=bidi_ltr(scope_safe),
+            session_note=session_note,
             risk=html.escape(risk_label),
+            expires=expires_hhmm,
+        )
+        buttons = (
+            [
+                [
+                    {"text": t("approval.btn.once", ui_lang), "data": f"appr:once:{aid}"},
+                    {"text": t("approval.btn.session", ui_lang), "data": f"appr:session:{aid}"},
+                ],
+                [{"text": t("approval.btn.deny", ui_lang), "data": f"appr:deny:{aid}"}],
+            ]
+            if allow_session
+            else [
+                [
+                    {"text": t("approval.btn.once", ui_lang), "data": f"appr:once:{aid}"},
+                    {"text": t("approval.btn.deny", ui_lang), "data": f"appr:deny:{aid}"},
+                ]
+            ]
         )
         res = gateway.send_text(
             args.chat,
@@ -477,13 +585,7 @@ def dispatch_cli(gateway: TelegramGateway, args: argparse.Namespace) -> ApiRespo
             reply_to=args.reply_to,
             no_thinking=True,
             silent=False,
-            buttons=[
-                [
-                    {"text": t("approval.btn.once", ui_lang), "data": f"appr:once:{aid}"},
-                    {"text": t("approval.btn.session", ui_lang), "data": f"appr:session:{aid}"},
-                ],
-                [{"text": t("approval.btn.deny", ui_lang), "data": f"appr:deny:{aid}"}],
-            ],
+            buttons=buttons,
         )
         result = res.get("result")
         if isinstance(result, dict) and isinstance(result.get("message_id"), int):
@@ -492,7 +594,17 @@ def dispatch_cli(gateway: TelegramGateway, args: argparse.Namespace) -> ApiRespo
         return res
 
     if cmd == "check-grant":
-        return {"ok": True, "granted": gateway.approvals.is_granted(args.category)}
+        return {
+            "ok": True,
+            "granted": gateway.approvals.is_granted(
+                args.category,
+                target=getattr(args, "target", ""),
+                amount=getattr(args, "amount", None),
+                chat_id=getattr(args, "chat", None),
+                task_id=getattr(args, "task", None),
+                risk=getattr(args, "risk", "medium"),
+            ),
+        }
 
     if cmd == "secure-link":
         if str(args.chat) != str(gateway.config.owner_id):
@@ -500,6 +612,14 @@ def dispatch_cli(gateway: TelegramGateway, args: argparse.Namespace) -> ApiRespo
                 "ok": False,
                 "error_class": ErrorClass.FORBIDDEN.value,
                 "description": "secure links are only allowed in the private owner chat",
+            }
+        sg = SecretGuard()
+        if sg.contains_secret(args.service) or sg.contains_secret(args.url):
+            return {
+                "ok": False,
+                "secret_blocked": True,
+                "error_class": ErrorClass.FORBIDDEN.value,
+                "description": "outbound content blocked by secret policy",
             }
         try:
             safe_url = validate_https_url(args.url)
@@ -550,6 +670,13 @@ def dispatch_cli(gateway: TelegramGateway, args: argparse.Namespace) -> ApiRespo
         )
 
     if cmd == "remind":
+        if SecretGuard().contains_secret(args.text):
+            return {
+                "ok": False,
+                "secret_blocked": True,
+                "error_class": ErrorClass.FORBIDDEN.value,
+                "description": "outbound content blocked by secret policy",
+            }
         _, tz_name, _ = resolve_owner_timezone(
             gateway.store.get_settings(), gateway.config.timezone
         )

@@ -111,6 +111,9 @@ class InboxItem(TypedDict, total=False):
     title: str
     plan: str
     category: str
+    target: str
+    action_digest: str
+    amount: float | None
     inline_message_id: str | None
     inline_kind: str | None
     inline_task: str | None
@@ -171,8 +174,14 @@ class ApprovalRecord(TypedDict, total=False):
     details: str
     plan: str
     category: str
+    target: str
+    amount: float | None
+    action_digest: str
+    scope_label: str
     risk: str
     expires: float
+    ttl_s: int
+    allow_session: bool
     reply_to: int | str | None
     chat_id: int | str
     card_message_id: int | None

@@ -75,6 +75,21 @@ SEND_METHODS: frozenset[str] = frozenset(
     }
 )
 
+HIGH_RISK_APPROVAL_CATEGORIES: frozenset[str] = frozenset(
+    {
+        "fs_delete",
+        "delete",
+        "payments",
+        "payment",
+        "purchase",
+        "auth",
+        "credentials",
+        "secrets",
+        "system_exec",
+        "deploy_prod",
+    }
+)
+
 MESSAGE_EFFECTS: dict[str, str] = {
     "celebrate": "5046509860389126442",
     "fire": "5104841245755180586",
@@ -188,6 +203,8 @@ class BridgeTiming:
     rotate_hysteresis: float = 1.2
     cancel_ttl_s: float = 3600.0
     approval_default_ttl_s: int = 300
+    approval_min_ttl_s: int = 30
+    approval_max_ttl_s: int = 900  # 15 min hard cap on approval cards
     session_grant_ttl_s: float = 7200.0  # 2h max; visible/revocable in /panel
     suggestion_ttl_s: float = 7 * 86400.0
     mode_prompt_ttl_s: float = 600.0
@@ -489,8 +506,10 @@ def _validate_runtime_dir(path: Path, *, name: str, require_private: bool) -> No
             raise SecurityError(
                 f"{name} must have private permissions (mode 0700, got {oct(mode)}): {path}"
             )
-        if not require_private and (mode & 0o002) != 0:
-            raise SecurityError(f"{name} must not be world-writable (got {oct(mode)}): {path}")
+        if not require_private and (mode & 0o022) != 0:
+            raise SecurityError(
+                f"{name} must not be group- or world-writable (got {oct(mode)}): {path}"
+            )
 
 
 @dataclass(frozen=True, slots=True)

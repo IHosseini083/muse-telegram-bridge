@@ -88,9 +88,12 @@ def test_reminder_tick_overrides_quiet_hours_and_preserves_concurrent_adds(
 
 def test_approval_atomic_single_use_and_ttl(bridge_env: BridgeEnv) -> None:
     svc = bridge_env.daemon.approvals
+    owner = bridge_env.config.owner_id
     now = 1_700_000_000.0
-    rec = svc.create(
-        chat_id=bridge_env.config.owner_id,
+
+    # High-risk fs_delete refuses session grant and remains pending.
+    hi_rec = svc.create(
+        chat_id=owner,
         reply_to=10,
         title="Delete file",
         details="rm foo.txt",
@@ -100,20 +103,63 @@ def test_approval_atomic_single_use_and_ttl(bridge_env: BridgeEnv) -> None:
         ttl=60,
         now=now,
     )
+    assert svc.consume(hi_rec["id"], "session", now=now + 5) is None
+    assert (
+        svc.is_granted(
+            "fs_delete", target="Delete file", chat_id=owner, task_id=10, risk="high", now=now + 6
+        )
+        is False
+    )
 
-    # First consume succeeds and grants session when decision == "session" (2h cap)
-    consumed = svc.consume(rec["id"], "session", now=now + 10)
+    # One-time approval succeeds once; second consume returns None (no double execution).
+    consumed_hi = svc.consume(hi_rec["id"], "once", now=now + 10)
+    assert consumed_hi is not None
+    assert svc.consume(hi_rec["id"], "once", now=now + 11) is None
+
+    # Medium-risk action grants session bound strictly to its action digest (2h cap).
+    med_rec = svc.create(
+        chat_id=owner,
+        reply_to=12,
+        title="Send mail",
+        target="alice@example.com",
+        details="status update",
+        plan="send mail",
+        category="email_send",
+        risk="medium",
+        ttl=60,
+        now=now,
+    )
+    consumed = svc.consume(med_rec["id"], "session", now=now + 10)
     assert consumed is not None
-    assert svc.is_granted("fs_delete", now=now + 20) is True
-    assert svc.is_granted("fs_delete", now=now + 7200) is True
-    assert svc.is_granted("fs_delete", now=now + 7215) is False
-
-    # Second consume of same approval MUST return None (no double execution)
-    assert svc.consume(rec["id"], "once", now=now + 11) is None
+    assert (
+        svc.is_granted(
+            "email_send", target="alice@example.com", chat_id=owner, task_id=12, now=now + 20
+        )
+        is True
+    )
+    assert (
+        svc.is_granted(
+            "email_send", target="bob@example.com", chat_id=owner, task_id=12, now=now + 20
+        )
+        is False
+    )
+    assert (
+        svc.is_granted(
+            "email_send", target="alice@example.com", chat_id=owner, task_id=12, now=now + 7200
+        )
+        is True
+    )
+    assert (
+        svc.is_granted(
+            "email_send", target="alice@example.com", chat_id=owner, task_id=12, now=now + 7215
+        )
+        is False
+    )
+    assert svc.consume(med_rec["id"], "once", now=now + 11) is None
 
     # Expired approval cannot be consumed
     exp_rec = svc.create(
-        chat_id=bridge_env.config.owner_id,
+        chat_id=owner,
         reply_to=11,
         title="Old",
         details="d",
@@ -128,12 +174,14 @@ def test_approval_atomic_single_use_and_ttl(bridge_env: BridgeEnv) -> None:
 
 def test_session_grant_short_ttl_list_and_revoke(bridge_env: BridgeEnv) -> None:
     svc = bridge_env.daemon.approvals
+    owner = bridge_env.config.owner_id
     assert bridge_env.config.timing.session_grant_ttl_s <= 7200  # max 2h, never 24h
     now = 1_700_000_000.0
     rec = svc.create(
-        chat_id=bridge_env.config.owner_id,
+        chat_id=owner,
         reply_to=12,
         title="t",
+        target="alice@example.com",
         details="d",
         plan="p",
         category="email_send",
@@ -143,10 +191,16 @@ def test_session_grant_short_ttl_list_and_revoke(bridge_env: BridgeEnv) -> None:
     )
     assert svc.consume(rec["id"], "session", now=now) is not None
     grants = svc.list_grants(now=now + 1)
-    assert grants["email_send"] == now + bridge_env.config.timing.session_grant_ttl_s
+    digest = rec["action_digest"]
+    assert grants[digest]["expires_at"] == now + bridge_env.config.timing.session_grant_ttl_s
     assert svc.list_grants(now=now + 7201) == {}
     assert svc.revoke_grant("email_send") == 1
-    assert svc.is_granted("email_send", now=now + 1) is False
+    assert (
+        svc.is_granted(
+            "email_send", target="alice@example.com", chat_id=owner, task_id=12, now=now + 1
+        )
+        is False
+    )
     assert svc.revoke_grant() == 0
 
 

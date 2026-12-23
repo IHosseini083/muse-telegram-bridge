@@ -92,6 +92,7 @@ _PRIVATE_ONLY_CALLBACK_PREFIXES: tuple[str, ...] = (
     "lang:",
     "verb:",
     "cred_done:",
+    "save:",
 )
 
 
@@ -143,7 +144,7 @@ class CallbackHandler:
     def _is_private_owner_chat(self, chat_id: int | str, chat_type: str | None) -> bool:
         if not self.config.is_owner_configured:
             return False
-        if chat_type not in (None, "", "private"):
+        if chat_type != "private":
             return False
         return not isinstance(chat_id, bool) and str(chat_id) == str(self.config.owner_id)
 
@@ -156,10 +157,16 @@ class CallbackHandler:
         return False
 
     def _parse_context(self, cb: Mapping[str, Any]) -> CallbackContext:
-        msg = _as_map(cb.get("message"))
+        raw_msg = cb.get("message")
+        has_message = isinstance(raw_msg, Mapping)
+        msg: Mapping[str, Any] = _as_map(raw_msg) if has_message else {}
         chat = _as_map(msg.get("chat"))
         chat_id = chat.get("id", self.config.owner_id)
-        chat_type = str(chat.get("type") or "private")
+        if not has_message:
+            chat_type = "inline"
+        else:
+            raw_type = chat.get("type")
+            chat_type = str(raw_type) if isinstance(raw_type, str) else ""
         msg_id = msg.get("message_id") if isinstance(msg.get("message_id"), int) else None
         raw_tid = msg.get("message_thread_id")
         thread_id = raw_tid if isinstance(raw_tid, int) else None
@@ -456,11 +463,19 @@ class CallbackHandler:
                     [[{"text": t("panel.btn.back", lang), "data": "panel:main"}]],
                 )
                 return []
-            lines = "\n".join(
-                f"• {bidi_ltr(html.escape(cat))} → "
-                f"{bidi_ltr(format_local_time(exp, zone, '%H:%M'))}"
-                for cat, exp in sorted(grants.items())
-            )
+            grant_lines: list[str] = []
+            for digest, rec in sorted(
+                grants.items(),
+                key=lambda pair: (
+                    str(pair[1].get("scope_label") or pair[1].get("category") or pair[0]),
+                    pair[0],
+                ),
+            ):
+                label = str(rec.get("scope_label") or rec.get("category") or digest)
+                exp_ts = float(rec.get("expires_at") or now)
+                exp_hhmm = bidi_ltr(format_local_time(exp_ts, zone, "%H:%M"))
+                grant_lines.append(f"• {bidi_ltr(html.escape(label))} → {exp_hhmm}")
+            lines = "\n".join(grant_lines)
             self._edit_or_send(
                 chat_id,
                 msg_id,
@@ -543,12 +558,16 @@ class CallbackHandler:
         rows: ButtonRows = []
         for gid, rec in sorted(groups.items()):
             title = str(rec.get("title") or "").strip()
-            label = f"{title[:20]} ({gid})" if title else gid
+            gid_safe = html.escape(gid)
+            display_line = (
+                f"{html.escape(title[:20])} ({bidi_ltr(gid_safe)})" if title else bidi_ltr(gid_safe)
+            )
+            btn_label = f"{title[:18]} ({bidi_ltr(gid)})" if title else bidi_ltr(gid)
             exp = float(rec.get("expires_at") or now)
             inv_ids = rec.get("invoked_message_ids")
             inv_count = len(inv_ids) if isinstance(inv_ids, list) else 0
             lines.append(
-                f"• {html.escape(label)} → "
+                f"• {display_line} → "
                 f"{bidi_ltr(format_local_time(exp, zone, '%H:%M'))} "
                 f"({bidi_ltr(str(inv_count))})"
             )
@@ -556,7 +575,7 @@ class CallbackHandler:
                 rows.append(
                     [
                         {
-                            "text": t("panel.groups.btn.revoke_one", lang, label=label[:28]),
+                            "text": t("panel.groups.btn.revoke_one", lang, label=btn_label[:32]),
                             "data": f"grp:rev:{gid}",
                         }
                     ]
@@ -1174,36 +1193,86 @@ class CallbackHandler:
             self.commands.send_local(chat_id, t("callback.stale", lang))
             return []
 
-        if isinstance(msg_id, int):
+        valid_mid = msg_id if isinstance(msg_id, int) and not isinstance(msg_id, bool) else None
+        now = time.time()
+        rec = self.approvals.consume(
+            aid,
+            decision,
+            now=now,
+            chat_id=chat_id,
+            card_message_id=valid_mid,
+        )
+        if rec is None:
+            # If the approval is still active and pending, this callback does not match the card.
+            if self.approvals.get_pending_by_id(aid, now=now) is not None:
+                self.commands.send_local(chat_id, t("approval.mismatch", lang))
+                return []
+            if valid_mid is not None:
+                self.transport.call(
+                    "editMessageReplyMarkup",
+                    {
+                        "chat_id": chat_id,
+                        "message_id": valid_mid,
+                        "reply_markup": build_keyboard([]),
+                    },
+                    no_log=True,
+                )
+            self.commands.send_local(chat_id, t("approval.expired", lang))
+            return []
+
+        scope_label = html.escape(str(rec.get("scope_label") or rec.get("category") or ""))
+        title_safe = html.escape(str(rec.get("title") or ""))
+        if decision == "session":
+            zone, _tz_name, _ = resolve_owner_timezone(
+                self.store.get_settings(), self.config.timezone
+            )
+            until = bidi_ltr(
+                format_local_time(now + self.config.timing.session_grant_ttl_s, zone, "%H:%M")
+            )
+            outcome_text = t(
+                "approval.resolved.session",
+                lang,
+                until=until,
+                scope=bidi_ltr(scope_label),
+            )
+        elif decision == "deny":
+            outcome_text = t("approval.resolved.deny", lang, title=title_safe)
+        else:
+            outcome_text = t("approval.resolved.once", lang, title=title_safe)
+
+        if valid_mid is not None:
             self.transport.call(
-                "editMessageReplyMarkup",
+                "editMessageText",
                 {
                     "chat_id": chat_id,
-                    "message_id": msg_id,
+                    "message_id": valid_mid,
+                    "text": outcome_text,
+                    "parse_mode": "HTML",
                     "reply_markup": build_keyboard([]),
                 },
                 no_log=True,
             )
 
-        rec = self.approvals.consume(aid, decision)
-        if rec is None:
-            self.commands.send_local(chat_id, t("approval.expired", lang))
-            return []
         self.commands.thinking.resolve_approval(
             chat_id,
             rec.get("reply_to"),
             status="denied" if decision == "deny" else "approved",
             site=str(rec.get("title") or ""),
         )
-        return [
-            {
-                "type": "approval",
-                "decision": decision,
-                "title": rec["title"],
-                "plan": rec["plan"],
-                "category": rec["category"],
-                "chat_id": chat_id,
-                "message_id": rec.get("reply_to"),
-                "text": "",
-            }
-        ]
+        item: InboxItem = {
+            "type": "approval",
+            "decision": decision,
+            "title": rec["title"],
+            "plan": rec["plan"],
+            "category": rec["category"],
+            "chat_id": chat_id,
+            "message_id": rec.get("reply_to"),
+            "text": "",
+        }
+        if rec.get("target"):
+            item["target"] = str(rec["target"])
+        if rec.get("action_digest"):
+            item["action_digest"] = str(rec["action_digest"])
+        if rec.get("amount") is not None:
+            item["amount"] = rec["amount"]
+        return [item]

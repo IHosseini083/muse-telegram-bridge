@@ -34,7 +34,9 @@ class _DummyCreds:
         return {"ok": True}
 
 
-def test_group_allowance_expiry_refresh_reaction_and_legacy_lists(bridge_env: BridgeEnv) -> None:
+def test_group_allowance_expiry_refresh_reaction_and_legacy_lists(
+    bridge_env: BridgeEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
     store = bridge_env.store
     group_id = -100777
     base_ts = 1_700_000_000.0
@@ -60,13 +62,15 @@ def test_group_allowance_expiry_refresh_reaction_and_legacy_lists(bridge_env: Br
     assert store.is_group_reply_allowed(group_id, 10, now=base_ts + 100.0) is True
     assert store.is_group_reply_allowed(group_id, 99, now=base_ts + 100.0) is False
 
-    # Fresh invocation refreshes expiry and preserves previous invoked ID while live.
+    # Fresh invocation refreshes group expiry and preserves message 10 only for its own TTL.
     store.allow_chat(group_id, message_id=20, ttl_s=600.0, now=base_ts + 300.0)
     assert store.is_chat_allowed(group_id, now=base_ts + 800.0) is True
-    assert store.is_group_reply_allowed(group_id, 10, now=base_ts + 800.0) is True
+    assert store.is_group_reply_allowed(group_id, 10, now=base_ts + 500.0) is True
+    assert store.is_group_reply_allowed(group_id, 10, now=base_ts + 800.0) is False
     assert store.is_group_reply_allowed(group_id, 20, now=base_ts + 800.0) is True
 
-    # Reactions never refresh expiry.
+    # Reactions never refresh expiry (controlled clock so allowance is live during dispatch).
+    monkeypatch.setattr("telegram_bridge.state.store.time.time", lambda: base_ts + 800.0)
     before_exp = store.list_allowed_groups(now=base_ts + 800.0)[str(group_id)]["expires_at"]
     bridge_env.daemon.router.dispatch(
         {
@@ -79,6 +83,7 @@ def test_group_allowance_expiry_refresh_reaction_and_legacy_lists(bridge_env: Br
             },
         }
     )
+    assert len(bridge_env.store.read_jsonl(bridge_env.store.paths.history)) == 1
     after_exp = store.list_allowed_groups(now=base_ts + 800.0)[str(group_id)]["expires_at"]
     assert after_exp == before_exp
 
@@ -249,7 +254,9 @@ def test_private_only_commands_blocked_in_group(bridge_env: BridgeEnv, cmd: str)
         "lang:en",
         "verb:quiet",
         "cred_done:gh",
+        "save:0",
         "cmd:settings",
+        "cmd:status",
     ],
 )
 def test_private_only_callbacks_blocked_in_group(bridge_env: BridgeEnv, data: str) -> None:
@@ -501,7 +508,201 @@ def test_config_pinning_and_runtime_dir_validation(
             _cfg(state_dir=state_dir).validate_runtime()
         os.chmod(state_dir, 0o700)
 
+        os.chmod(install_dir, 0o775)  # noqa: S103
+        with pytest.raises(SecurityError):
+            _cfg(install_dir=install_dir).validate_runtime()
         os.chmod(install_dir, 0o777)  # noqa: S103
         with pytest.raises(SecurityError):
             _cfg(install_dir=install_dir).validate_runtime()
         os.chmod(install_dir, 0o755)  # noqa: S103
+
+
+def test_pr12_sourcery_followups(bridge_env: BridgeEnv, monkeypatch: pytest.MonkeyPatch) -> None:
+    owner = bridge_env.config.owner_id
+    bot = bridge_env.config.bot_username
+    store = bridge_env.store
+    router = bridge_env.daemon.router
+    group_id = -100777
+    base_ts = 1_700_000_000.0
+
+    # 1. Missing chat.type fails closed across message, edited_message, reaction, stopped, callback.
+    bridge_env.transport.clear()
+    assert (
+        router.dispatch(
+            {
+                "update_id": 200,
+                "message": {
+                    "message_id": 1,
+                    "from": {"id": owner},
+                    "chat": {"id": owner},
+                    "text": "hi",
+                },
+            }
+        )
+        == []
+    )
+    assert (
+        router.dispatch(
+            {
+                "update_id": 201,
+                "edited_message": {
+                    "message_id": 1,
+                    "from": {"id": owner},
+                    "chat": {"id": owner},
+                    "text": "hi",
+                },
+            }
+        )
+        == []
+    )
+    assert (
+        router.dispatch(
+            {
+                "update_id": 202,
+                "message_reaction": {
+                    "user": {"id": owner},
+                    "chat": {"id": owner},
+                    "message_id": 1,
+                    "new_reaction": [{"type": "emoji", "emoji": "👎"}],
+                },
+            }
+        )
+        == []
+    )
+    assert (
+        router.dispatch(
+            {
+                "update_id": 203,
+                "stopped_message_generation": {"chat": {"id": owner}, "message_id": 1},
+            }
+        )
+        == []
+    )
+    for data in ("panel:main", "set:auto_update", "save:0"):
+        bridge_env.transport.clear()
+        assert (
+            router.dispatch(
+                {
+                    "update_id": 204,
+                    "callback_query": {
+                        "id": "cb-missing-type",
+                        "from": {"id": owner},
+                        "data": data,
+                        "message": {"message_id": 5, "chat": {"id": owner}},
+                    },
+                }
+            )
+            == []
+        )
+        assert bridge_env.transport.calls[0][1].get("show_alert") is True
+
+        # Inline callback without `message` is also fenced.
+        bridge_env.transport.clear()
+        assert (
+            router.dispatch(
+                {
+                    "update_id": 205,
+                    "callback_query": {
+                        "id": "cb-inline",
+                        "from": {"id": owner},
+                        "data": data,
+                        "inline_message_id": "inl_1",
+                    },
+                }
+            )
+            == []
+        )
+        assert bridge_env.transport.calls[0][1].get("show_alert") is True
+
+    # 2. allow_chat: edit/replay keep expiry; >50 active IDs kept; revoke_all counts active only.
+    first = store.allow_chat(group_id, message_id=1, ttl_s=600.0, now=base_ts)
+    exp0 = first["expires_at"]
+    replayed = store.allow_chat(group_id, message_id=1, ttl_s=600.0, now=base_ts + 200.0)
+    assert replayed["expires_at"] == exp0
+    edited = store.allow_chat(
+        group_id, message_id=2, ttl_s=600.0, refresh_expiry=False, now=base_ts + 200.0
+    )
+    assert edited["expires_at"] == exp0
+    for mid in range(3, 60):
+        store.allow_chat(group_id, message_id=mid, ttl_s=600.0, now=base_ts + 10.0)
+    assert store.is_group_reply_allowed(group_id, 1, now=base_ts + 100.0) is True
+    assert store.is_group_reply_allowed(group_id, 59, now=base_ts + 100.0) is True
+
+    store.allow_chat(-100888, message_id=1, ttl_s=60.0, now=base_ts - 500.0)  # already expired
+    assert store.revoke_all_groups(now=base_ts + 100.0) == 1
+
+    # 3. Group revocation between 429 and retry blocks the retry before HTTP.
+    store.allow_chat(group_id, message_id=42, ttl_s=600.0)
+    cli_cfg = BridgeConfig(
+        owner_id=owner,
+        bot_username=bot,
+        bot_id=bridge_env.config.bot_id,
+        timezone="UTC",
+        state_dir=bridge_env.config.state_dir,
+        cli_mode=True,
+    )
+    client = TelegramClient(cli_cfg, store, _DummyCreds(), sleep_fn=lambda _s: None)
+    http_calls = 0
+
+    def _exec_429_then_revoke(*_a: Any, **_k: Any) -> dict[str, Any]:
+        nonlocal http_calls
+        http_calls += 1
+        store.revoke_chat(group_id)
+        return {"ok": False, "error_code": 429, "parameters": {"retry_after": 0.01}}
+
+    monkeypatch.setattr(client, "_execute_json_request", _exec_429_then_revoke)
+    res = client.call(
+        "sendMessage", {"chat_id": group_id, "text": "hi", "reply_parameters": {"message_id": 42}}
+    )
+    assert http_calls == 1 and res["ok"] is False
+
+    # 4. Group /help and /menu bind reply_to.
+    bridge_env.transport.clear()
+    for mid, cmd in ((301, f"/help@{bot}"), (302, f"/menu@{bot}")):
+        router.dispatch(
+            {
+                "update_id": mid,
+                "message": {
+                    "message_id": mid,
+                    "from": {"id": owner},
+                    "chat": {"id": group_id, "type": "supergroup", "title": "گروه"},
+                    "text": cmd,
+                    "entities": [{"type": "bot_command", "offset": 0, "length": len(cmd)}],
+                },
+            }
+        )
+    sent = [p for m, p in bridge_env.transport.calls if m == "sendMessage"]
+    assert [p["reply_parameters"]["message_id"] for p in sent] == [301, 302]
+
+    # 5. Legacy facades preserve allowed_api_hosts and update_repo.
+    import listener as listener_facade
+    import tg as tg_facade
+
+    monkeypatch.setattr(tg_facade, "ALLOWED_API_HOSTS", ("proxy.example.org",))
+    monkeypatch.setattr(tg_facade, "UPDATE_REPO", "custom/repo")
+    monkeypatch.setattr(tg_facade, "ALLOW_CUSTOM_UPDATE_REPO", True)
+    assert tg_facade.current_config().allowed_api_hosts == ("proxy.example.org",)
+    assert tg_facade.current_config().update_repo == "custom/repo"
+    assert tg_facade.current_config().allow_custom_update_repo is True
+    d_cfg = listener_facade._build_daemon().config
+    assert d_cfg.allowed_api_hosts == ("proxy.example.org",)
+    assert d_cfg.update_repo == "custom/repo"
+    assert d_cfg.allow_custom_update_repo is True
+
+    # 6. Persian groups tab wraps group ID with bidi_ltr isolates.
+    bridge_env.daemon.language.set_mode("fa")
+    store.allow_chat(group_id, message_id=10, title="گروه تست")
+    bridge_env.transport.clear()
+    router.dispatch(
+        {
+            "update_id": 400,
+            "callback_query": {
+                "id": "cb-fa-grp",
+                "from": {"id": owner},
+                "data": "panel:groups",
+                "message": {"message_id": 10, "chat": {"id": owner, "type": "private"}},
+            },
+        }
+    )
+    txt = bridge_env.transport.calls[-1][1]["text"]
+    assert f"\u2066{group_id}\u2069" in txt

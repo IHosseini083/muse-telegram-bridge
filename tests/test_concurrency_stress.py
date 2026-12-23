@@ -149,7 +149,12 @@ def test_grant_revocation_mid_task_and_stale_callback_storm(tmp_path: Path) -> N
         risk="medium",
     )
     daemon.approvals.consume(rec["id"], "session", now=1000.0)
-    assert daemon.approvals.is_granted("shell", now=1001.0) is True
+    assert (
+        daemon.approvals.is_granted(
+            "shell", target="Shell", chat_id=FAKE_OWNER_ID, task_id=10, now=1001.0
+        )
+        is True
+    )
 
     # Revoke via /new mid-task
     daemon.router.dispatch(
@@ -163,7 +168,12 @@ def test_grant_revocation_mid_task_and_stale_callback_storm(tmp_path: Path) -> N
             },
         }
     )
-    assert daemon.approvals.is_granted("shell", now=1002.0) is False
+    assert (
+        daemon.approvals.is_granted(
+            "shell", target="Shell", chat_id=FAKE_OWNER_ID, task_id=10, now=1002.0
+        )
+        is False
+    )
 
     # Stale/malformed callback storm never raises
     for i, data in enumerate(

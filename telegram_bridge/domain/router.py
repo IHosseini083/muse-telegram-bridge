@@ -344,7 +344,20 @@ class UpdateRouter:
                 if not isinstance(res, Mapping):
                     return []
                 self._record_owner_interaction()
-                self.language.observe_owner_text(str(res.get("query") or ""))
+                query_text = str(res.get("query") or "")
+                if self.secret_guard.contains_secret(query_text):
+                    log_event(
+                        _LOGGER,
+                        logging.WARNING,
+                        "secret_blocked",
+                        surface="chosen_inline_result",
+                    )
+                    self.commands.send_local(
+                        self.config.owner_id,
+                        t("secret.manual_delete", self.language.resolve()),
+                    )
+                    return []
+                self.language.observe_owner_text(query_text)
                 out = [
                     {
                         "type": "inline",
@@ -353,7 +366,7 @@ class UpdateRouter:
                         "inline_task": res.get("query"),
                         "chat_id": self.config.owner_id,
                         "message_id": None,
-                        "text": str(res.get("query") or ""),
+                        "text": query_text,
                     }
                 ]
             elif kind == "message_reaction":
@@ -371,7 +384,7 @@ class UpdateRouter:
                     if (
                         isinstance(cid, (int, str))
                         and not isinstance(cid, bool)
-                        and ctype in (None, "", "private")
+                        and ctype == "private"
                         and self.firewall.is_owner(cid)
                     ):
                         self._record_owner_interaction()
@@ -425,16 +438,17 @@ class UpdateRouter:
                 chat_id,
                 message_id=valid_mid,
                 title=str(chat.get("title") or ""),
+                refresh_expiry=False,
             )
-        elif ctype in (None, "", "private"):
+        elif ctype == "private":
             if not self.firewall.is_owner(chat_id):
                 return []
         else:
             return []
         self._record_owner_interaction()
-        body = str(message.get("text") or message.get("caption") or "")
-        if self.secret_guard.contains_secret(body):
+        if self.secret_guard.scan_message(message):
             return self._redact_secret_message(message)
+        body = str(message.get("text") or message.get("caption") or "")
         self.language.observe_owner_text(body)
         return [message_to_item(message, "edit")]
 
@@ -575,7 +589,7 @@ class UpdateRouter:
                 message_id=valid_mid,
                 title=str(chat.get("title") or ""),
             )
-        elif ctype in (None, "", "private"):
+        elif ctype == "private":
             if not self.firewall.is_owner(chat_id):
                 return []
         else:
@@ -615,8 +629,8 @@ class UpdateRouter:
         ):
             self.store.record_thread(int(message["message_id"]), int(message["message_thread_id"]))
 
-        # Secret guard covers BOTH text AND caption before any queueing, detection, or logging.
-        if self.secret_guard.contains_secret(combined_text):
+        # Central secret policy covers text, caption, reply, quote, forward, media, contact, poll.
+        if self.secret_guard.scan_message(message):
             return self._redact_secret_message(message)
 
         # Auto language detection (no-op in manual mode, or for commands/short/code text).
@@ -854,6 +868,18 @@ class UpdateRouter:
 
     def _handle_inline_query(self, query_obj: Mapping[str, Any]) -> None:
         query = str(query_obj.get("query") or "")
+        if self.secret_guard.contains_secret(query):
+            log_event(_LOGGER, logging.WARNING, "secret_blocked", surface="inline_query")
+            self.transport.call(
+                "answerInlineQuery",
+                {
+                    "inline_query_id": query_obj.get("id"),
+                    "results": [],
+                    "cache_time": 0,
+                    "is_personal": True,
+                },
+            )
+            return
         lang = self.language.observe_owner_text(query)
         options = (
             ("ask", t("inline.ask", lang)),
@@ -888,7 +914,7 @@ class UpdateRouter:
         chat = _as_map(reaction.get("chat"))
         chat_id = chat.get("id")
         ctype = chat.get("type")
-        if ctype in (None, "", "private"):
+        if ctype == "private":
             if not self.firewall.is_owner(chat_id):
                 return
         elif ctype in ("group", "supergroup"):
@@ -959,6 +985,11 @@ class UpdateRouter:
         """Queue-first invariant: append to inbox.jsonl under inbox.lock BEFORE feedback calls."""
         if not items:
             return
+        for item in items:
+            cleaned = self.secret_guard.sanitize_inbox_item(item)
+            raw_item: dict[str, Any] = item  # type: ignore[assignment]
+            raw_item.clear()
+            raw_item.update(cleaned)
         tagged = self.mark_concurrent(items)
         prefs = self.settings_subset()
         probe_action = self.heartbeat.pending_probe_action() if self.heartbeat is not None else None

@@ -45,7 +45,12 @@ from telegram_bridge.errors import (
     classify_exception,
     compute_backoff_s,
 )
-from telegram_bridge.logging_utils import get_logger, log_event, scrub_secrets
+from telegram_bridge.logging_utils import (
+    contains_secret_in_outbound,
+    get_logger,
+    log_event,
+    scrub_secrets,
+)
 from telegram_bridge.presentation.html_render import strip_html
 from telegram_bridge.presentation.keyboards import strip_keyboard_styles
 from telegram_bridge.presentation.rich_render import rich_to_plain_text
@@ -223,38 +228,57 @@ class TelegramClient:
             and str(recv) == str(self.config.owner_id)
         )
 
-    def _check_chat_guard(self, method: str, payload: Mapping[str, Any]) -> ApiResponse | None:
-        for key in ("chat_id", "from_chat_id"):
-            if key in payload and not self.store.is_chat_allowed(payload[key]):
-                return {
-                    "ok": False,
-                    "error_class": ErrorClass.FORBIDDEN.value,
-                    "description": f"{key} not allowed (owner-only bridge)",
-                }
-        if method in SEND_METHODS and "chat_id" in payload:
-            target = payload["chat_id"]
-            is_owner = (
-                self.config.is_owner_configured
-                and not isinstance(target, bool)
-                and str(target) == str(self.config.owner_id)
-            )
-            if not is_owner and not self._is_owner_only_ephemeral(payload):
-                reply_to = _extract_reply_to_message_id(payload)
-                if not self.store.is_group_reply_allowed(target, reply_to):
-                    log_event(
-                        _LOGGER,
-                        logging.WARNING,
-                        "group_reply_unbound",
-                        method=method,
-                        chat_id=target,
-                        reply_to=reply_to,
-                    )
-                    return {
-                        "ok": False,
-                        "error_class": ErrorClass.FORBIDDEN.value,
-                        "description": "group reply must bind to an active owner invocation",
-                    }
+    def _check_secret_guard(
+        self,
+        method: str,
+        payload: Mapping[str, Any],
+        *,
+        filenames: Sequence[str] = (),
+    ) -> ApiResponse | None:
+        if contains_secret_in_outbound(method, payload, filenames=filenames):
+            log_event(_LOGGER, logging.WARNING, "secret_blocked", surface=f"transport:{method}")
+            return {
+                "ok": False,
+                "secret_blocked": True,
+                "error_class": ErrorClass.FORBIDDEN.value,
+                "description": "outbound content blocked by secret policy",
+            }
         return None
+
+    def _check_chat_guard(self, method: str, payload: Mapping[str, Any]) -> ApiResponse | None:
+        has_chat = "chat_id" in payload
+        has_from = "from_chat_id" in payload
+        reply_to = _extract_reply_to_message_id(payload) if method in SEND_METHODS else None
+        ok, reason = self.store.verify_outbound_chat(
+            payload.get("chat_id"),
+            from_chat_id=payload.get("from_chat_id"),
+            has_chat_id=has_chat,
+            has_from_chat_id=has_from,
+            require_group_reply_to=reply_to,
+            check_group_reply=(method in SEND_METHODS and has_chat),
+            owner_only_ephemeral=self._is_owner_only_ephemeral(payload),
+        )
+        if ok:
+            return None
+        if reason in ("chat_id", "from_chat_id"):
+            return {
+                "ok": False,
+                "error_class": ErrorClass.FORBIDDEN.value,
+                "description": f"{reason} not allowed (owner-only bridge)",
+            }
+        log_event(
+            _LOGGER,
+            logging.WARNING,
+            "group_reply_unbound",
+            method=method,
+            chat_id=payload.get("chat_id"),
+            reply_to=reply_to,
+        )
+        return {
+            "ok": False,
+            "error_class": ErrorClass.FORBIDDEN.value,
+            "description": "group reply must bind to an active owner invocation",
+        }
 
     def _record_error_outcome(self, method: str, res: ApiResponse) -> ApiResponse:
         if res.get("ok"):
@@ -296,6 +320,9 @@ class TelegramClient:
         return enriched
 
     def _raw_json_call(self, method: str, payload: Mapping[str, Any], timeout: int) -> ApiResponse:
+        guard_error = self._check_chat_guard(method, payload)
+        if guard_error is not None:
+            return guard_error
         try:
             url = self._build_url(method)
         except Exception as exc:
@@ -442,6 +469,10 @@ class TelegramClient:
         if guard_error is not None:
             return guard_error
 
+        secret_error = self._check_secret_guard(method, body)
+        if secret_error is not None:
+            return secret_error
+
         gate_error = self._check_breaker_gate(method)
         if gate_error is not None:
             return gate_error
@@ -486,6 +517,14 @@ class TelegramClient:
         guard_error = self._check_chat_guard(method, {**(fields or {}), "chat_id": chat_id})
         if guard_error is not None:
             return guard_error
+        safe_name = sanitize_upload_filename(file_path.name)
+        secret_error = self._check_secret_guard(
+            method,
+            {**(fields or {}), "chat_id": chat_id},
+            filenames=(file_path.name, safe_name),
+        )
+        if secret_error is not None:
+            return secret_error
         try:
             self._validate_upload_size(file_path)
             raw_bytes = file_path.read_bytes()
@@ -506,10 +545,12 @@ class TelegramClient:
         all_fields["chat_id"] = chat_id
         self._apply_quiet_hours(method, all_fields)
 
-        safe_name = sanitize_upload_filename(file_path.name)
         boundary, body = _encode_multipart(all_fields, [(field_name, safe_name, raw_bytes)])
 
         def _send() -> ApiResponse:
+            recheck_err = self._check_chat_guard(method, all_fields)
+            if recheck_err is not None:
+                return recheck_err
             try:
                 url = self._build_url(method)
             except Exception as exc:
@@ -568,6 +609,15 @@ class TelegramClient:
         )
         if guard_error is not None:
             return guard_error
+        raw_names = [fp.name for fp in file_paths]
+        safe_names = [sanitize_upload_filename(fp.name) for fp in file_paths]
+        secret_error = self._check_secret_guard(
+            "sendMediaGroup",
+            {**(extra_fields or {}), "chat_id": chat_id, "media": list(media)},
+            filenames=raw_names + safe_names,
+        )
+        if secret_error is not None:
+            return secret_error
         if not file_paths:
             return {
                 "ok": False,
@@ -616,6 +666,9 @@ class TelegramClient:
         boundary, body = _encode_multipart(all_fields, files_payload)
 
         def _send() -> ApiResponse:
+            recheck_err = self._check_chat_guard("sendMediaGroup", all_fields)
+            if recheck_err is not None:
+                return recheck_err
             try:
                 url = self._build_url("sendMediaGroup")
             except Exception as exc:

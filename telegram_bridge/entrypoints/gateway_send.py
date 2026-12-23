@@ -89,6 +89,16 @@ class GatewaySender:
         self._clock = clock_fn
         self.metrics = metrics
         self._rich_latched_off = False
+        self.secret_guard = self.thinking.streamer.secret_guard
+
+    def _secret_blocked_response(self, surface: str) -> ApiResponse:
+        log_event(_LOGGER, logging.WARNING, "secret_blocked", surface=surface)
+        return {
+            "ok": False,
+            "secret_blocked": True,
+            "error_class": ErrorClass.FORBIDDEN.value,
+            "description": "outbound content blocked by secret policy",
+        }
 
     def resolve_thread(
         self,
@@ -147,6 +157,29 @@ class GatewaySender:
         with correlation_scope(chat_id, task_id):
             if self.store.is_cancelled(chat_id, task_id):
                 return {"ok": False, "cancelled": True}
+
+            if (
+                self.secret_guard.contains_secret(text)
+                or self.secret_guard.contains_secret(strip_html(text))
+                or self.secret_guard.contains_secret(quote)
+                or self.secret_guard.contains_secret(title)
+                or self.secret_guard.contains_secret(file_name)
+                or self.secret_guard.contains_secret(summary)
+                or self.secret_guard.contains_secret_in_value(buttons)
+                or self.secret_guard.contains_secret_in_value(suggest)
+            ):
+                if not no_thinking:
+                    th_state = self.thinking.consume_state(chat_id, task_id)
+                    self.thinking.finalize_bubble(
+                        chat_id,
+                        th_state,
+                        outcome="failed",
+                        reason="secret blocked",
+                        now=self._clock(),
+                    )
+                if idempotency_key:
+                    self.store.release_sent_idempotency(idempotency_key)
+                return self._secret_blocked_response("send_text")
 
             text_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
             idem_state: dict[str, Any] | None = None
@@ -802,6 +835,13 @@ class GatewaySender:
         no_log: bool,
     ) -> ApiResponse:
         plain = strip_html(text)
+        if (
+            self.secret_guard.contains_secret(plain)
+            or self.secret_guard.contains_secret(title)
+            or self.secret_guard.contains_secret(file_name)
+            or self.secret_guard.contains_secret(summary)
+        ):
+            return self._secret_blocked_response("send_as_file")
         default_ext = detect_code_extension(text)
         safe_name = sanitize_temp_filename(
             file_name or (title or "answer"),
@@ -853,6 +893,13 @@ class GatewaySender:
                 if self.store.is_cancelled(chat_id, task):
                     return {"ok": False, "cancelled": True}
                 self.thinking.consume(chat_id, task)
+
+            if (
+                self.secret_guard.contains_secret(text)
+                or self.secret_guard.contains_secret(strip_html(text))
+                or self.secret_guard.contains_secret_in_value(buttons)
+            ):
+                return self._secret_blocked_response("edit_text")
 
             if (
                 is_rich_enabled(user_settings)
