@@ -363,19 +363,26 @@ class UpdateRouter:
                     self._handle_reaction(reaction)
                 return []
             elif kind == "stopped_message_generation":
-                self._record_owner_interaction()
                 stopped = update.get("stopped_message_generation")
                 if isinstance(stopped, Mapping):
                     chat = _as_map(stopped.get("chat"))
-                    cid = chat.get("id", self.config.owner_id)
-                    raw_draft_id = stopped.get("draft_id")
-                    raw_msg_id = stopped.get("message_id")
-                    matched_key = self.thinking.resolve_active_key(
-                        cid,
-                        draft_id=raw_draft_id if isinstance(raw_draft_id, int) else None,
-                        message_id=raw_msg_id if isinstance(raw_msg_id, int) else None,
-                    )
-                    self.commands.stop_flow(cid, matched_key)
+                    cid = chat.get("id")
+                    ctype = chat.get("type")
+                    if (
+                        isinstance(cid, (int, str))
+                        and not isinstance(cid, bool)
+                        and ctype in (None, "", "private")
+                        and self.firewall.is_owner(cid)
+                    ):
+                        self._record_owner_interaction()
+                        raw_draft_id = stopped.get("draft_id")
+                        raw_msg_id = stopped.get("message_id")
+                        matched_key = self.thinking.resolve_active_key(
+                            cid,
+                            draft_id=raw_draft_id if isinstance(raw_draft_id, int) else None,
+                            message_id=raw_msg_id if isinstance(raw_msg_id, int) else None,
+                        )
+                        self.commands.stop_flow(cid, matched_key)
                 return []
             if isinstance(uid, int):
                 for item in out:
@@ -405,7 +412,24 @@ class UpdateRouter:
 
     def _handle_edited_message(self, message: Mapping[str, Any]) -> list[InboxItem]:
         chat = _as_map(message.get("chat"))
-        if chat.get("type") != "private" and not self.firewall.is_group_invoked(message):
+        chat_id = chat.get("id", self.config.owner_id)
+        ctype = chat.get("type")
+        if ctype in ("group", "supergroup"):
+            if not self.firewall.is_group_invoked(message):
+                return []
+            raw_mid = message.get("message_id")
+            valid_mid = (
+                raw_mid if isinstance(raw_mid, int) and not isinstance(raw_mid, bool) else None
+            )
+            self.store.allow_chat(
+                chat_id,
+                message_id=valid_mid,
+                title=str(chat.get("title") or ""),
+            )
+        elif ctype in (None, "", "private"):
+            if not self.firewall.is_owner(chat_id):
+                return []
+        else:
             return []
         self._record_owner_interaction()
         body = str(message.get("text") or message.get("caption") or "")
@@ -535,11 +559,29 @@ class UpdateRouter:
     ) -> list[InboxItem]:
         chat = _as_map(message.get("chat"))
         chat_id = chat.get("id", self.config.owner_id)
+        ctype = chat.get("type")
+        raw_mid = message.get("message_id")
+        valid_mid = raw_mid if isinstance(raw_mid, int) and not isinstance(raw_mid, bool) else None
         text = str(message.get("text") or "")
         caption = str(message.get("caption") or "")
         combined_text = text or caption
 
-        # Record topic service messages without queueing.
+        # Explicit chat-type allowlist and invocation check BEFORE topic recording or side effects.
+        if ctype in ("group", "supergroup"):
+            if not self.firewall.is_group_invoked(message):
+                return []
+            self.store.allow_chat(
+                chat_id,
+                message_id=valid_mid,
+                title=str(chat.get("title") or ""),
+            )
+        elif ctype in (None, "", "private"):
+            if not self.firewall.is_owner(chat_id):
+                return []
+        else:
+            return []
+
+        # Record topic service messages only after private-owner or invoked-group verification.
         if (
             message.get("forum_topic_created")
             or message.get("forum_topic_edited")
@@ -556,11 +598,6 @@ class UpdateRouter:
                 ],
             )
             return []
-
-        if chat.get("type") in ("group", "supergroup"):
-            if not self.firewall.is_group_invoked(message):
-                return []
-            self.store.allow_chat(chat_id)
 
         cmd_head = (
             text.strip().split(None, 1)[0].split("@")[0].lower()
@@ -850,6 +887,20 @@ class UpdateRouter:
     def _handle_reaction(self, reaction: Mapping[str, Any]) -> None:
         chat = _as_map(reaction.get("chat"))
         chat_id = chat.get("id")
+        ctype = chat.get("type")
+        if ctype in (None, "", "private"):
+            if not self.firewall.is_owner(chat_id):
+                return
+        elif ctype in ("group", "supergroup"):
+            # Reactions NEVER refresh group allowance expiry.
+            if (
+                not isinstance(chat_id, (int, str))
+                or isinstance(chat_id, bool)
+                or not self.store.is_chat_allowed(chat_id)
+            ):
+                return
+        else:
+            return
         new_list = reaction.get("new_reaction")
         emojis = [
             str(x.get("emoji"))

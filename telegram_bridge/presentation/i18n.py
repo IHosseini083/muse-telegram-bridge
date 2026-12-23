@@ -686,6 +686,16 @@ FA_CATALOG: dict[str, str] = {
     "update.btn.confirm": "✅ تأیید و نصب {tag}",
     "update.btn.cancel": "❌ لغو",
     "update.btn.later": "🕒 فعلاً نه",
+    # Security fences & expiring group allowances
+    "security.private_only": "🔒 این دستور فقط در گفت‌وگوی خصوصی مالک در دسترس است.",
+    "security.private_only_alert": "🔒 فقط در چت خصوصی مالک مجاز است.",
+    "panel.btn.groups": "👥 گروه‌های مجاز",
+    "panel.groups.title": "👥 <b>گروه‌های مجاز فعال (موقتی و محدود به فراخوانی)</b>\n{lines}",
+    "panel.groups.empty": "هیچ گروهی در حال حاضر مجوز پاسخ‌گویی فعال ندارد.",
+    "panel.groups.btn.revoke_one": "🗑 لغو {label}",
+    "panel.groups.btn.revoke_all": "🗑 لغو همه گروه‌ها",
+    "panel.groups.revoked_one": "✅ مجوز گروه {chat_id} لغو شد.",
+    "panel.groups.revoked_all": "✅ مجوز {count} گروه فعال لغو شد.",
 }
 
 EN_CATALOG: dict[str, str] = {
@@ -1309,6 +1319,18 @@ EN_CATALOG: dict[str, str] = {
     "update.btn.confirm": "✅ Confirm install {tag}",
     "update.btn.cancel": "❌ Cancel",
     "update.btn.later": "🕒 Not now",
+    # Security fences & expiring group allowances
+    "security.private_only": "🔒 This command is only available in the owner's private chat.",
+    "security.private_only_alert": "🔒 Only available in the owner's private chat.",
+    "panel.btn.groups": "👥 Allowed groups",
+    "panel.groups.title": (
+        "👥 <b>Active Allowed Groups (expiring &amp; invocation-bound)</b>\n{lines}"
+    ),
+    "panel.groups.empty": "No groups currently have an active reply allowance.",
+    "panel.groups.btn.revoke_one": "🗑 Revoke {label}",
+    "panel.groups.btn.revoke_all": "🗑 Revoke all groups",
+    "panel.groups.revoked_one": "✅ Revoked allowance for group {chat_id}.",
+    "panel.groups.revoked_all": "✅ Revoked {count} active group allowance(s).",
 }
 
 CATALOGS: dict[Locale, dict[str, str]] = {

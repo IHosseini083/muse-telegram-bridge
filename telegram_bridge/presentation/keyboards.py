@@ -71,6 +71,9 @@ def build_panel_buttons(lang: str = DEFAULT_LOCALE) -> ButtonRows:
             {"text": t("panel.btn.diag", lang), "data": "panel:diag"},
             {"text": t("panel.btn.doctor", lang), "data": "panel:doctor"},
         ],
+        [
+            {"text": t("panel.btn.groups", lang), "data": "panel:groups"},
+        ],
     ]
 
 

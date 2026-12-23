@@ -96,6 +96,10 @@ EVENT_TAXONOMY: frozenset[str] = frozenset(
         "update_rolled_back",
         "update_rollback_failed",
         "update_owner_confirmed",
+        "group_allowance_granted",
+        "group_allowance_revoked",
+        "private_surface_blocked",
+        "group_reply_unbound",
     }
 )
 

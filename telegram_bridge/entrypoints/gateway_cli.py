@@ -21,7 +21,7 @@ from telegram_bridge.domain.heartbeat import HeartbeatService
 from telegram_bridge.domain.probe105 import run_probe_105
 from telegram_bridge.domain.reminders import parse_when
 from telegram_bridge.domain.security import sanitize_code_lang, validate_https_url
-from telegram_bridge.errors import SecurityError, StateError, ValidationError
+from telegram_bridge.errors import ErrorClass, SecurityError, StateError, ValidationError
 from telegram_bridge.presentation.i18n import t
 from telegram_bridge.state.store import StateStore
 from telegram_bridge.transport.client import TelegramClient
@@ -439,6 +439,12 @@ def dispatch_cli(gateway: TelegramGateway, args: argparse.Namespace) -> ApiRespo
         return gateway.transport.call("sendPoll", payload)
 
     if cmd == "approve":
+        if str(args.chat) != str(gateway.config.owner_id):
+            return {
+                "ok": False,
+                "error_class": ErrorClass.FORBIDDEN.value,
+                "description": "approval cards are only allowed in the private owner chat",
+            }
         if gateway.approvals.is_granted(args.category):
             return {"ok": True, "auto": True}
         appr_rec = gateway.approvals.create(
@@ -489,6 +495,12 @@ def dispatch_cli(gateway: TelegramGateway, args: argparse.Namespace) -> ApiRespo
         return {"ok": True, "granted": gateway.approvals.is_granted(args.category)}
 
     if cmd == "secure-link":
+        if str(args.chat) != str(gateway.config.owner_id):
+            return {
+                "ok": False,
+                "error_class": ErrorClass.FORBIDDEN.value,
+                "description": "secure links are only allowed in the private owner chat",
+            }
         try:
             safe_url = validate_https_url(args.url)
         except SecurityError as exc:

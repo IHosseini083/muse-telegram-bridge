@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import html
+import logging
 import threading
 import time
 import uuid
@@ -18,7 +19,7 @@ from telegram_bridge.config import (
     normalize_update_check_interval_hours,
 )
 from telegram_bridge.domain.approvals import ApprovalService
-from telegram_bridge.domain.commands import CommandHandler
+from telegram_bridge.domain.commands import PRIVATE_ONLY_COMMANDS, CommandHandler
 from telegram_bridge.domain.commands_update import (
     format_update_available_text,
     format_update_outcome,
@@ -27,6 +28,7 @@ from telegram_bridge.domain.language import LanguageService
 from telegram_bridge.domain.reminders import ReminderService
 from telegram_bridge.domain.voice import check_voice_delivery_ready
 from telegram_bridge.errors import classify_api_error
+from telegram_bridge.logging_utils import get_logger, log_event
 from telegram_bridge.models import ButtonRows, CallbackContext, InboxItem
 from telegram_bridge.presentation.error_ui import format_user_error
 from telegram_bridge.presentation.i18n import (
@@ -48,6 +50,8 @@ from telegram_bridge.state.store import StateStore
 from telegram_bridge.transport.protocol import TelegramTransport
 from telegram_bridge.tz import format_local_time, resolve_owner_timezone
 
+_LOGGER = get_logger("telegram_bridge.callbacks")
+
 _PERSISTENT_PREFIXES: tuple[str, ...] = (
     "act:",
     "file:",
@@ -66,6 +70,28 @@ _PERSISTENT_PREFIXES: tuple[str, ...] = (
     "diag:",
     "verb:",
     "upd:",
+    "grp:",
+)
+
+_PRIVATE_ONLY_CALLBACK_PREFIXES: tuple[str, ...] = (
+    "panel:",
+    "set:",
+    "hb:",
+    "upd:",
+    "diag:",
+    "appr:",
+    "grant:",
+    "grp:",
+    "file:",
+    "svd:",
+    "sv:",
+    "prd:",
+    "pr:",
+    "rem:",
+    "undo:",
+    "lang:",
+    "verb:",
+    "cred_done:",
 )
 
 
@@ -114,6 +140,21 @@ class CallbackHandler:
     def _lang(self) -> str:
         return self.language.resolve()
 
+    def _is_private_owner_chat(self, chat_id: int | str, chat_type: str | None) -> bool:
+        if not self.config.is_owner_configured:
+            return False
+        if chat_type not in (None, "", "private"):
+            return False
+        return not isinstance(chat_id, bool) and str(chat_id) == str(self.config.owner_id)
+
+    def _is_private_only_callback(self, data: str) -> bool:
+        if data.startswith(_PRIVATE_ONLY_CALLBACK_PREFIXES):
+            return True
+        if data.startswith("cmd:"):
+            cmd = "/" + data[4:].split(None, 1)[0].split("@")[0].lower()
+            return cmd in PRIVATE_ONLY_COMMANDS
+        return False
+
     def _parse_context(self, cb: Mapping[str, Any]) -> CallbackContext:
         msg = _as_map(cb.get("message"))
         chat = _as_map(msg.get("chat"))
@@ -155,6 +196,30 @@ class CallbackHandler:
         chat_id = ctx.chat_id
         msg_id = msg.get("message_id")
         label = ctx.label
+        lang = self._lang()
+
+        # Hard private-chat fence BEFORE default ack, markup edit, or any state mutation.
+        if self._is_private_only_callback(data) and not self._is_private_owner_chat(
+            chat_id, ctx.chat_type
+        ):
+            log_event(
+                _LOGGER,
+                logging.WARNING,
+                "private_surface_blocked",
+                surface="callback",
+                prefix=data.split(":", 1)[0][:24],
+                chat_id=chat_id,
+                chat_type=ctx.chat_type,
+            )
+            self.transport.call(
+                "answerCallbackQuery",
+                {
+                    "callback_query_id": ctx.callback_id,
+                    "text": t("security.private_only_alert", lang)[:180],
+                    "show_alert": True,
+                },
+            )
+            return []
 
         self.transport.call(
             "answerCallbackQuery",
@@ -186,14 +251,14 @@ class CallbackHandler:
                 no_log=True,
             )
 
-        lang = self._lang()
-
         if data == "noop":
             return []
         if data == "grant:revoke_all":
             self.commands.approvals.revoke_grant()
             self.commands.send_local(chat_id, t("grants.revoked", lang))
             return []
+        if data.startswith("grp:"):
+            return self._handle_group_allowance(chat_id, msg_id, data[4:])
         if data.startswith("cmd:"):
             name = data[4:]
             fake_msg = {
@@ -449,6 +514,76 @@ class CallbackHandler:
             return []
         if tab == "heartbeat":
             return self._handle_heartbeat(chat_id, msg_id, "refresh")
+        if tab == "groups":
+            return self._render_groups_tab(chat_id, msg_id)
+        self.commands.send_local(chat_id, t("callback.stale", lang))
+        return []
+
+    def _render_groups_tab(self, chat_id: int | str, msg_id: Any) -> list[InboxItem]:
+        lang = self._lang()
+        now = time.time()
+        groups = self.store.list_allowed_groups(now)
+        settings = self.store.get_settings()
+        zone, _tz_name, _ = resolve_owner_timezone(settings, self.config.timezone)
+        if not groups:
+            self._edit_or_send(
+                chat_id,
+                msg_id,
+                t("panel.groups.empty", lang),
+                [[{"text": t("panel.btn.back", lang), "data": "panel:main"}]],
+            )
+            return []
+        lines: list[str] = []
+        rows: ButtonRows = []
+        for gid, rec in sorted(groups.items()):
+            title = str(rec.get("title") or "").strip()
+            label = f"{title[:20]} ({gid})" if title else gid
+            exp = float(rec.get("expires_at") or now)
+            inv_ids = rec.get("invoked_message_ids")
+            inv_count = len(inv_ids) if isinstance(inv_ids, list) else 0
+            lines.append(
+                f"• {html.escape(label)} → "
+                f"{bidi_ltr(format_local_time(exp, zone, '%H:%M'))} "
+                f"({bidi_ltr(str(inv_count))})"
+            )
+            if len(f"grp:rev:{gid}".encode()) <= self.config.limits.callback_data_limit:
+                rows.append(
+                    [
+                        {
+                            "text": t("panel.groups.btn.revoke_one", lang, label=label[:28]),
+                            "data": f"grp:rev:{gid}",
+                        }
+                    ]
+                )
+        rows.append([{"text": t("panel.groups.btn.revoke_all", lang), "data": "grp:rev_all"}])
+        rows.append([{"text": t("panel.btn.back", lang), "data": "panel:main"}])
+        self._edit_or_send(
+            chat_id,
+            msg_id,
+            t("panel.groups.title", lang, lines="\n".join(lines)),
+            rows,
+        )
+        return []
+
+    def _handle_group_allowance(
+        self, chat_id: int | str, msg_id: Any, tail: str
+    ) -> list[InboxItem]:
+        lang = self._lang()
+        if tail == "rev_all":
+            count = self.store.revoke_all_groups()
+            self.commands.send_local(
+                chat_id, t("panel.groups.revoked_all", lang, count=bidi_ltr(str(count)))
+            )
+            return self._render_groups_tab(chat_id, msg_id)
+        if tail.startswith("rev:"):
+            gid = tail[4:].strip()
+            if gid and gid.lstrip("-").isdigit() and len(gid) <= 32:
+                self.store.revoke_chat(gid)
+                self.commands.send_local(
+                    chat_id,
+                    t("panel.groups.revoked_one", lang, chat_id=bidi_ltr(html.escape(gid))),
+                )
+                return self._render_groups_tab(chat_id, msg_id)
         self.commands.send_local(chat_id, t("callback.stale", lang))
         return []
 

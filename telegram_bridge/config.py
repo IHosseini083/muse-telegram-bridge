@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import os
-from collections.abc import Mapping
+import re
+import stat
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -21,6 +23,7 @@ DEFAULT_BOT_USERNAME: str = "<YOUR_BOT>"
 DEFAULT_BOT_ID: int = 0
 DEFAULT_TIMEZONE: str = ""
 DEFAULT_API_HOST: str = "api.telegram.org"
+DEFAULT_ALLOWED_API_HOSTS: tuple[str, ...] = (DEFAULT_API_HOST,)
 DEFAULT_CREDENTIAL_ID: str = "custom.telegram-bot"
 DEFAULT_STATE_DIR: str = "~/hooks/state/telegram"
 DEFAULT_LOCAL_CONFIG_FILENAME: str = "config.local.json"
@@ -37,6 +40,10 @@ UPDATE_HEALTH_CHECK_TIMEOUT_S: float = 30.0
 UPDATE_TARBALL_MAX_BYTES: int = 25 * 1024 * 1024
 DEFAULT_PROBE_MIN_INTERVAL_MIN: int = 15
 MIN_PROBE_INTERVAL_MIN: int = 5
+
+_HOSTNAME_RE = re.compile(r"^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
+_CREDENTIAL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+_UPDATE_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
 ALLOWED_UPDATES: tuple[str, ...] = (
     "message",
@@ -196,6 +203,7 @@ class BridgeTiming:
     watchdog_max_strikes: int = 3
     dlq_replay_lease_s: float = 120.0
     send_claim_lease_s: float = 120.0
+    group_allowance_ttl_s: float = 1800.0  # 30 min expiring owner-invoked group window
 
 
 @dataclass(frozen=True, slots=True)
@@ -419,6 +427,66 @@ class BridgePaths:
         return self.state_dir / "update_backups"
 
 
+def validate_api_host(
+    host: str,
+    allowed_hosts: Sequence[str] | frozenset[str] = DEFAULT_ALLOWED_API_HOSTS,
+) -> str:
+    """Validate Telegram API hostname syntax and enforce explicit host allowlist."""
+    if not host or any(ord(ch) < 32 or ch.isspace() for ch in host):
+        raise SecurityError("invalid api_host: empty or contains whitespace/control characters")
+    if any(tok in host for tok in ("://", "/", "\\", "?", "#", "@", ":")):
+        raise SecurityError("invalid api_host: scheme, port, path, or userinfo forbidden")
+    clean = host.lower()
+    if not _HOSTNAME_RE.match(clean):
+        raise SecurityError(f"invalid api_host hostname syntax: {clean[:80]}")
+    allowed_norm = {str(h).strip().lower() for h in allowed_hosts if str(h).strip()}
+    if not allowed_norm or clean not in allowed_norm:
+        raise SecurityError(f"api_host is not in allowed_api_hosts: {clean}")
+    return clean
+
+
+def validate_update_repo(repo: str, *, allow_custom: bool = False) -> str:
+    """Validate GitHub update repository slug and require explicit opt-in for non-default repos."""
+    clean = (repo or "").strip()
+    if not clean or any(ord(ch) < 32 or ch.isspace() for ch in clean):
+        raise SecurityError("invalid update_repo: empty or contains whitespace/control characters")
+    if not _UPDATE_REPO_RE.match(clean):
+        raise SecurityError(f"invalid update_repo slug: {clean[:80]}")
+    owner, name = clean.split("/", 1)
+    if owner in (".", "..") or name in (".", "..") or ".." in clean:
+        raise SecurityError(f"invalid update_repo traversal segment: {clean[:80]}")
+    if not allow_custom and clean != DEFAULT_UPDATE_REPO:
+        raise SecurityError(
+            f"update_repo override '{clean}' refused (pin '{DEFAULT_UPDATE_REPO}' "
+            "or set allow_custom_update_repo: true in config.local.json)"
+        )
+    return clean
+
+
+def _validate_runtime_dir(path: Path, *, name: str, require_private: bool) -> None:
+    """Reject symlinked, foreign-owned, or overly permissive runtime directories."""
+    if path.is_symlink():
+        raise SecurityError(f"{name} must not be a symlink: {path}")
+    if not path.exists():
+        return
+    try:
+        st = os.lstat(path)
+    except OSError as exc:
+        raise SecurityError(f"cannot stat {name} ({path}): {exc}") from exc
+    if not stat.S_ISDIR(st.st_mode):
+        raise SecurityError(f"{name} must be a directory: {path}")
+    if os.name == "posix":
+        if st.st_uid != os.getuid():
+            raise SecurityError(f"{name} must be owned by the current user: {path}")
+        mode = stat.S_IMODE(st.st_mode)
+        if require_private and (mode & 0o077) != 0:
+            raise SecurityError(
+                f"{name} must have private permissions (mode 0700, got {oct(mode)}): {path}"
+            )
+        if not require_private and (mode & 0o002) != 0:
+            raise SecurityError(f"{name} must not be world-writable (got {oct(mode)}): {path}")
+
+
 @dataclass(frozen=True, slots=True)
 class BridgeConfig:
     """Immutable runtime configuration for the Telegram bridge."""
@@ -428,9 +496,11 @@ class BridgeConfig:
     bot_id: int = DEFAULT_BOT_ID
     timezone: str = DEFAULT_TIMEZONE
     api_host: str = DEFAULT_API_HOST
+    allowed_api_hosts: tuple[str, ...] = DEFAULT_ALLOWED_API_HOSTS
     credential_id: str = DEFAULT_CREDENTIAL_ID
     muse_app_url: str = ""
     update_repo: str = DEFAULT_UPDATE_REPO
+    allow_custom_update_repo: bool = False
     install_dir: Path = field(default_factory=lambda: Path(__file__).resolve().parent.parent)
     state_dir: Path = field(default_factory=lambda: Path(os.path.expanduser(DEFAULT_STATE_DIR)))
     sync_bg: bool = False
@@ -470,7 +540,7 @@ class BridgeConfig:
         return True
 
     def validate_runtime(self) -> None:
-        """Fail closed if required owner/bot identity or timezone is unset or invalid."""
+        """Fail closed if identity, timezone, host/repo pins, or runtime dirs are unsafe."""
         if not self.is_owner_configured:
             raise SecurityError(
                 "TG_OWNER_ID / config.local.json owner_id is not configured "
@@ -487,6 +557,13 @@ class BridgeConfig:
                 "(must be a valid IANA timezone such as Asia/Tehran or UTC; refusing to start)."
             )
         validate_timezone(self.timezone)
+        validate_api_host(self.api_host, self.allowed_api_hosts)
+        cred_clean = self.credential_id.strip()
+        if not _CREDENTIAL_ID_RE.match(cred_clean):
+            raise SecurityError(f"invalid credential_id syntax: {cred_clean[:64]}")
+        validate_update_repo(self.update_repo, allow_custom=self.allow_custom_update_repo)
+        _validate_runtime_dir(self.state_dir, name="state_dir", require_private=True)
+        _validate_runtime_dir(self.install_dir, name="install_dir", require_private=False)
 
     def default_user_settings(self) -> UserSettings:
         """Return a typed UserSettings snapshot with bridge defaults."""
@@ -569,6 +646,14 @@ class BridgeConfig:
         api_host = (
             os.environ.get("TG_HOST") or str(local.get("api_host") or DEFAULT_API_HOST)
         ).strip()
+        raw_allowed_hosts = local.get("allowed_api_hosts")
+        if isinstance(raw_allowed_hosts, (list, tuple)):
+            parsed_hosts = tuple(
+                str(item).strip().lower() for item in raw_allowed_hosts if str(item).strip()
+            )
+            allowed_api_hosts = parsed_hosts or DEFAULT_ALLOWED_API_HOSTS
+        else:
+            allowed_api_hosts = DEFAULT_ALLOWED_API_HOSTS
         credential_id = (
             os.environ.get("TG_CRED") or str(local.get("credential_id") or DEFAULT_CREDENTIAL_ID)
         ).strip()
@@ -578,6 +663,7 @@ class BridgeConfig:
         update_repo = (
             os.environ.get("TG_UPDATE_REPO") or str(local.get("update_repo") or DEFAULT_UPDATE_REPO)
         ).strip()
+        allow_custom_update_repo = local.get("allow_custom_update_repo") is True
         raw_install_dir = (
             os.environ.get("TG_INSTALL_DIR") or str(local.get("install_dir") or "")
         ).strip()
@@ -593,9 +679,11 @@ class BridgeConfig:
             bot_id=bot_id,
             timezone=timezone,
             api_host=api_host,
+            allowed_api_hosts=allowed_api_hosts,
             credential_id=credential_id,
             muse_app_url=muse_app_url,
             update_repo=update_repo,
+            allow_custom_update_repo=allow_custom_update_repo,
             install_dir=install_dir,
             state_dir=Path(os.path.expanduser(final_state_raw)),
             sync_bg=sync_bg,

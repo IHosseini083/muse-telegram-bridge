@@ -869,30 +869,223 @@ class StateStore:
             return mode
         return self.get_detected_language(default=default)
 
-    def is_chat_allowed(self, chat_id: int | str) -> bool:
-        """Return True ONLY for a configured OWNER_ID (>0) or an owner-invoked group."""
+    def _is_owner_chat_id(self, chat_id: int | str) -> bool:
         if not self.config.is_owner_configured:
             return False
         try:
-            if not isinstance(chat_id, bool) and int(chat_id) == self.config.owner_id:
-                return True
+            return not isinstance(chat_id, bool) and int(chat_id) == self.config.owner_id
         except (TypeError, ValueError):
-            pass
-        allowed = self.read_list(self.paths.allowed_chats)
+            return False
+
+    def _read_allowed_groups_unlocked(self) -> dict[str, dict[str, Any]]:
+        path = self.paths.allowed_chats
+        if not path.exists():
+            return {}
+        try:
+            with open(path, encoding="utf-8") as handle:
+                raw: Any = json.load(handle)
+        except (OSError, json.JSONDecodeError, ValueError):
+            self._quarantine_corrupt(path, reason="decode_error")
+            return {}
+        # Legacy v1.5.0 plain list or schema-wrapped list fails closed without quarantine.
+        if isinstance(raw, list):
+            return {}
+        if isinstance(raw, dict) and isinstance(raw.get(_DATA_KEY), list):
+            ver = raw.get(_SCHEMA_KEY)
+            if isinstance(ver, int) and not isinstance(ver, bool) and ver > STATE_SCHEMA_VERSION:
+                raise FutureSchemaError(
+                    f"{path.name} uses schema v{ver} > supported v{STATE_SCHEMA_VERSION}"
+                )
+            return {}
+        ok, payload = self._unwrap_versioned_payload(path, raw, {})
+        if not ok or not isinstance(payload, dict):
+            self._quarantine_corrupt(path, reason="invalid_schema_or_type")
+            return {}
+        return {str(k): dict(v) for k, v in payload.items() if isinstance(v, dict)}
+
+    def _read_allowed_groups(self) -> dict[str, dict[str, Any]]:
+        self.ensure_dir()
+        try:
+            with file_lock(self._lock_for(self.paths.allowed_chats)):
+                return self._read_allowed_groups_unlocked()
+        except OSError:
+            return {}
+
+    def _update_allowed_groups(
+        self,
+        updater: Callable[[dict[str, dict[str, Any]]], dict[str, dict[str, Any]]],
+    ) -> dict[str, dict[str, Any]]:
+        self.ensure_dir()
+        path = self.paths.allowed_chats
+        with file_lock(self._lock_for(path)):
+            current = self._read_allowed_groups_unlocked()
+            updated = updater(current)
+            envelope = {_SCHEMA_KEY: STATE_SCHEMA_VERSION, _DATA_KEY: updated}
+            self.atomic_write_text(path, json.dumps(envelope, ensure_ascii=False))
+            return updated
+
+    @staticmethod
+    def _prune_allowed_groups_map(cur: Mapping[str, Any], now: float) -> dict[str, dict[str, Any]]:
+        live: dict[str, dict[str, Any]] = {}
+        for k, v in cur.items():
+            if not isinstance(v, dict):
+                continue
+            exp = v.get("expires_at")
+            if isinstance(exp, (int, float)) and not isinstance(exp, bool) and float(exp) > now:
+                live[str(k)] = dict(v)
+        return live
+
+    def is_chat_allowed(self, chat_id: int | str, *, now: float | None = None) -> bool:
+        """Return True ONLY for configured OWNER_ID (>0) or an unexpired owner-invoked group."""
+        if self._is_owner_chat_id(chat_id):
+            return True
+        if not self.config.is_owner_configured:
+            return False
+        current_ts = float(now) if now is not None else time.time()
+        groups = self._read_allowed_groups()
+        rec = groups.get(str(chat_id))
+        if not isinstance(rec, dict):
+            return False
+        exp = rec.get("expires_at")
+        return (
+            isinstance(exp, (int, float)) and not isinstance(exp, bool) and float(exp) > current_ts
+        )
+
+    def is_group_reply_allowed(
+        self,
+        chat_id: int | str,
+        reply_to_message_id: int | None,
+        *,
+        now: float | None = None,
+    ) -> bool:
+        """Return True for owner private chat or a group reply bound to an active invocation."""
+        if self._is_owner_chat_id(chat_id):
+            return True
+        if not self.config.is_owner_configured:
+            return False
+        if (
+            not isinstance(reply_to_message_id, int)
+            or isinstance(reply_to_message_id, bool)
+            or reply_to_message_id <= 0
+        ):
+            return False
+        current_ts = float(now) if now is not None else time.time()
+        groups = self._read_allowed_groups()
+        rec = groups.get(str(chat_id))
+        if not isinstance(rec, dict):
+            return False
+        exp = rec.get("expires_at")
+        if not (
+            isinstance(exp, (int, float)) and not isinstance(exp, bool) and float(exp) > current_ts
+        ):
+            return False
+        if str(rec.get("scope") or "group_reply") != "group_reply":
+            return False
+        invoked = rec.get("invoked_message_ids")
+        if not isinstance(invoked, list):
+            return False
+        return any(
+            isinstance(mid, int) and not isinstance(mid, bool) and mid == reply_to_message_id
+            for mid in invoked
+        )
+
+    def allow_chat(
+        self,
+        chat_id: int | str,
+        *,
+        message_id: int | None = None,
+        title: str = "",
+        scope: str = "group_reply",
+        ttl_s: float | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Grant or refresh an expiring, invocation-bound group allowance under lock."""
+        if self._is_owner_chat_id(chat_id):
+            return {}
         target = str(chat_id)
-        return any(str(item) == target for item in allowed)
+        current_ts = float(now) if now is not None else time.time()
+        raw_ttl = self.config.timing.group_allowance_ttl_s if ttl_s is None else ttl_s
+        eff_ttl = max(60.0, min(3600.0, float(raw_ttl)))
+        expires_at = current_ts + eff_ttl
+        clean_title = "".join(ch for ch in str(title or "") if ch.isprintable()).strip()[:64]
+        clean_scope = str(scope or "group_reply").strip()[:32] or "group_reply"
+        entry_out: list[dict[str, Any]] = [{}]
 
-    def allow_chat(self, chat_id: int | str) -> list[Any]:
-        """Record a group chat ID as owner-invoked under lock."""
+        def _add(current: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+            live = self._prune_allowed_groups_map(current, current_ts)
+            prev = live.get(target) or {}
+            prev_ids = prev.get("invoked_message_ids")
+            invoked: list[int] = (
+                [
+                    int(mid)
+                    for mid in prev_ids
+                    if isinstance(mid, int) and not isinstance(mid, bool) and mid > 0
+                ]
+                if isinstance(prev_ids, list)
+                else []
+            )
+            last_mid = prev.get("last_message_id")
+            if isinstance(message_id, int) and not isinstance(message_id, bool) and message_id > 0:
+                if message_id not in invoked:
+                    invoked.append(message_id)
+                invoked = invoked[-50:]
+                last_mid = message_id
+            rec: dict[str, Any] = {
+                "granted_at": current_ts,
+                "expires_at": expires_at,
+                "scope": clean_scope,
+                "invoked_message_ids": invoked,
+                "last_message_id": last_mid,
+                "title": clean_title or str(prev.get("title") or ""),
+            }
+            live[target] = rec
+            entry_out[0] = dict(rec)
+            return live
+
+        self._update_allowed_groups(_add)
+        log_event(
+            _LOGGER,
+            logging.INFO,
+            "group_allowance_granted",
+            chat_id=target,
+            scope=clean_scope,
+            expires_at=round(expires_at, 1),
+        )
+        return entry_out[0]
+
+    def list_allowed_groups(self, now: float | None = None) -> dict[str, dict[str, Any]]:
+        """Return all active (non-expired) group allowances."""
+        current_ts = float(now) if now is not None else time.time()
+        return self._prune_allowed_groups_map(self._read_allowed_groups(), current_ts)
+
+    def revoke_chat(self, chat_id: int | str) -> bool:
+        """Revoke one group's outbound allowance immediately."""
         target = str(chat_id)
+        removed = [False]
 
-        def _add(current: list[Any]) -> list[Any]:
-            existing = [str(item) for item in current]
-            if target not in existing:
-                existing.append(target)
-            return existing
+        def _drop(current: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+            if target not in current:
+                return current
+            removed[0] = True
+            return {k: v for k, v in current.items() if k != target}
 
-        return self.update_list(self.paths.allowed_chats, _add)
+        self._update_allowed_groups(_drop)
+        if removed[0]:
+            log_event(_LOGGER, logging.INFO, "group_allowance_revoked", chat_id=target)
+        return removed[0]
+
+    def revoke_all_groups(self) -> int:
+        """Revoke all active group outbound allowances immediately."""
+        count = [0]
+
+        def _clear(current: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+            count[0] = len(current)
+            return {}
+
+        self._update_allowed_groups(_clear)
+        if count[0]:
+            log_event(_LOGGER, logging.INFO, "group_allowance_revoked", count=count[0])
+        return count[0]
 
     def read_offset(self) -> int:
         """Read the persisted getUpdates offset, returning 0 if missing or invalid."""
@@ -1720,6 +1913,11 @@ class StateStore:
             self.paths.photo_menu, self.config.timing.photo_menu_ttl_s, current_ts
         )
         self._prune_done_thinking(current_ts)
+        if self.paths.allowed_chats.exists():
+            with contextlib.suppress(OSError):
+                self._update_allowed_groups(
+                    lambda cur: self._prune_allowed_groups_map(cur, current_ts)
+                )
         self.prune_pending(current_ts)
         self._prune_old_files(
             self.paths.exports_dir, self.config.timing.export_retention_s, current_ts
