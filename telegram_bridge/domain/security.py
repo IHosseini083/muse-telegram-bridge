@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import fnmatch
 import os
 import re
-import urllib.parse
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 from typing import Any
 
-from telegram_bridge.config import BridgeConfig
+from telegram_bridge.config import BridgeConfig, validate_https_url
 from telegram_bridge.errors import SecurityError
 from telegram_bridge.logging_utils import (
     OUTBOUND_CONTENT_METHODS,
@@ -27,6 +28,7 @@ __all__ = [
     "SecretGuard",
     "sanitize_code_lang",
     "sanitize_temp_filename",
+    "validate_cli_path",
     "validate_https_url",
 ]
 
@@ -249,17 +251,132 @@ class SecretGuard:
         )
 
 
-def validate_https_url(url: str) -> str:
-    """Validate that a secure-link URL is strict HTTPS with a host and no control chars."""
-    candidate = (url or "").strip()
-    if not candidate or any(ord(ch) < 32 or ch.isspace() for ch in candidate):
-        raise SecurityError("url must be a valid https URL without whitespace")
-    parsed = urllib.parse.urlparse(candidate)
-    if parsed.scheme != "https" or not parsed.hostname:
-        raise SecurityError("url must be https with a valid hostname")
-    if parsed.username or parsed.password:
-        raise SecurityError("url must not embed credentials")
-    return candidate
+_SENSITIVE_DIR_PREFIXES: tuple[Path, ...] = (
+    Path("/etc"),
+    Path("/proc"),
+    Path("/sys"),
+    Path("/dev"),
+    Path("/var/run/secrets"),
+    Path("/root/.ssh"),
+    Path("/root/.gnupg"),
+    Path("/root/.aws"),
+    Path("/root/.kube"),
+)
+
+_SENSITIVE_HOME_DIRS: tuple[str, ...] = (
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    ".kube",
+    ".config/gcloud",
+)
+
+_SENSITIVE_NAME_PATTERNS: tuple[str, ...] = (
+    "config.local.json",
+    "local_config.json",
+    "local_config.toml",
+    "*.local.json",
+    "*.local.toml",
+    "*.local.yaml",
+    ".env",
+    ".env.*",
+    "*.pem",
+    "*.key",
+    "*.p12",
+    "*.pfx",
+    "*.jks",
+    "*.secret",
+    ".pii-denylist*",
+    "id_rsa",
+    "id_rsa.*",
+    "id_ed25519",
+    "id_ed25519.*",
+    "id_ecdsa",
+    "id_ecdsa.*",
+    "authorized_keys",
+    "known_hosts",
+    "credentials.json",
+    "credentials*.json",
+    ".netrc",
+    "shadow",
+    "gshadow",
+    "sudoers",
+)
+
+_SAFE_STATE_SUBDIRS: tuple[str, ...] = ("exports", "voice", "downloads")
+
+
+def _is_sensitive_basename(name: str) -> bool:
+    low = name.lower()
+    return any(fnmatch.fnmatch(low, pat) for pat in _SENSITIVE_NAME_PATTERNS)
+
+
+def _is_under_any(path: Path, roots: Sequence[Path]) -> bool:
+    return any(path.is_relative_to(root) for root in roots)
+
+
+def _sensitive_dirs() -> list[Path]:
+    dirs = [p.resolve(strict=False) for p in _SENSITIVE_DIR_PREFIXES]
+    home = Path.home()
+    for rel in _SENSITIVE_HOME_DIRS:
+        dirs.append((home / rel).resolve(strict=False))
+    return dirs
+
+
+def validate_cli_path(
+    raw_path: str | Path,
+    config: BridgeConfig,
+    *,
+    for_write: bool = False,
+    allow_outside_workspace: bool = False,
+    overwrite: bool = False,
+    cwd: Path | None = None,
+) -> Path:
+    """Fence CLI file reads/writes to allowed roots while blocking sensitive paths and symlinks."""
+    text = str(raw_path)
+    if not text or not text.strip() or "\x00" in text:
+        raise SecurityError("invalid CLI path: empty or contains NUL byte")
+
+    expanded = Path(os.path.expanduser(text))
+    base_dir = cwd if cwd is not None else Path.cwd()
+    candidate = expanded if expanded.is_absolute() else (base_dir / expanded)
+    if for_write and candidate.is_symlink():
+        raise SecurityError("refusing to write through a symlink target")
+
+    resolved = candidate.resolve(strict=False)
+    state_root = config.state_dir.expanduser().resolve(strict=False)
+    safe_state_dirs = [(state_root / name).resolve(strict=False) for name in _SAFE_STATE_SUBDIRS]
+
+    # Unconditional sensitive-path denylist (never bypassed by allow_outside_workspace).
+    if _is_sensitive_basename(expanded.name) or _is_sensitive_basename(resolved.name):
+        raise SecurityError(f"access to sensitive file denied: {resolved.name}")
+    sensitive_roots = _sensitive_dirs()
+    if _is_under_any(resolved, sensitive_roots):
+        raise SecurityError("access to sensitive system or credential directory denied")
+    if resolved.is_relative_to(state_root) and not _is_under_any(resolved, safe_state_dirs):
+        raise SecurityError("access to internal bridge state file denied")
+
+    if not allow_outside_workspace:
+        if config.allowed_cli_roots:
+            allowed_roots = [
+                *(
+                    Path(os.path.expanduser(str(r))).resolve(strict=False)
+                    for r in config.allowed_cli_roots
+                ),
+                *safe_state_dirs,
+            ]
+        else:
+            allowed_roots = [base_dir.resolve(strict=False), *safe_state_dirs]
+        if not _is_under_any(resolved, allowed_roots):
+            raise SecurityError(
+                "path is outside allowed workspace roots "
+                "(pass --allow-outside-workspace to override)"
+            )
+
+    if for_write and resolved.exists() and not overwrite:
+        raise SecurityError("refusing to overwrite existing file (pass --overwrite to allow)")
+
+    return resolved
 
 
 def sanitize_code_lang(lang: str | None) -> str:

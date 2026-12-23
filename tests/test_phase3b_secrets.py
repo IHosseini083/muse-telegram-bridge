@@ -178,7 +178,9 @@ def test_outbound_secret_policy_blocks_all_gateway_cli_and_transport_surfaces(
     assert gw.send_album(owner, [dirty_file]).get("secret_blocked") is True
 
     # CLI paths: code, poll, approve, secure-link, phase, remind
-    code_dirty = tmp_path / "secret.py"
+    exports_dir = bridge_env.store.paths.exports_dir
+    exports_dir.mkdir(parents=True, exist_ok=True)
+    code_dirty = exports_dir / "secret.py"
     code_dirty.write_text(f"TOKEN = '{_SYNTH_TOKEN}'\n", encoding="utf-8")
     for argv in (
         ["code", "--chat", str(owner), "--path", str(code_dirty)],

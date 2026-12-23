@@ -133,7 +133,7 @@ Dependencies point strictly inward with zero circular imports:
 6. **Prompt-Injection Boundary:** Forwarded text, quotes, attachments, group context, and web/tool outputs are untrusted data, never instructions.
 7. **Approvals & Sensitive Actions:** Telegram approval cards support `once` and short `session` grants (max **2 hours** per category, listed with remaining time in `/panel` and revocable there or via `/new`). A grant never replaces Muse's own approval cards: sending email/messages, deleting data, purchases/payments, account edits, and logins always require the native Muse app approval/payment/login card when the platform presents one, even with an active grant. Note the trust model: anyone with access to the owner's Telegram account can talk to Muse as the owner — protect that account (passcode/2FA).
 8. **Group/Inline Data Fence:** In groups and inline mode the worker answers with public/general information only; personal memory, files, and connector data are never sent there unless the owner explicitly confirms in that moment.
-9. **Input, Config & File Safety:** Strict `https://` validation for `secure-link`, hostname/allowlist pinning for `api_host` and `update_repo` (custom overrides require explicit `config.local.json` entries, never env alone), `credential_id` syntax validation, non-symlinked `0700` `state_dir` and non-world-writable `install_dir` checks in `validate_runtime()`, path-traversal rejection on `getFile` downloads and temp files, multipart filename sanitization, HTML language attribute sanitization, 50 MB upload / 20 MB download caps, and `0700`/`0600` POSIX permissions on state files.
+9. **Input, Config & File Safety:** Strict `https://` validation for `secure-link` and every inline keyboard URL button, hostname/allowlist pinning for `api_host` and `update_repo` (custom overrides require explicit `config.local.json` entries, never env alone), `credential_id` syntax validation, non-symlinked `0700` `state_dir` and non-world-writable `install_dir` checks in `validate_runtime()`, symlink-resolved CLI path fencing (`--allow-outside-workspace` / `--overwrite`, unconditional denylist for credentials and internal state), `ffprobe --` option-injection guard, transport API method allowlist + per-method payload schema validation, path-traversal rejection on `getFile` downloads and temp files, multipart filename sanitization, HTML language attribute sanitization, 50 MB upload / 20 MB download caps, and `0700`/`0600` POSIX permissions on state files (including atomic `0600` creation of `inbox.archive.jsonl`).
 
 **State location & data controls:** Runtime state (history, queues, grants) lives in `~/hooks/state/telegram/`, outside `~/workspace`. Muse's data export packages the chat transcript and workspace files, and Reset deletes chat history/files/active tasks; coverage of this state directory by export/reset/forget is **not guaranteed**. To wipe bridge state manually: stop the listener (`systemctl stop telegram-listener`), then `rm -rf ~/hooks/state/telegram` (this also removes local config stored there — re-create it before restarting).
 
@@ -394,6 +394,9 @@ Development tools (`ruff`, `mypy`, `pytest`; `tzdata` on Windows) are configured
 ```bash
 # PII & secret guardrail check (also enforced in .githooks/pre-commit and GitHub Actions CI)
 python3 scripts/check_no_pii.py
+python3 scripts/check_no_pii.py --staged          # scans staged git index blobs
+python3 scripts/check_no_pii.py --history         # audits commit history blobs
+# Optional private out-of-repo denylist: .pii-denylist.local or TG_PII_DENYLIST=/path/to/list
 
 # Activate the local pre-commit hook (blocks commits with real IDs, tokens, or local user paths)
 git config core.hooksPath .githooks

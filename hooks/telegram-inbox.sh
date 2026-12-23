@@ -42,6 +42,7 @@ has_pending_inbox || silent "no new messages"
 # manifest, FIFO orphan recovery, per-line corruption quarantine, idempotency dedupe).
 # Pass --drain-lock-held because this process already holds drain.lock on FD 9.
 drained_json="$(TG_STATE="$STATE" "$PYTHON_BIN" "$BIN/tg.py" drain-inbox --drain-lock-held --touch-muse-heartbeat 2>/dev/null)" || silent "drain failed"
+[ -f "$STATE/inbox.archive.jsonl" ] && chmod 600 "$STATE/inbox.archive.jsonl" 2>/dev/null || true
 
 status="$(printf '%s' "$drained_json" | jq -r '.status // "error"' 2>/dev/null || printf 'error')"
 case "$status" in

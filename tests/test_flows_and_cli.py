@@ -354,7 +354,9 @@ def test_cli_dispatch_core_commands(bridge_env: BridgeEnv, tmp_path: Path) -> No
     assert good_sl["ok"] is True
 
     # code sanitizes lang attribute
-    code_file = tmp_path / "demo.py"
+    exports_dir = bridge_env.store.paths.exports_dir
+    exports_dir.mkdir(parents=True, exist_ok=True)
+    code_file = exports_dir / "demo.py"
     code_file.write_text("print('hi')\n", encoding="utf-8")
     bridge_env.transport.clear()
     code_res = dispatch_cli(
