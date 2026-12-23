@@ -46,7 +46,38 @@ from telegram_bridge.transport.protocol import ApiResponse, TelegramTransport
 
 _LOGGER = get_logger("telegram_bridge.commands")
 
-__all__ = ["CommandHandler", "message_to_item", "normalize_persian"]
+__all__ = ["PRIVATE_ONLY_COMMANDS", "CommandHandler", "message_to_item", "normalize_persian"]
+
+PRIVATE_ONLY_COMMANDS: frozenset[str] = frozenset(
+    {
+        "/history",
+        "/export",
+        "/find",
+        "/saved",
+        "/bookmark",
+        "/save",
+        "/prompts",
+        "/files",
+        "/panel",
+        "/diag",
+        "/doctor",
+        "/settings",
+        "/heartbeat",
+        "/awake",
+        "/update",
+        "/language",
+        "/timezone",
+        "/verbose",
+        "/voice",
+        "/test",
+        "/later",
+        "/remind",
+        "/reminders",
+        "/topic",
+        "/new",
+        "/undo",
+    }
+)
 
 
 class CommandHandler:
@@ -128,6 +159,13 @@ class CommandHandler:
 
     def _lang(self) -> str:
         return self.language.resolve()
+
+    def _is_private_owner_chat(self, chat_id: int | str, chat_type: str | None) -> bool:
+        if not self.config.is_owner_configured:
+            return False
+        if chat_type not in (None, "", "private"):
+            return False
+        return not isinstance(chat_id, bool) and str(chat_id) == str(self.config.owner_id)
 
     def send_local(
         self,
@@ -219,6 +257,7 @@ class CommandHandler:
         """Dispatch a slash command through the registry."""
         chat = _as_map(message.get("chat"))
         chat_id = chat.get("id", self.config.owner_id)
+        chat_type = chat.get("type")
         parts = text.split(None, 1)
         cmd = parts[0].split("@")[0].lower()
         args = parts[1] if len(parts) > 1 else ""
@@ -228,6 +267,24 @@ class CommandHandler:
         with correlation_scope(chat_id, msg_id):
             spec = self.registry.get(cmd)
             if spec is not None:
+                if cmd in PRIVATE_ONLY_COMMANDS and not self._is_private_owner_chat(
+                    chat_id, str(chat_type) if chat_type is not None else None
+                ):
+                    log_event(
+                        _LOGGER,
+                        logging.WARNING,
+                        "private_surface_blocked",
+                        surface="command",
+                        command=cmd,
+                        chat_id=chat_id,
+                        chat_type=str(chat_type or ""),
+                    )
+                    self.send_local(
+                        chat_id,
+                        t("security.private_only", lang),
+                        reply_to=msg_id,
+                    )
+                    return []
                 log_event(_LOGGER, logging.INFO, "command_handled", command=cmd, group=spec.group)
                 try:
                     return spec.handler(message, chat_id, args, lang)

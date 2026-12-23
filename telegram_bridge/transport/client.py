@@ -32,6 +32,7 @@ from telegram_bridge.config import (
     DEFAULT_CONNECTOR_BIN_DIR,
     SEND_METHODS,
     BridgeConfig,
+    validate_api_host,
 )
 from telegram_bridge.errors import (
     ERROR_POLICIES,
@@ -154,6 +155,18 @@ def validate_telegram_file_path(file_path: str) -> str:
     return "/".join(parts)
 
 
+def _extract_reply_to_message_id(payload: Mapping[str, Any]) -> int | None:
+    reply_params = payload.get("reply_parameters")
+    if isinstance(reply_params, Mapping):
+        mid = reply_params.get("message_id")
+        if isinstance(mid, int) and not isinstance(mid, bool) and mid > 0:
+            return mid
+    mid = payload.get("reply_to_message_id")
+    if isinstance(mid, int) and not isinstance(mid, bool) and mid > 0:
+        return mid
+    return None
+
+
 class TelegramClient:
     """Production Telegram Bot API transport with firewall, retries, circuit breaker, and logs."""
 
@@ -177,9 +190,10 @@ class TelegramClient:
 
     def _build_url(self, method_or_path: str, *, is_file: bool = False) -> str:
         # CRITICAL: Surrogate MUST be interpolated unescaped (encoding ':' causes 404).
+        host = validate_api_host(self.config.api_host, self.config.allowed_api_hosts)
         surrogate = self.credentials.get_surrogate(self.config.credential_id)
         prefix = "file/" if is_file else ""
-        return f"https://{self.config.api_host}/{prefix}bot{surrogate}/{method_or_path}"
+        return f"https://{host}/{prefix}bot{surrogate}/{method_or_path}"
 
     def _make_https_request(
         self,
@@ -198,7 +212,18 @@ class TelegramClient:
             method=method,
         )
 
-    def _check_chat_guard(self, payload: Mapping[str, Any]) -> ApiResponse | None:
+    def _is_owner_only_ephemeral(self, payload: Mapping[str, Any]) -> bool:
+        ephem = payload.get("ephemeral_message_parameters")
+        if not isinstance(ephem, Mapping):
+            return False
+        recv = ephem.get("receiver_user_id")
+        return (
+            self.config.is_owner_configured
+            and not isinstance(recv, bool)
+            and str(recv) == str(self.config.owner_id)
+        )
+
+    def _check_chat_guard(self, method: str, payload: Mapping[str, Any]) -> ApiResponse | None:
         for key in ("chat_id", "from_chat_id"):
             if key in payload and not self.store.is_chat_allowed(payload[key]):
                 return {
@@ -206,6 +231,29 @@ class TelegramClient:
                     "error_class": ErrorClass.FORBIDDEN.value,
                     "description": f"{key} not allowed (owner-only bridge)",
                 }
+        if method in SEND_METHODS and "chat_id" in payload:
+            target = payload["chat_id"]
+            is_owner = (
+                self.config.is_owner_configured
+                and not isinstance(target, bool)
+                and str(target) == str(self.config.owner_id)
+            )
+            if not is_owner and not self._is_owner_only_ephemeral(payload):
+                reply_to = _extract_reply_to_message_id(payload)
+                if not self.store.is_group_reply_allowed(target, reply_to):
+                    log_event(
+                        _LOGGER,
+                        logging.WARNING,
+                        "group_reply_unbound",
+                        method=method,
+                        chat_id=target,
+                        reply_to=reply_to,
+                    )
+                    return {
+                        "ok": False,
+                        "error_class": ErrorClass.FORBIDDEN.value,
+                        "description": "group reply must bind to an active owner invocation",
+                    }
         return None
 
     def _record_error_outcome(self, method: str, res: ApiResponse) -> ApiResponse:
@@ -390,7 +438,7 @@ class TelegramClient:
         no_log: bool = False,
     ) -> ApiResponse:
         body: dict[str, Any] = dict(payload or {})
-        guard_error = self._check_chat_guard(body)
+        guard_error = self._check_chat_guard(method, body)
         if guard_error is not None:
             return guard_error
 
@@ -435,12 +483,9 @@ class TelegramClient:
         *,
         no_log: bool = False,
     ) -> ApiResponse:
-        if not self.store.is_chat_allowed(chat_id):
-            return {
-                "ok": False,
-                "error_class": ErrorClass.FORBIDDEN.value,
-                "description": "chat_id not allowed (owner-only bridge)",
-            }
+        guard_error = self._check_chat_guard(method, {**(fields or {}), "chat_id": chat_id})
+        if guard_error is not None:
+            return guard_error
         try:
             self._validate_upload_size(file_path)
             raw_bytes = file_path.read_bytes()
@@ -518,12 +563,11 @@ class TelegramClient:
         *,
         no_log: bool = False,
     ) -> ApiResponse:
-        if not self.store.is_chat_allowed(chat_id):
-            return {
-                "ok": False,
-                "error_class": ErrorClass.FORBIDDEN.value,
-                "description": "chat_id not allowed (owner-only bridge)",
-            }
+        guard_error = self._check_chat_guard(
+            "sendMediaGroup", {**(extra_fields or {}), "chat_id": chat_id}
+        )
+        if guard_error is not None:
+            return guard_error
         if not file_paths:
             return {
                 "ok": False,
