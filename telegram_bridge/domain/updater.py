@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
+import ast
+import base64
 import contextlib
+import hashlib
+import hmac
 import json
 import logging
 import os
 import re
+import secrets
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -26,11 +32,17 @@ from typing import Any, Literal, Protocol
 
 from telegram_bridge import __version__
 from telegram_bridge.config import (
+    PINNED_UPDATE_SIGNER,
+    PINNED_UPDATE_WORKFLOW_PREFIX,
     UPDATE_HEALTH_CHECK_TIMEOUT_S,
+    UPDATE_MAX_FILE_BYTES,
+    UPDATE_MAX_FILES,
+    UPDATE_MAX_UNCOMPRESSED_BYTES,
     UPDATE_TARBALL_MAX_BYTES,
     BridgeConfig,
     normalize_bool_setting,
     normalize_update_check_interval_hours,
+    validate_update_repo,
 )
 from telegram_bridge.logging_utils import get_logger, log_event, scrub_secrets
 from telegram_bridge.state.locking import file_lock
@@ -63,6 +75,9 @@ EXCLUDED_SWAP_NAMES: frozenset[str] = frozenset(
         "config.local.json",
         ".env",
         ".env.local",
+        ".ssh",
+        ".gnupg",
+        ".aws",
         "state",
         "logs",
     }
@@ -70,10 +85,45 @@ EXCLUDED_SWAP_NAMES: frozenset[str] = frozenset(
 
 _SEMVER_RE = re.compile(r"^[vV]?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$")
 _INIT_VERSION_RE = re.compile(r'^\s*__version__\s*(?::\s*[^=]+)?=\s*["\']([^"\']+)["\']', re.M)
-_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_CHECKSUM_LINE_RE = re.compile(r"^([0-9a-fA-F]{64})\s+\*?(\S+)\s*$")
 
 VersionChangeKind = Literal["none", "patch", "minor", "major", "downgrade", "invalid"]
-VerifyMode = Literal["pytest", "compile_import", "failed"]
+VerifyMode = Literal["pytest", "compile_import", "sandbox_import", "failed"]
+
+
+def _is_full_commit_sha(sha: str) -> bool:
+    return bool(_COMMIT_SHA_RE.match((sha or "").strip().lower()))
+
+
+def _is_sha256_hex(digest: str) -> bool:
+    return bool(_SHA256_RE.match((digest or "").strip().lower()))
+
+
+def _is_excluded_name(name: str) -> bool:
+    if name in EXCLUDED_SWAP_NAMES:
+        return True
+    low = name.lower()
+    if low.startswith(".env."):
+        return True
+    if low.endswith((".local.json", ".pem", ".key")):
+        return True
+    return low.endswith(".json") and any(tok in low for tok in ("secret", "credentials", "token"))
+
+
+def _is_trusted_signer(
+    signer: str,
+    *,
+    pinned_signer: str = PINNED_UPDATE_SIGNER,
+    pinned_workflow_prefix: str = PINNED_UPDATE_WORKFLOW_PREFIX,
+) -> bool:
+    clean = (signer or "").strip()
+    if not clean:
+        return False
+    if pinned_signer and clean == pinned_signer:
+        return True
+    return bool(pinned_workflow_prefix and clean.startswith(pinned_workflow_prefix))
 
 
 @dataclass(frozen=True, slots=True, order=True)
@@ -133,6 +183,11 @@ class ReleaseInfo:
     changelog: str
     tarball_url: str
     published_at: str = ""
+    sha256_digest: str = ""
+    signed: bool = False
+    signer: str = ""
+    attestation_kind: str = "unsigned"
+    signature_error: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -142,6 +197,9 @@ class DownloadedRelease:
     release: ReleaseInfo
     staged_dir: Path
     verified_commit_sha: str
+    computed_sha256: str = ""
+    verified_signer: str = ""
+    verification_note: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -177,6 +235,13 @@ class UpdateCheckResult:
     major_gate: bool = False
     changelog: str = ""
     error: str = ""
+    commit_sha: str = ""
+    sha256_digest: str = ""
+    signer: str = ""
+    signed: bool = False
+    attestation_kind: str = ""
+    signature_error: str = ""
+    confirm_token: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -192,6 +257,9 @@ class UpdateApplyResult:
     backup_path: str = ""
     error: str = ""
     rolled_back: bool = False
+    commit_sha: str = ""
+    sha256_digest: str = ""
+    signer: str = ""
 
 
 class ReleaseProvider(Protocol):
@@ -224,6 +292,20 @@ def _validate_github_https_url(url: str) -> str:
     return url
 
 
+def _require_sha_tarball_url(url: str, commit_sha: str) -> str:
+    clean_sha = (commit_sha or "").strip().lower()
+    if not _is_full_commit_sha(clean_sha):
+        raise ValueError("release commit SHA must be a full 40-hex lowercase digest")
+    _validate_github_https_url(url)
+    parsed = urllib.parse.urlparse(url)
+    if (parsed.hostname or "").lower() != "api.github.com":
+        raise ValueError("immutable tarball download must use api.github.com")
+    expected_suffix = f"/tarball/{clean_sha}"
+    if not parsed.path.lower().endswith(expected_suffix):
+        raise ValueError("tarball URL is not pinned to the immutable commit SHA")
+    return url
+
+
 class _AllowlistedGitHubRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Permit HTTPS redirects strictly to allowlisted public GitHub release hosts.
 
@@ -245,54 +327,157 @@ class _AllowlistedGitHubRedirectHandler(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, resolved)
 
 
-def _safe_extract_tarball(archive_path: Path, dest_dir: Path) -> Path:
-    """Safely extract a GitHub release tarball rejecting traversal and special files."""
-    dest_root = dest_dir.resolve()
-    with tarfile.open(archive_path, mode="r:gz") as tar:
-        members = tar.getmembers()
-        if not members:
-            raise ValueError("empty release archive")
-        for member in members:
-            name = member.name
-            if not name or name.startswith("/") or name.startswith("\\"):
-                raise ValueError(f"unsafe archive entry path: {name}")
-            norm_parts = Path(name).parts
-            if ".." in norm_parts:
-                raise ValueError(f"path traversal in archive entry: {name}")
-            if member.issym() or member.islnk() or member.isdev():
-                raise ValueError(f"unsupported special entry in archive: {name}")
-            target = (dest_root / name).resolve()
-            if target != dest_root and dest_root not in target.parents:
-                raise ValueError(f"archive entry escapes destination: {name}")
-        tar.extractall(path=dest_root, members=members)  # noqa: S202
+def _assert_within_root(path: Path, root: Path) -> Path:
+    """Reject symlinks and paths resolving outside `root`."""
+    if path.is_symlink():
+        raise ValueError(f"refusing symlink path: {path}")
+    root_res = root.resolve()
+    target_res = path.resolve()
+    if target_res != root_res and root_res not in target_res.parents:
+        raise ValueError(f"path escapes root {root_res}: {target_res}")
+    return target_res
 
-    # Locate the extracted top-level directory containing pyproject.toml.
-    if (dest_root / "pyproject.toml").is_file():
-        return dest_root
-    subdirs = [p for p in dest_root.iterdir() if p.is_dir() and (p / "pyproject.toml").is_file()]
-    if len(subdirs) == 1:
-        return subdirs[0]
-    raise ValueError("release archive missing unique root directory with pyproject.toml")
+
+def _safe_rmtree_within(target: Path, root: Path) -> None:
+    """Delete a non-symlink directory strictly inside `root` without following symlinks."""
+    if target.is_symlink():
+        raise ValueError(f"refusing to remove symlink directory: {target}")
+    if not target.exists():
+        return
+    root_res = root.resolve()
+    target_res = target.resolve()
+    if target_res == root_res or root_res not in target_res.parents:
+        raise ValueError(f"refusing to remove path outside {root_res}: {target_res}")
+    for cur_root, dirs, files in os.walk(target_res, topdown=False, followlinks=False):
+        cur_path = Path(cur_root)
+        for fname in files:
+            fpath = cur_path / fname
+            fpath.unlink(missing_ok=True)
+        for dname in dirs:
+            dpath = cur_path / dname
+            if dpath.is_symlink():
+                dpath.unlink(missing_ok=True)
+            else:
+                dpath.rmdir()
+    target_res.rmdir()
+
+
+def _safe_extract_tarball(
+    archive_path: Path,
+    dest_dir: Path,
+    *,
+    max_uncompressed_bytes: int = UPDATE_MAX_UNCOMPRESSED_BYTES,
+    max_file_bytes: int = UPDATE_MAX_FILE_BYTES,
+    max_files: int = UPDATE_MAX_FILES,
+) -> Path:
+    """Safely extract a release tarball with quotas, mode sanitization, and cleanup."""
+    if dest_dir.is_symlink():
+        raise ValueError("extraction destination must not be a symlink")
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest_root = dest_dir.resolve()
+    try:
+        with tarfile.open(archive_path, mode="r:gz") as tar:
+            members = tar.getmembers()
+            if not members:
+                raise ValueError("empty release archive")
+            if len(members) > max_files:
+                raise ValueError(f"release archive exceeds file count limit ({max_files})")
+            total_declared = 0
+            for member in members:
+                name = member.name
+                if not name or "\x00" in name or name.startswith("/") or name.startswith("\\"):
+                    raise ValueError(f"unsafe archive entry path: {name}")
+                norm_parts = name.replace("\\", "/").split("/")
+                if ".." in norm_parts or ".." in Path(name).parts:
+                    raise ValueError(f"path traversal in archive entry: {name}")
+                if member.issym() or member.islnk() or member.isdev() or member.isfifo():
+                    raise ValueError(f"unsupported special entry in archive: {name}")
+                if not (member.isreg() or member.isdir()):
+                    raise ValueError(f"unsupported entry type in archive: {name}")
+                if (member.mode & 0o7002) != 0:
+                    raise ValueError(
+                        f"unsafe permission bits ({oct(member.mode)}) in archive entry: {name}"
+                    )
+                if member.isreg():
+                    if member.size < 0 or member.size > max_file_bytes:
+                        raise ValueError(f"archive file exceeds size limit: {name}")
+                    total_declared += member.size
+                    if total_declared > max_uncompressed_bytes:
+                        raise ValueError("release archive exceeds uncompressed size quota")
+                target = (dest_root / name).resolve()
+                if target != dest_root and dest_root not in target.parents:
+                    raise ValueError(f"archive entry escapes destination: {name}")
+            tar.extractall(path=dest_root, members=members, filter="data")
+
+        actual_total = 0
+        for cur_root, dirs, files in os.walk(dest_root, followlinks=False):
+            cur_path = Path(cur_root)
+            for dname in dirs:
+                if (cur_path / dname).is_symlink():
+                    raise ValueError(f"symlink appeared after extraction: {dname}")
+            for fname in files:
+                fpath = cur_path / fname
+                if fpath.is_symlink():
+                    raise ValueError(f"symlink appeared after extraction: {fname}")
+                fsize = fpath.lstat().st_size
+                if fsize > max_file_bytes:
+                    raise ValueError(f"extracted file exceeds size limit: {fname}")
+                actual_total += fsize
+                if actual_total > max_uncompressed_bytes:
+                    raise ValueError("extracted release exceeds uncompressed size quota")
+
+        if (dest_root / "pyproject.toml").is_file():
+            return dest_root
+        subdirs = [
+            p
+            for p in dest_root.iterdir()
+            if not p.is_symlink() and p.is_dir() and (p / "pyproject.toml").is_file()
+        ]
+        if len(subdirs) == 1:
+            return subdirs[0]
+        raise ValueError("release archive missing unique root directory with pyproject.toml")
+    except Exception:
+        with contextlib.suppress(OSError, ValueError):
+            _safe_rmtree_within(dest_root, dest_root.parent)
+        raise
+
+
+def _parse_checksum_manifest(text: str, preferred_names: tuple[str, ...]) -> str:
+    entries: list[tuple[str, str]] = []
+    for line in text.splitlines():
+        match = _CHECKSUM_LINE_RE.match(line.strip())
+        if match:
+            entries.append((match.group(1).lower(), Path(match.group(2)).name.lower()))
+    pref_low = {name.lower() for name in preferred_names}
+    for digest, fname in entries:
+        if fname in pref_low:
+            return digest
+    if len(entries) == 1:
+        return entries[0][0]
+    return ""
 
 
 class GitHubReleaseProvider:
-    """Stdlib HTTPS GitHub Releases/Tags provider with allowlisted hosts and size cap."""
+    """Stdlib HTTPS GitHub Releases/Tags provider with SHA pinning and signature checks."""
 
     def __init__(
         self,
         *,
         timeout_s: float = 30.0,
         max_tarball_bytes: int = UPDATE_TARBALL_MAX_BYTES,
+        allow_custom_repo: bool = False,
+        pinned_signer: str = PINNED_UPDATE_SIGNER,
+        pinned_workflow_prefix: str = PINNED_UPDATE_WORKFLOW_PREFIX,
     ) -> None:
         self._timeout_s = max(5.0, float(timeout_s))
         self._max_tarball_bytes = max(1024, int(max_tarball_bytes))
+        self._allow_custom_repo = bool(allow_custom_repo)
+        self._pinned_signer = pinned_signer.strip()
+        self._pinned_workflow_prefix = pinned_workflow_prefix.strip()
         self._opener = urllib.request.build_opener(_AllowlistedGitHubRedirectHandler())
 
     def _validate_repo(self, repo: str) -> str:
-        clean = repo.strip()
-        if not _REPO_RE.match(clean):
-            raise ValueError(f"invalid GitHub repository slug: {clean}")
-        return clean
+        return validate_update_repo(repo, allow_custom=self._allow_custom_repo)
 
     def _get_json(self, url: str) -> Any:
         _validate_github_https_url(url)
@@ -307,36 +492,206 @@ class GitHubReleaseProvider:
             raw = resp.read(2 * 1024 * 1024)
         return json.loads(raw.decode("utf-8"))
 
-    def _resolve_tag_commit_sha(self, repo: str, tag: str) -> str:
+    def _get_text_bounded(self, url: str, max_bytes: int = 128 * 1024) -> str:
+        _validate_github_https_url(url)
+        req = urllib.request.Request(  # noqa: S310
+            url,
+            headers={"User-Agent": f"muse-telegram-bridge/{__version__}"},
+        )
+        with self._opener.open(req, timeout=self._timeout_s) as resp:
+            raw = resp.read(max_bytes)
+        if isinstance(raw, bytes):
+            return raw.decode("utf-8", errors="replace")
+        return str(raw)
+
+    def _resolve_tag_and_signature(self, repo: str, tag: str) -> tuple[str, bool, str, str, str]:
+        """Resolve `(commit_sha, signed, signer, attestation_kind, signature_error)`."""
         quoted = urllib.parse.quote(tag, safe="")
         ref_url = f"https://api.github.com/repos/{repo}/git/ref/tags/{quoted}"
         ref_data = self._get_json(ref_url)
         obj = ref_data.get("object") if isinstance(ref_data, dict) else None
         if not isinstance(obj, dict):
             raise ValueError(f"could not resolve tag ref for {tag}")
-        sha = str(obj.get("sha") or "")
+        sha = str(obj.get("sha") or "").strip().lower()
         obj_type = str(obj.get("type") or "")
+        tag_verified = False
         if obj_type == "tag" and sha:
             tag_obj = self._get_json(f"https://api.github.com/repos/{repo}/git/tags/{sha}")
-            inner = tag_obj.get("object") if isinstance(tag_obj, dict) else None
-            if isinstance(inner, dict) and inner.get("sha"):
-                sha = str(inner["sha"])
-        if not sha:
-            raise ValueError(f"empty commit sha for tag {tag}")
-        return sha
+            if isinstance(tag_obj, dict):
+                ver_obj = tag_obj.get("verification")
+                if isinstance(ver_obj, dict) and ver_obj.get("verified") is True:
+                    tag_verified = True
+                inner = tag_obj.get("object")
+                if isinstance(inner, dict) and inner.get("sha"):
+                    sha = str(inner["sha"]).strip().lower()
+        if not _is_full_commit_sha(sha):
+            raise ValueError(f"invalid commit sha for tag {tag}")
 
-    def _release_from_tag(self, repo: str, tag: str, *, changelog: str = "") -> ReleaseInfo:
+        signed = False
+        signer = ""
+        att_kind = "unsigned"
+        sig_err = "tag/commit signature not verified"
+        with contextlib.suppress(Exception):
+            commit_obj = self._get_json(f"https://api.github.com/repos/{repo}/commits/{sha}")
+            if isinstance(commit_obj, dict):
+                commit_meta = commit_obj.get("commit")
+                ver = commit_meta.get("verification") if isinstance(commit_meta, dict) else None
+                author = commit_obj.get("author")
+                committer = commit_obj.get("committer")
+                author_login = str(author.get("login") or "") if isinstance(author, dict) else ""
+                committer_login = (
+                    str(committer.get("login") or "") if isinstance(committer, dict) else ""
+                )
+                commit_verified = isinstance(ver, dict) and ver.get("verified") is True
+                if commit_verified:
+                    if _is_trusted_signer(
+                        committer_login,
+                        pinned_signer=self._pinned_signer,
+                        pinned_workflow_prefix=self._pinned_workflow_prefix,
+                    ):
+                        signed = True
+                        signer = committer_login
+                        att_kind = "verified_tag"
+                        sig_err = ""
+                    else:
+                        sig_err = f"signer '{committer_login or 'unknown'}' is not pinned"
+                elif tag_verified:
+                    if _is_trusted_signer(
+                        committer_login,
+                        pinned_signer=self._pinned_signer,
+                        pinned_workflow_prefix=self._pinned_workflow_prefix,
+                    ) and (not author_login or author_login == committer_login):
+                        signed = True
+                        signer = committer_login
+                        att_kind = "verified_tag"
+                        sig_err = ""
+                    else:
+                        sig_err = f"signer '{committer_login or 'unknown'}' is not pinned"
+        return sha, signed, signer, att_kind, sig_err
+
+    def _extract_release_digest(self, data: dict[str, Any], tag: str) -> str:
+        assets = data.get("assets")
+        if not isinstance(assets, list):
+            return ""
+        checksum_names = {"sha256sums", "sha256sums.txt", f"{tag.lower()}.sha256"}
+        for asset in assets:
+            if not isinstance(asset, dict):
+                continue
+            aname = str(asset.get("name") or "").strip().lower()
+            dl_url = str(asset.get("browser_download_url") or "").strip()
+            if not dl_url or (aname not in checksum_names and not aname.endswith(".sha256")):
+                continue
+            with contextlib.suppress(Exception):
+                body = self._get_text_bounded(dl_url)
+                digest = _parse_checksum_manifest(
+                    body, (f"{tag}.tar.gz", "release.tar.gz", "source.tar.gz")
+                )
+                if _is_sha256_hex(digest):
+                    return digest
+        return ""
+
+    def _check_github_attestation(self, repo: str, digest: str) -> tuple[bool, str]:
+        if not _is_sha256_hex(digest):
+            return False, ""
+        want_digest = digest.strip().lower()
+        url = f"https://api.github.com/repos/{repo}/attestations/sha256:{want_digest}"
+        try:
+            payload = self._get_json(url)
+        except Exception:
+            return False, ""
+        if not isinstance(payload, dict):
+            return False, ""
+        attestations = payload.get("attestations")
+        if not isinstance(attestations, list):
+            return False, ""
+        for item in attestations:
+            if not isinstance(item, dict):
+                continue
+            bundle = item.get("bundle")
+            if not isinstance(bundle, dict):
+                continue
+            ver_mat = bundle.get("verificationMaterial")
+            envelope = bundle.get("dsseEnvelope")
+            if not isinstance(ver_mat, dict) or not ver_mat or not isinstance(envelope, dict):
+                continue
+            sigs = envelope.get("signatures")
+            b64_payload = envelope.get("payload")
+            if not isinstance(sigs, list) or not sigs or not isinstance(b64_payload, str):
+                continue
+            try:
+                stmt_raw = base64.b64decode(b64_payload, validate=True).decode("utf-8")
+                stmt = json.loads(stmt_raw)
+            except (ValueError, UnicodeDecodeError, json.JSONDecodeError):
+                continue
+            if not isinstance(stmt, dict):
+                continue
+            subjects = stmt.get("subject")
+            if not isinstance(subjects, list):
+                continue
+            digest_matched = False
+            for subj in subjects:
+                if not isinstance(subj, dict):
+                    continue
+                subj_digest = subj.get("digest")
+                if not isinstance(subj_digest, dict):
+                    continue
+                sha_val = str(subj_digest.get("sha256") or "").strip().lower()
+                if _is_sha256_hex(sha_val) and hmac.compare_digest(sha_val, want_digest):
+                    digest_matched = True
+                    break
+            if not digest_matched:
+                continue
+            workflow_uri = _extract_slsa_workflow_uri(stmt.get("predicate"))
+            if (
+                workflow_uri
+                and self._pinned_workflow_prefix
+                and workflow_uri.startswith(self._pinned_workflow_prefix)
+            ):
+                return True, workflow_uri
+        return False, ""
+
+    def _build_release_info(
+        self,
+        repo: str,
+        tag: str,
+        *,
+        changelog: str = "",
+        published_at: str = "",
+        release_data: dict[str, Any] | None = None,
+    ) -> ReleaseInfo:
         ver = parse_semver(tag)
         if ver is None:
             raise ValueError(f"tag is not valid SemVer: {tag}")
-        sha = self._resolve_tag_commit_sha(repo, tag)
-        quoted = urllib.parse.quote(tag, safe="")
+        sha, signed, signer, att_kind, sig_err = self._resolve_tag_and_signature(repo, tag)
+        digest = (
+            self._extract_release_digest(release_data, tag)
+            if isinstance(release_data, dict)
+            else ""
+        )
+        if digest and not signed:
+            att_ok, att_signer = self._check_github_attestation(repo, digest)
+            if att_ok:
+                signed = True
+                signer = att_signer
+                att_kind = "github_attestation"
+                sig_err = ""
+        if signed and not _is_sha256_hex(digest):
+            signed = False
+            sig_err = "missing SHA-256 checksum manifest asset"
+        tarball_url = f"https://api.github.com/repos/{repo}/tarball/{sha}"
+        _require_sha_tarball_url(tarball_url, sha)
         return ReleaseInfo(
             tag=tag,
             version=str(ver),
             commit_sha=sha,
             changelog=changelog.strip()[:2000],
-            tarball_url=f"https://api.github.com/repos/{repo}/tarball/{quoted}",
+            tarball_url=tarball_url,
+            published_at=published_at,
+            sha256_digest=digest,
+            signed=signed,
+            signer=signer,
+            attestation_kind=att_kind,
+            signature_error=sig_err,
         )
 
     def fetch_latest_release(self, repo: str) -> ReleaseInfo:
@@ -360,30 +715,19 @@ class GitHubReleaseProvider:
                     best = (parsed, name)
             if best is None:
                 raise ValueError("no valid SemVer tags found") from exc
-            return self._release_from_tag(clean_repo, best[1])
+            return self._build_release_info(clean_repo, best[1])
 
         if not isinstance(data, dict):
             raise ValueError("unexpected release payload")
         tag = str(data.get("tag_name") or "").strip()
         if not tag:
             raise ValueError("release missing tag_name")
-        body = str(data.get("body") or "").strip()[:2000]
-        published = str(data.get("published_at") or "")
-        sha = self._resolve_tag_commit_sha(clean_repo, tag)
-        ver = parse_semver(tag)
-        if ver is None:
-            raise ValueError(f"release tag is not valid SemVer: {tag}")
-        quoted = urllib.parse.quote(tag, safe="")
-        fallback_tar = f"https://api.github.com/repos/{clean_repo}/tarball/{quoted}"
-        tar_url = str(data.get("tarball_url") or fallback_tar)
-        _validate_github_https_url(tar_url)
-        return ReleaseInfo(
-            tag=tag,
-            version=str(ver),
-            commit_sha=sha,
-            changelog=body,
-            tarball_url=tar_url,
-            published_at=published,
+        return self._build_release_info(
+            clean_repo,
+            tag,
+            changelog=str(data.get("body") or ""),
+            published_at=str(data.get("published_at") or ""),
+            release_data=data,
         )
 
     def fetch_release_by_tag(self, repo: str, tag: str) -> ReleaseInfo:
@@ -395,66 +739,184 @@ class GitHubReleaseProvider:
             data = self._get_json(url)
         except urllib.error.HTTPError as exc:
             if exc.code == 404:
-                return self._release_from_tag(clean_repo, clean_tag)
+                return self._build_release_info(clean_repo, clean_tag)
             raise
         if not isinstance(data, dict):
-            return self._release_from_tag(clean_repo, clean_tag)
-        body = str(data.get("body") or "").strip()[:2000]
-        published = str(data.get("published_at") or "")
-        sha = self._resolve_tag_commit_sha(clean_repo, clean_tag)
-        ver = parse_semver(clean_tag)
-        if ver is None:
-            raise ValueError(f"release tag is not valid SemVer: {clean_tag}")
-        tar_url = str(
-            data.get("tarball_url") or f"https://api.github.com/repos/{clean_repo}/tarball/{quoted}"
-        )
-        _validate_github_https_url(tar_url)
-        return ReleaseInfo(
-            tag=clean_tag,
-            version=str(ver),
-            commit_sha=sha,
-            changelog=body,
-            tarball_url=tar_url,
-            published_at=published,
+            return self._build_release_info(clean_repo, clean_tag)
+        return self._build_release_info(
+            clean_repo,
+            clean_tag,
+            changelog=str(data.get("body") or ""),
+            published_at=str(data.get("published_at") or ""),
+            release_data=data,
         )
 
     def download_release(self, release: ReleaseInfo, dest_dir: Path) -> DownloadedRelease:
-        _validate_github_https_url(release.tarball_url)
+        if not _is_sha256_hex(release.sha256_digest):
+            raise ValueError("release missing valid SHA-256 digest")
+        sha_url = _require_sha_tarball_url(release.tarball_url, release.commit_sha)
+        if dest_dir.is_symlink():
+            raise ValueError("download destination must not be a symlink")
         dest_dir.mkdir(parents=True, exist_ok=True)
         archive_path = dest_dir / "release.tar.gz"
         extract_dir = dest_dir / "extracted"
         extract_dir.mkdir(parents=True, exist_ok=True)
 
         req = urllib.request.Request(  # noqa: S310
-            release.tarball_url,
+            sha_url,
             headers={"User-Agent": f"muse-telegram-bridge/{__version__}"},
         )
+        hasher = hashlib.sha256()
         total = 0
-        with (
-            self._opener.open(req, timeout=max(60.0, self._timeout_s)) as resp,
-            archive_path.open("wb") as handle,
-        ):
-            while True:
-                chunk = resp.read(65536)
-                if not chunk:
-                    break
-                total += len(chunk)
-                if total > self._max_tarball_bytes:
-                    raise ValueError("release tarball exceeds maximum allowed size")
-                handle.write(chunk)
-
-        staged_dir = _safe_extract_tarball(archive_path, extract_dir)
+        try:
+            with (
+                self._opener.open(req, timeout=max(60.0, self._timeout_s)) as resp,
+                archive_path.open("wb") as handle,
+            ):
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > self._max_tarball_bytes:
+                        raise ValueError("release tarball exceeds maximum allowed size")
+                    hasher.update(chunk)
+                    handle.write(chunk)
+            computed = hasher.hexdigest().lower()
+            if not hmac.compare_digest(computed, release.sha256_digest.strip().lower()):
+                raise ValueError("release tarball SHA-256 digest mismatch")
+            staged_dir = _safe_extract_tarball(archive_path, extract_dir)
+        except Exception:
+            with contextlib.suppress(OSError):
+                archive_path.unlink(missing_ok=True)
+            with contextlib.suppress(OSError, ValueError):
+                _safe_rmtree_within(extract_dir, dest_dir)
+            raise
         with contextlib.suppress(OSError):
             archive_path.unlink(missing_ok=True)
         return DownloadedRelease(
             release=release,
             staged_dir=staged_dir,
-            verified_commit_sha=release.commit_sha,
+            verified_commit_sha=release.commit_sha.strip().lower(),
+            computed_sha256=computed,
+            verified_signer=release.signer if release.signed else "",
         )
 
 
+def _static_ast_check(staged_dir: Path) -> tuple[bool, str]:
+    """Parse every Python file under telegram_bridge/ and bin/ without executing code."""
+    for rel in ("telegram_bridge", "bin"):
+        root = staged_dir / rel
+        if not root.exists():
+            continue
+        if root.is_symlink():
+            return False, f"symlink forbidden in {rel}"
+        for cur_root, dirs, files in os.walk(root, followlinks=False):
+            cur_path = Path(cur_root)
+            for dname in dirs:
+                if (cur_path / dname).is_symlink():
+                    return False, f"symlink forbidden in {rel}/{dname}"
+            for fname in files:
+                fpath = cur_path / fname
+                if fpath.is_symlink():
+                    return False, f"symlink forbidden in {rel}/{fname}"
+                if not fname.endswith(".py"):
+                    continue
+                try:
+                    source = fpath.read_text(encoding="utf-8")
+                    ast.parse(source, filename=str(fpath.relative_to(staged_dir)))
+                except (OSError, SyntaxError, UnicodeDecodeError, ValueError) as exc:
+                    return False, f"ast check failed for {fname}: {exc}"
+    return True, "ast ok"
+
+
+def _set_tree_readonly(root: Path) -> list[tuple[Path, int]]:
+    saved: list[tuple[Path, int]] = []
+    for cur_root, dirs, files in os.walk(root, topdown=False, followlinks=False):
+        cur_path = Path(cur_root)
+        for fname in files:
+            fpath = cur_path / fname
+            if fpath.is_symlink():
+                continue
+            with contextlib.suppress(OSError):
+                mode = stat.S_IMODE(fpath.lstat().st_mode)
+                saved.append((fpath, mode))
+                os.chmod(fpath, mode & ~0o222)
+        for dname in dirs:
+            dpath = cur_path / dname
+            if dpath.is_symlink():
+                continue
+            with contextlib.suppress(OSError):
+                mode = stat.S_IMODE(dpath.lstat().st_mode)
+                saved.append((dpath, mode))
+                os.chmod(dpath, mode & ~0o222)
+    with contextlib.suppress(OSError):
+        root_mode = stat.S_IMODE(root.lstat().st_mode)
+        saved.append((root, root_mode))
+        os.chmod(root, root_mode & ~0o222)
+    return saved
+
+
+def _restore_tree_modes(saved: list[tuple[Path, int]]) -> None:
+    # Restore in reverse order so parent directory write bits return before children.
+    for path, mode in reversed(saved):
+        with contextlib.suppress(OSError):
+            os.chmod(path, mode)
+
+
+def _extract_slsa_workflow_uri(predicate: Any) -> str:
+    """Extract normalized GitHub workflow URI from SLSA v1 or v0.2 in-toto predicate."""
+    if not isinstance(predicate, dict):
+        return ""
+    build_def = predicate.get("buildDefinition")
+    if isinstance(build_def, dict):
+        ext = build_def.get("externalParameters")
+        if isinstance(ext, dict):
+            wf = ext.get("workflow")
+            if isinstance(wf, dict):
+                repo_url = str(wf.get("repository") or "").strip().rstrip("/")
+                wf_path = str(wf.get("path") or "").strip().lstrip("/")
+                if repo_url and wf_path:
+                    return f"{repo_url}/{wf_path}"
+    invocation = predicate.get("invocation")
+    if isinstance(invocation, dict):
+        cfg_src = invocation.get("configSource")
+        if isinstance(cfg_src, dict):
+            uri = str(cfg_src.get("uri") or "").strip()
+            entry = str(cfg_src.get("entryPoint") or "").strip().lstrip("/")
+            if uri.startswith("git+https://"):
+                uri = uri[len("git+") :]
+            uri = uri.split("@", 1)[0].rstrip("/")
+            if uri.endswith(".git"):
+                uri = uri[:-4]
+            if uri and entry:
+                return f"{uri}/{entry}"
+    return ""
+
+
+_SANDBOX_IMPORT_SCRIPT = r"""
+import _socket, os, socket, sys, urllib.request
+if os.name == "posix":
+    import resource
+    resource.setrlimit(resource.RLIMIT_CPU, (30, 30))
+    resource.setrlimit(resource.RLIMIT_NOFILE, (128, 128))
+    resource.setrlimit(resource.RLIMIT_FSIZE, (16 * 1024 * 1024, 16 * 1024 * 1024))
+    resource.setrlimit(resource.RLIMIT_AS, (512 * 1024 * 1024, 512 * 1024 * 1024))
+def _blocked(*_args, **_kwargs):
+    raise PermissionError("network disabled in update verification sandbox")
+socket.socket = _blocked  # type: ignore[assignment]
+_socket.socket = _blocked  # type: ignore[assignment]
+socket.create_connection = _blocked  # type: ignore[assignment]
+urllib.request.urlopen = _blocked  # type: ignore[assignment]
+staged = sys.argv[1]
+sys.path.insert(0, staged)
+import telegram_bridge  # noqa: F401
+import telegram_bridge.entrypoints.daemon  # noqa: F401
+"""
+
+
 class LocalUpdateRuntimeOps:
-    """Default local verification, systemd/script restart, and bounded health check."""
+    """Default sandboxed static verification, restart, and bounded health check."""
 
     def __init__(
         self,
@@ -472,65 +934,58 @@ class LocalUpdateRuntimeOps:
         self._clock = clock_fn
 
     def run_verification_suite(self, staged_dir: Path) -> VerificationResult:
-        env = dict(os.environ)
-        env["PYTHONPATH"] = str(staged_dir)
-        # Prefer full pytest suite when pytest is available in this Python environment.
-        pytest_probe = subprocess.run(
-            [sys.executable, "-c", "import pytest"],
-            capture_output=True,
-            text=True,
-            timeout=15,
-            check=False,
-        )
-        if pytest_probe.returncode == 0 and (staged_dir / "tests").is_dir():
-            proc = subprocess.run(
-                [sys.executable, "-m", "pytest", "-q"],
-                cwd=staged_dir,
+        """Verify staged release via static AST parse and sandboxed isolated import."""
+        if staged_dir.is_symlink() or not staged_dir.is_dir():
+            return VerificationResult(False, "failed", "staged directory invalid or symlink")
+        ast_ok, ast_detail = _static_ast_check(staged_dir)
+        if not ast_ok:
+            return VerificationResult(False, "failed", scrub_secrets(ast_detail)[:240])
+
+        sandbox_tmp = Path(tempfile.mkdtemp(prefix="upd_sbx_"))
+        saved_modes: list[tuple[Path, int]] = []
+        try:
+            if os.name == "posix":
+                os.chmod(sandbox_tmp, 0o700)
+                saved_modes = _set_tree_readonly(staged_dir)
+            env = {
+                "PATH": "/usr/bin:/bin",
+                "HOME": str(sandbox_tmp),
+                "TMPDIR": str(sandbox_tmp),
+                "PYTHONDONTWRITEBYTECODE": "1",
+                "PYTHONNOUSERSITE": "1",
+            }
+            proc = subprocess.run(  # noqa: S603
+                [sys.executable, "-I", "-B", "-c", _SANDBOX_IMPORT_SCRIPT, str(staged_dir)],
+                cwd=sandbox_tmp,
                 env=env,
                 capture_output=True,
                 text=True,
-                timeout=180,
+                timeout=30,
                 check=False,
             )
-            tail = scrub_secrets((proc.stdout + "\n" + proc.stderr).strip())[-300:]
-            if proc.returncode == 0:
-                return VerificationResult(True, "pytest", tail or "pytest passed")
-            return VerificationResult(False, "pytest", tail or f"pytest exit {proc.returncode}")
-
-        # Fallback when pytest is unavailable: compileall + isolated import check.
-        comp = subprocess.run(
-            [sys.executable, "-m", "compileall", "-q", "telegram_bridge", "bin"],
-            cwd=staged_dir,
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=60,
-            check=False,
-        )
-        if comp.returncode != 0:
-            detail = scrub_secrets((comp.stdout + "\n" + comp.stderr).strip())[-300:]
-            return VerificationResult(False, "compile_import", detail or "compileall failed")
-        imp = subprocess.run(
-            [
-                sys.executable,
-                "-c",
-                "import telegram_bridge, telegram_bridge.entrypoints.daemon",
-            ],
-            cwd=staged_dir,
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-        )
-        if imp.returncode != 0:
-            detail = scrub_secrets((imp.stdout + "\n" + imp.stderr).strip())[-300:]
-            return VerificationResult(False, "compile_import", detail or "import check failed")
-        return VerificationResult(
-            True,
-            "compile_import",
-            "pytest unavailable; compileall + import checks passed",
-        )
+            if proc.returncode != 0:
+                detail = scrub_secrets((proc.stdout + "\n" + proc.stderr).strip())[-300:]
+                return VerificationResult(
+                    False,
+                    "sandbox_import",
+                    detail or f"sandbox import exit {proc.returncode}",
+                )
+            return VerificationResult(
+                True,
+                "sandbox_import",
+                "static AST + isolated read-only import passed (no staged tests executed)",
+            )
+        except Exception as exc:
+            return VerificationResult(
+                False,
+                "sandbox_import",
+                scrub_secrets(f"sandbox error: {exc}")[:240],
+            )
+        finally:
+            if saved_modes:
+                _restore_tree_modes(saved_modes)
+            with contextlib.suppress(OSError, ValueError):
+                _safe_rmtree_within(sandbox_tmp, sandbox_tmp.parent)
 
     def restart_listener(self, install_dir: Path) -> tuple[bool, str]:
         systemctl_bin = shutil.which("systemctl")
@@ -546,7 +1001,7 @@ class LocalUpdateRuntimeOps:
                 return True, "systemctl restart ok"
         script = install_dir / "bin" / "ensure-listener.sh"
         bash_bin = shutil.which("bash")
-        if script.is_file() and bash_bin:
+        if script.is_file() and not script.is_symlink() and bash_bin:
             proc = subprocess.run(  # noqa: S603
                 [bash_bin, str(script)],
                 capture_output=True,
@@ -602,10 +1057,10 @@ def _read_staged_versions(staged_dir: Path) -> tuple[str | None, str | None, str
     """Read `(pyproject_version, init_version, error)` from a staged release directory."""
     pyproject_path = staged_dir / "pyproject.toml"
     init_path = staged_dir / "telegram_bridge" / "__init__.py"
-    if not pyproject_path.is_file():
-        return None, None, "missing pyproject.toml"
-    if not init_path.is_file():
-        return None, None, "missing telegram_bridge/__init__.py"
+    if pyproject_path.is_symlink() or not pyproject_path.is_file():
+        return None, None, "missing or symlinked pyproject.toml"
+    if init_path.is_symlink() or not init_path.is_file():
+        return None, None, "missing or symlinked telegram_bridge/__init__.py"
     try:
         parsed = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
         proj = parsed.get("project")
@@ -621,52 +1076,119 @@ def _read_staged_versions(staged_dir: Path) -> tuple[str | None, str | None, str
     return pyproj_ver or None, init_ver or None, ""
 
 
-def _copy_tree_excluding(src: Path, dst: Path) -> None:
-    """Copy code tree from `src` to `dst`, skipping excluded config/runtime entries."""
-    dst.mkdir(parents=True, exist_ok=True)
-    for item in src.iterdir():
-        if item.name in EXCLUDED_SWAP_NAMES:
+def _copy_tree_excluding(
+    src: Path,
+    dst: Path,
+    *,
+    root_src: Path | None = None,
+    root_dst: Path | None = None,
+) -> None:
+    """Copy code tree safely, rejecting symlinks/escapes and excluding local secret files."""
+    r_src = root_src if root_src is not None else src
+    r_dst = root_dst if root_dst is not None else dst
+    src_res = _assert_within_root(src, r_src)
+    dst_res = _assert_within_root(dst, r_dst)
+    dst_res.mkdir(parents=True, exist_ok=True)
+    for item in src_res.iterdir():
+        if _is_excluded_name(item.name) or item.is_symlink():
             continue
-        target = dst / item.name
+        target = dst_res / item.name
+        _assert_within_root(item, r_src)
+        _assert_within_root(target, r_dst)
         if item.is_dir():
-            _copy_tree_excluding(item, target)
+            _copy_tree_excluding(item, target, root_src=r_src, root_dst=r_dst)
         elif item.is_file():
             target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(item, target)
+            shutil.copy2(item, target, follow_symlinks=False)
 
 
-def _replace_code_tree(src: Path, dst: Path) -> None:
-    """Replace code entries in `dst` with `src`, preserving all excluded local paths."""
-    dst.mkdir(parents=True, exist_ok=True)
-    src_names = {p.name for p in src.iterdir() if p.name not in EXCLUDED_SWAP_NAMES}
-    for existing in list(dst.iterdir()):
-        if existing.name in EXCLUDED_SWAP_NAMES:
+def _replace_code_tree(
+    src: Path,
+    dst: Path,
+    *,
+    root_src: Path | None = None,
+    root_dst: Path | None = None,
+) -> None:
+    """Replace code entries safely without following symlinks or touching excluded secrets."""
+    r_src = root_src if root_src is not None else src
+    r_dst = root_dst if root_dst is not None else dst
+    src_res = _assert_within_root(src, r_src)
+    dst_res = _assert_within_root(dst, r_dst)
+    dst_res.mkdir(parents=True, exist_ok=True)
+    src_items = [
+        p for p in src_res.iterdir() if not _is_excluded_name(p.name) and not p.is_symlink()
+    ]
+    src_names = {p.name for p in src_items}
+    for existing in list(dst_res.iterdir()):
+        if _is_excluded_name(existing.name):
             continue
+        if existing.is_symlink():
+            raise ValueError(f"refusing symlink in install tree during swap: {existing}")
+        _assert_within_root(existing, r_dst)
         if existing.name not in src_names:
             if existing.is_dir():
-                shutil.rmtree(existing)
+                _safe_rmtree_within(existing, r_dst)
             else:
                 existing.unlink(missing_ok=True)
-        elif existing.is_dir() and (src / existing.name).is_dir():
-            _replace_code_tree(src / existing.name, existing)
-        elif existing.is_dir() != (src / existing.name).is_dir():
+        elif existing.is_dir() and (src_res / existing.name).is_dir():
+            _replace_code_tree(src_res / existing.name, existing, root_src=r_src, root_dst=r_dst)
+        elif existing.is_dir() != (src_res / existing.name).is_dir():
             if existing.is_dir():
-                shutil.rmtree(existing)
+                _safe_rmtree_within(existing, r_dst)
             else:
                 existing.unlink(missing_ok=True)
-    for item in src.iterdir():
-        if item.name in EXCLUDED_SWAP_NAMES:
-            continue
-        target = dst / item.name
+    for item in src_items:
+        target = dst_res / item.name
+        _assert_within_root(item, r_src)
+        _assert_within_root(target, r_dst)
         if item.is_dir():
             if not target.is_dir():
-                _copy_tree_excluding(item, target)
+                _copy_tree_excluding(item, target, root_src=r_src, root_dst=r_dst)
         elif item.is_file():
-            shutil.copy2(item, target)
+            shutil.copy2(item, target, follow_symlinks=False)
+
+
+def _assert_tree_symlink_free(root: Path) -> None:
+    """Reject any symlink at `root` or among non-excluded descendants."""
+    if root.is_symlink():
+        raise ValueError(f"refusing symlink root directory: {root}")
+    for cur_root, dirs, files in os.walk(root, followlinks=False):
+        cur_path = Path(cur_root)
+        keep_dirs: list[str] = []
+        for dname in dirs:
+            if _is_excluded_name(dname):
+                continue
+            dpath = cur_path / dname
+            if dpath.is_symlink():
+                raise ValueError(f"refusing symlink directory in install tree: {dpath}")
+            keep_dirs.append(dname)
+        dirs[:] = keep_dirs
+        for fname in files:
+            if _is_excluded_name(fname):
+                continue
+            fpath = cur_path / fname
+            if fpath.is_symlink():
+                raise ValueError(f"refusing symlink file in install tree: {fpath}")
+
+
+def _prune_confirmations_map(cur: Any, now_ts: float) -> dict[str, dict[str, Any]]:
+    if not isinstance(cur, dict):
+        return {}
+    live: dict[str, dict[str, Any]] = {}
+    for tok, rec in cur.items():
+        if not isinstance(rec, dict):
+            continue
+        exp = rec.get("expires_at")
+        if isinstance(exp, (int, float)) and not isinstance(exp, bool) and float(exp) > now_ts:
+            live[str(tok)] = dict(rec)
+    if len(live) > 20:
+        ordered = sorted(live.items(), key=lambda pair: float(pair[1].get("created_at") or 0.0))
+        live = dict(ordered[-20:])
+    return live
 
 
 class UpdateService:
-    """Orchestrates safe check, verification, backup, swap, rollback, and auto-check."""
+    """Orchestrates verified check, confirmation, backup, swap, rollback, and auto-check."""
 
     def __init__(
         self,
@@ -680,11 +1202,19 @@ class UpdateService:
         clock_fn: Callable[[], float] = time.time,
         current_version_fn: Callable[[], str] | None = None,
         health_check_timeout_s: float = UPDATE_HEALTH_CHECK_TIMEOUT_S,
+        pinned_signer: str = PINNED_UPDATE_SIGNER,
+        pinned_workflow_prefix: str = PINNED_UPDATE_WORKFLOW_PREFIX,
     ) -> None:
         self.config = config
         self.store = store
         self.transport = transport
-        self.provider: ReleaseProvider = provider or GitHubReleaseProvider()
+        self._pinned_signer = pinned_signer.strip()
+        self._pinned_workflow_prefix = pinned_workflow_prefix.strip()
+        self.provider: ReleaseProvider = provider or GitHubReleaseProvider(
+            allow_custom_repo=config.allow_custom_update_repo,
+            pinned_signer=self._pinned_signer,
+            pinned_workflow_prefix=self._pinned_workflow_prefix,
+        )
         self.runtime_ops: UpdateRuntimeOps = runtime_ops or LocalUpdateRuntimeOps(
             config, store, transport, clock_fn=clock_fn
         )
@@ -701,6 +1231,151 @@ class UpdateService:
     def _update_state(self, updater: Callable[[dict[str, Any]], dict[str, Any]]) -> dict[str, Any]:
         return self.store.update_dict(self.store.paths.update_state, updater)
 
+    def _verify_release_trust(
+        self,
+        release: ReleaseInfo,
+        downloaded: DownloadedRelease | None = None,
+    ) -> tuple[bool, str]:
+        if not _is_full_commit_sha(release.commit_sha):
+            return False, "release commit SHA is not a full 40-hex commit ID"
+        if not _is_sha256_hex(release.sha256_digest):
+            return False, "release missing valid SHA-256 digest"
+        if not release.signed:
+            return False, release.signature_error or "release is unsigned"
+        if not _is_trusted_signer(
+            release.signer,
+            pinned_signer=self._pinned_signer,
+            pinned_workflow_prefix=self._pinned_workflow_prefix,
+        ):
+            return False, f"untrusted release signer: {release.signer or 'unknown'}"
+        if downloaded is not None:
+            want_sha = release.commit_sha.strip().lower()
+            got_sha = downloaded.verified_commit_sha.strip().lower()
+            if not _is_full_commit_sha(got_sha) or not hmac.compare_digest(got_sha, want_sha):
+                return False, "downloaded commit SHA does not match release metadata"
+            want_digest = release.sha256_digest.strip().lower()
+            got_digest = downloaded.computed_sha256.strip().lower()
+            if not _is_sha256_hex(got_digest) or not hmac.compare_digest(got_digest, want_digest):
+                return False, "downloaded archive SHA-256 digest mismatch"
+            if not _is_trusted_signer(
+                downloaded.verified_signer,
+                pinned_signer=self._pinned_signer,
+                pinned_workflow_prefix=self._pinned_workflow_prefix,
+            ):
+                return False, "downloaded artifact signer is not pinned"
+        return True, ""
+
+    def create_confirmation(
+        self,
+        check_res: UpdateCheckResult,
+        *,
+        chat_id: int | str,
+        message_id: int | None = None,
+        now: float | None = None,
+    ) -> str:
+        """Mint a single-use token binding update confirmation to chat, message, SHA, and digest."""
+        if (
+            not check_res.signed
+            or not _is_full_commit_sha(check_res.commit_sha)
+            or not _is_sha256_hex(check_res.sha256_digest)
+        ):
+            raise ValueError("cannot create confirmation token for unsigned or unpinned release")
+        current_ts = float(now) if now is not None else float(self._clock())
+        token = secrets.token_hex(8)
+        ttl_s = max(60.0, float(self.config.timing.update_confirm_ttl_s))
+        rec: dict[str, Any] = {
+            "tag": check_res.latest_tag,
+            "version": check_res.latest_version,
+            "commit_sha": check_res.commit_sha.strip().lower(),
+            "sha256_digest": check_res.sha256_digest.strip().lower(),
+            "signer": check_res.signer,
+            "chat_id": str(chat_id),
+            "message_id": int(message_id) if isinstance(message_id, int) else None,
+            "created_at": current_ts,
+            "expires_at": current_ts + ttl_s,
+        }
+
+        def _store(cur: dict[str, Any]) -> dict[str, Any]:
+            pending = _prune_confirmations_map(cur.get("pending_confirmations"), current_ts)
+            pending[token] = rec
+            return {**cur, "pending_confirmations": pending}
+
+        self._update_state(_store)
+        return token
+
+    def bind_confirmation_message(self, token: str, message_id: int) -> None:
+        """Attach the Telegram prompt message_id to an already-minted confirmation token."""
+        clean_tok = token.strip()
+        if not clean_tok or not isinstance(message_id, int) or isinstance(message_id, bool):
+            return
+
+        def _bind(cur: dict[str, Any]) -> dict[str, Any]:
+            raw_pending = cur.get("pending_confirmations")
+            if not isinstance(raw_pending, dict) or clean_tok not in raw_pending:
+                return cur
+            rec = raw_pending[clean_tok]
+            if not isinstance(rec, dict) or rec.get("message_id") is not None:
+                return cur
+            updated_pending = {k: dict(v) for k, v in raw_pending.items() if isinstance(v, dict)}
+            updated_pending[clean_tok]["message_id"] = int(message_id)
+            return {**cur, "pending_confirmations": updated_pending}
+
+        self._update_state(_bind)
+
+    def discard_confirmation(self, token: str) -> None:
+        """Atomically remove an unsent or aborted update confirmation token."""
+        clean_tok = token.strip()
+        if not clean_tok:
+            return
+
+        def _drop(cur: dict[str, Any]) -> dict[str, Any]:
+            raw_pending = cur.get("pending_confirmations")
+            if not isinstance(raw_pending, dict) or clean_tok not in raw_pending:
+                return cur
+            updated_pending = {
+                k: dict(v) for k, v in raw_pending.items() if k != clean_tok and isinstance(v, dict)
+            }
+            return {**cur, "pending_confirmations": updated_pending}
+
+        self._update_state(_drop)
+
+    def consume_confirmation(
+        self,
+        token: str,
+        *,
+        chat_id: int | str,
+        message_id: int | None,
+        now: float | None = None,
+    ) -> dict[str, Any] | None:
+        """Atomically validate and consume a single-use update confirmation token."""
+        clean_tok = token.strip()
+        if not clean_tok:
+            return None
+        current_ts = float(now) if now is not None else float(self._clock())
+        result: list[dict[str, Any] | None] = [None]
+
+        def _consume(cur: dict[str, Any]) -> dict[str, Any]:
+            pending = _prune_confirmations_map(cur.get("pending_confirmations"), current_ts)
+            rec = pending.get(clean_tok)
+            if isinstance(rec, dict):
+                bound_chat = str(rec.get("chat_id") or "")
+                bound_mid = rec.get("message_id")
+                chat_ok = bound_chat == str(chat_id)
+                mid_ok = (
+                    isinstance(bound_mid, int)
+                    and not isinstance(bound_mid, bool)
+                    and isinstance(message_id, int)
+                    and not isinstance(message_id, bool)
+                    and int(message_id) == int(bound_mid)
+                )
+                if chat_ok and mid_ok:
+                    pending.pop(clean_tok, None)
+                    result[0] = dict(rec)
+            return {**cur, "pending_confirmations": pending}
+
+        self._update_state(_consume)
+        return result[0]
+
     def check_for_update(
         self,
         now: float | None = None,
@@ -712,7 +1387,11 @@ class UpdateService:
         cur_ver = self._current_version()
         log_event(_LOGGER, logging.INFO, "update_check_started", source=source, current=cur_ver)
         try:
-            release = self.provider.fetch_latest_release(self.config.update_repo)
+            clean_repo = validate_update_repo(
+                self.config.update_repo,
+                allow_custom=self.config.allow_custom_update_repo,
+            )
+            release = self.provider.fetch_latest_release(clean_repo)
         except Exception as exc:
             err = scrub_secrets(str(exc))[:240]
             self._update_state(
@@ -735,6 +1414,7 @@ class UpdateService:
         change = classify_version_change(cur_ver, release.version)
         available = change in ("patch", "minor", "major")
         major_gate = change == "major"
+        trust_ok, trust_err = self._verify_release_trust(release)
         self._update_state(
             lambda cur: {
                 **cur,
@@ -747,6 +1427,10 @@ class UpdateService:
                     "latest_tag": release.tag,
                     "change_kind": change,
                     "update_available": available,
+                    "commit_sha": release.commit_sha,
+                    "sha256_digest": release.sha256_digest,
+                    "signed": trust_ok,
+                    "signer": release.signer if trust_ok else "",
                 },
             }
         )
@@ -768,6 +1452,12 @@ class UpdateService:
             update_available=available,
             major_gate=major_gate,
             changelog=release.changelog,
+            commit_sha=release.commit_sha,
+            sha256_digest=release.sha256_digest,
+            signer=release.signer if trust_ok else "",
+            signed=trust_ok,
+            attestation_kind=release.attestation_kind,
+            signature_error="" if trust_ok else trust_err,
         )
 
     def _rollback_from_backup(
@@ -848,13 +1538,34 @@ class UpdateService:
         *,
         auto: bool = False,
         now: float | None = None,
+        expected_sha: str = "",
+        expected_digest: str = "",
     ) -> UpdateApplyResult:
-        """Execute the 6-step safe self-update pipeline with automatic rollback."""
+        """Execute the verified 6-step safe self-update pipeline with automatic rollback."""
         current_ts = float(now) if now is not None else float(self._clock())
         cur_ver = self._current_version()
         install_dir = self.config.install_dir
         backups_root = self.store.paths.update_backups_dir
-        backups_root.mkdir(parents=True, exist_ok=True)
+        if install_dir.is_symlink():
+            return UpdateApplyResult(
+                ok=False,
+                stage="aborted_pre_swap",
+                from_version=cur_ver,
+                to_version=tag,
+                error="install_dir must not be a symlink",
+            )
+        if backups_root.is_symlink():
+            return UpdateApplyResult(
+                ok=False,
+                stage="aborted_pre_swap",
+                from_version=cur_ver,
+                to_version=tag,
+                error="update_backups_dir must not be a symlink",
+            )
+        backups_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if os.name == "posix":
+            with contextlib.suppress(OSError):
+                os.chmod(backups_root, 0o700)
 
         if not self._apply_lock.acquire(blocking=False):
             return UpdateApplyResult(
@@ -873,6 +1584,8 @@ class UpdateService:
                     cur_ver=cur_ver,
                     install_dir=install_dir,
                     backups_root=backups_root,
+                    expected_sha=expected_sha,
+                    expected_digest=expected_digest,
                 )
         finally:
             self._apply_lock.release()
@@ -886,9 +1599,15 @@ class UpdateService:
         cur_ver: str,
         install_dir: Path,
         backups_root: Path,
+        expected_sha: str = "",
+        expected_digest: str = "",
     ) -> UpdateApplyResult:
         try:
-            release = self.provider.fetch_release_by_tag(self.config.update_repo, tag)
+            clean_repo = validate_update_repo(
+                self.config.update_repo,
+                allow_custom=self.config.allow_custom_update_repo,
+            )
+            release = self.provider.fetch_release_by_tag(clean_repo, tag)
         except Exception as exc:
             err = scrub_secrets(str(exc))[:240]
             return UpdateApplyResult(
@@ -921,8 +1640,63 @@ class UpdateService:
                 error="major version upgrades require explicit owner confirmation",
             )
 
-        # Step 1: Download tagged release to isolated temp directory.
+        if expected_sha and not hmac.compare_digest(
+            expected_sha.strip().lower(), release.commit_sha.strip().lower()
+        ):
+            msg = "release commit SHA changed since confirmation"
+            log_event(_LOGGER, logging.WARNING, "update_verification_failed", reason=msg)
+            return UpdateApplyResult(
+                ok=False,
+                stage="aborted_pre_swap",
+                from_version=cur_ver,
+                to_version=release.version,
+                error=msg,
+            )
+        if expected_digest and not hmac.compare_digest(
+            expected_digest.strip().lower(), release.sha256_digest.strip().lower()
+        ):
+            msg = "release SHA-256 digest changed since confirmation"
+            log_event(_LOGGER, logging.WARNING, "update_verification_failed", reason=msg)
+            return UpdateApplyResult(
+                ok=False,
+                stage="aborted_pre_swap",
+                from_version=cur_ver,
+                to_version=release.version,
+                error=msg,
+            )
+
+        trust_ok, trust_err = self._verify_release_trust(release)
+        if not trust_ok:
+            log_event(_LOGGER, logging.WARNING, "update_verification_failed", reason=trust_err)
+            return UpdateApplyResult(
+                ok=False,
+                stage="unsigned_refused",
+                from_version=cur_ver,
+                to_version=release.version,
+                commit_sha=release.commit_sha,
+                sha256_digest=release.sha256_digest,
+                signer=release.signer,
+                error=trust_err,
+            )
+
+        try:
+            _assert_tree_symlink_free(install_dir)
+        except ValueError as exc:
+            msg = scrub_secrets(str(exc))[:240]
+            log_event(_LOGGER, logging.WARNING, "update_verification_failed", reason=msg)
+            return UpdateApplyResult(
+                ok=False,
+                stage="aborted_pre_swap",
+                from_version=cur_ver,
+                to_version=release.version,
+                error=msg,
+            )
+
+        # Step 1: Download SHA-addressed release to isolated temp directory.
         staging_root = Path(tempfile.mkdtemp(prefix="upd_stage_", dir=str(backups_root)))
+        if os.name == "posix":
+            with contextlib.suppress(OSError):
+                os.chmod(staging_root, 0o700)
         try:
             try:
                 downloaded = self.provider.download_release(release, staging_root)
@@ -937,16 +1711,16 @@ class UpdateService:
                     error=f"download failed: {err}",
                 )
 
-            # Step 2: Verify BEFORE touching live code.
-            if not release.commit_sha or downloaded.verified_commit_sha != release.commit_sha:
-                msg = "tag commit SHA verification failed"
-                log_event(_LOGGER, logging.WARNING, "update_verification_failed", reason=msg)
+            # Step 2: Verify SHA, digest, signer, versions, and sandboxed static import.
+            dl_ok, dl_err = self._verify_release_trust(release, downloaded)
+            if not dl_ok:
+                log_event(_LOGGER, logging.WARNING, "update_verification_failed", reason=dl_err)
                 return UpdateApplyResult(
                     ok=False,
                     stage="aborted_pre_swap",
                     from_version=cur_ver,
                     to_version=release.version,
-                    error=msg,
+                    error=dl_err,
                 )
 
             pyproj_ver, init_ver, read_err = _read_staged_versions(downloaded.staged_dir)
@@ -978,13 +1752,17 @@ class UpdateService:
                     error=msg,
                 )
 
-            # Step 3: Back up current live code directory with timestamp.
+            # Step 3: Back up current live code directory (0700, symlink-safe, secrets excluded).
             ts_tag = datetime.fromtimestamp(now_ts, tz=UTC).strftime("%Y%m%dT%H%M%SZ")
             backup_dir = backups_root / f"backup-{cur_ver}-{ts_tag}"
             suffix = 1
             while backup_dir.exists():
                 backup_dir = backups_root / f"backup-{cur_ver}-{ts_tag}-{suffix}"
                 suffix += 1
+            backup_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if os.name == "posix":
+                with contextlib.suppress(OSError):
+                    os.chmod(backup_dir, 0o700)
             _copy_tree_excluding(install_dir, backup_dir)
             self._update_state(
                 lambda cur: {
@@ -1001,7 +1779,7 @@ class UpdateService:
                 from_version=cur_ver,
             )
 
-            # Step 4: Swap code excluding local config and runtime state.
+            # Step 4: Swap code excluding local config and secret/state files.
             try:
                 _replace_code_tree(downloaded.staged_dir, install_dir)
             except Exception as exc:
@@ -1046,6 +1824,9 @@ class UpdateService:
                         "from_version": cur_ver,
                         "to_version": release.version,
                         "tag": release.tag,
+                        "commit_sha": release.commit_sha.strip().lower(),
+                        "sha256_digest": downloaded.computed_sha256.strip().lower(),
+                        "signer": downloaded.verified_signer,
                         "auto": auto,
                         "verification_mode": ver_res.mode,
                         "verification_detail": scrub_secrets(ver_res.detail)[:200],
@@ -1057,6 +1838,8 @@ class UpdateService:
                     "backup_owner_confirmed": False,
                 }
             )
+            with contextlib.suppress(OSError, ValueError):
+                self.prune_old_backups()
             if self.metrics is not None:
                 self.metrics.inc("updates_applied")
             log_event(
@@ -1076,13 +1859,16 @@ class UpdateService:
                 verification_mode=ver_res.mode,
                 verification_detail=ver_res.detail,
                 backup_path=str(backup_dir),
+                commit_sha=release.commit_sha.strip().lower(),
+                sha256_digest=downloaded.computed_sha256.strip().lower(),
+                signer=downloaded.verified_signer,
             )
         finally:
-            with contextlib.suppress(OSError):
-                shutil.rmtree(staging_root, ignore_errors=True)
+            with contextlib.suppress(OSError, ValueError):
+                _safe_rmtree_within(staging_root, backups_root)
 
     def record_owner_interaction_confirmed(self, now: float | None = None) -> bool:
-        """Confirm one post-update owner interaction so retained backup becomes prunable."""
+        """Confirm one post-update owner interaction and prune now-obsolete backups."""
         current_ts = float(now) if now is not None else float(self._clock())
         confirmed_now = [False]
 
@@ -1103,13 +1889,22 @@ class UpdateService:
         self._update_state(_apply)
         if confirmed_now[0]:
             log_event(_LOGGER, logging.INFO, "update_owner_confirmed")
+            with contextlib.suppress(OSError, ValueError):
+                self.prune_old_backups()
         return confirmed_now[0]
 
     def prune_old_backups(self) -> int:
-        """Delete obsolete backup dirs while ALWAYS keeping the latest unconfirmed backup."""
+        """Delete obsolete backups safely while keeping the latest unconfirmed backup."""
         backups_root = self.store.paths.update_backups_dir
-        if not backups_root.is_dir():
+        if backups_root.is_symlink() or not backups_root.is_dir():
             return 0
+        if os.name == "posix":
+            try:
+                st = backups_root.lstat()
+            except OSError:
+                return 0
+            if st.st_uid != os.getuid() or (stat.S_IMODE(st.st_mode) & 0o077) != 0:
+                return 0
         state = self.state_snapshot()
         retained = str(state.get("retained_backup_path") or "")
         raw_last_upd = state.get("last_update")
@@ -1119,12 +1914,12 @@ class UpdateService:
         )
         removed = 0
         for child in list(backups_root.iterdir()):
-            if not child.is_dir() or not child.name.startswith("backup-"):
+            if child.is_symlink() or not child.is_dir() or not child.name.startswith("backup-"):
                 continue
             if retained and str(child) == retained and not can_delete_retained:
                 continue
-            with contextlib.suppress(OSError):
-                shutil.rmtree(child)
+            with contextlib.suppress(OSError, ValueError):
+                _safe_rmtree_within(child, backups_root)
                 removed += 1
         return removed
 
@@ -1160,7 +1955,35 @@ class UpdateService:
 
         auto_apply = normalize_bool_setting(settings.get("auto_apply"), False)
         if auto_apply and not check_res.major_gate and check_res.change_kind in ("patch", "minor"):
-            apply_res = self.apply_update(check_res.latest_tag, auto=True, now=current_ts)
+            if not check_res.signed:
+                refused = UpdateApplyResult(
+                    ok=False,
+                    stage="unsigned_refused",
+                    from_version=check_res.current_version,
+                    to_version=check_res.latest_version,
+                    commit_sha=check_res.commit_sha,
+                    sha256_digest=check_res.sha256_digest,
+                    error=check_res.signature_error or "unsigned release",
+                )
+                last_notified = str(state.get("last_notified_tag") or "")
+                if last_notified != check_res.latest_tag:
+                    self._update_state(
+                        lambda cur: {**cur, "last_notified_tag": check_res.latest_tag}
+                    )
+                    if notify_fn is not None:
+                        notify_fn(check_res, refused)
+                return {
+                    "checked": True,
+                    "action": "auto_apply_unsigned_refused",
+                    "tag": check_res.latest_tag,
+                }
+            apply_res = self.apply_update(
+                check_res.latest_tag,
+                auto=True,
+                now=current_ts,
+                expected_sha=check_res.commit_sha,
+                expected_digest=check_res.sha256_digest,
+            )
             if notify_fn is not None:
                 notify_fn(check_res, apply_res)
             return {

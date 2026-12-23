@@ -6,6 +6,8 @@ from pathlib import Path
 from typing import Any
 
 from telegram_bridge.config import (
+    DEFAULT_UPDATE_REPO,
+    PINNED_UPDATE_SIGNER,
     BridgeConfig,
     normalize_bool_setting,
     normalize_update_check_interval_hours,
@@ -29,6 +31,39 @@ from tests.conftest import (
     FAKE_STRANGER_ID,
     FakeTransport,
 )
+
+_FAKE_SHA_A = "a" * 40
+_FAKE_SHA_B = "b" * 40
+_FAKE_SHA_C = "c" * 40
+_FAKE_SHA_D = "d" * 40
+_FAKE_SHA_E = "e" * 40
+_FAKE_DIGEST_1 = "1" * 64
+_FAKE_DIGEST_2 = "2" * 64
+_FAKE_DIGEST_3 = "3" * 64
+_FAKE_DIGEST_4 = "4" * 64
+
+
+def _signed_release(
+    tag: str,
+    version: str,
+    *,
+    commit_sha: str = _FAKE_SHA_A,
+    sha256_digest: str = _FAKE_DIGEST_1,
+    changelog: str = "- Fix something important",
+    signed: bool = True,
+    signer: str = PINNED_UPDATE_SIGNER,
+) -> ReleaseInfo:
+    return ReleaseInfo(
+        tag=tag,
+        version=version,
+        commit_sha=commit_sha,
+        changelog=changelog,
+        tarball_url=f"https://api.github.com/repos/{DEFAULT_UPDATE_REPO}/tarball/{commit_sha}",
+        sha256_digest=sha256_digest,
+        signed=signed,
+        signer=signer,
+        attestation_kind="verified_tag" if signed else "unsigned",
+    )
 
 
 def _write_fake_repo(
@@ -59,12 +94,14 @@ class _FakeReleaseProvider:
         *,
         error: Exception | None = None,
         override_sha: str | None = None,
+        override_digest: str | None = None,
         pyproject_ver: str | None = None,
         init_ver: str | None = None,
     ) -> None:
         self.release = release
         self.error = error
         self.override_sha = override_sha
+        self.override_digest = override_digest
         self.pyproject_ver = pyproject_ver
         self.init_ver = init_ver
         self.fetch_calls = 0
@@ -100,6 +137,10 @@ class _FakeReleaseProvider:
             verified_commit_sha=(
                 self.override_sha if self.override_sha is not None else release.commit_sha
             ),
+            computed_sha256=(
+                self.override_digest if self.override_digest is not None else release.sha256_digest
+            ),
+            verified_signer=release.signer if release.signed else "",
         )
 
 
@@ -168,15 +209,7 @@ def _make_update_env(
     if settings:
         store.update_settings(settings)
     transport = FakeTransport()
-    prov = provider or _FakeReleaseProvider(
-        ReleaseInfo(
-            tag="v1.4.1",
-            version="1.4.1",
-            commit_sha="abc123def456",
-            changelog="- Fix something important",
-            tarball_url="https://api.github.com/repos/test/repo/tarball/v1.4.1",
-        )
-    )
+    prov = provider or _FakeReleaseProvider(_signed_release("v1.4.1", "1.4.1"))
     rt_ops = ops or _FakeRuntimeOps()
     daemon = ListenerDaemon(
         cfg,
@@ -281,12 +314,12 @@ def test_settings_defaults_fail_safe_and_callbacks(tmp_path: Path) -> None:
 
 def test_update_command_available_up_to_date_and_confirmation_flow(tmp_path: Path) -> None:
     prov = _FakeReleaseProvider(
-        ReleaseInfo(
-            tag="v1.5.0",
-            version="1.5.0",
-            commit_sha="sha-150",
+        _signed_release(
+            "v1.5.0",
+            "1.5.0",
+            commit_sha=_FAKE_SHA_B,
+            sha256_digest=_FAKE_DIGEST_2,
             changelog="- Added feature X",
-            tarball_url="https://api.github.com/repos/test/repo/tarball/v1.5.0",
         )
     )
     cfg, _store, transport, daemon, _p, _ops = _make_update_env(tmp_path, provider=prov)
@@ -304,23 +337,26 @@ def test_update_command_available_up_to_date_and_confirmation_flow(tmp_path: Pat
             "upd:apply:v1.5.0"
         )
 
-    # /update apply shows confirmation step and NEVER applies before button tap.
+    # /update apply shows SHA, digest, signer, and token-bound confirmation; NEVER applies yet.
     transport.clear()
     daemon.router.dispatch(_owner_msg("/update apply", mid=2))
     assert prov.download_calls == 0
     sent_apply = [p for m, p in transport.calls if m == "sendMessage"][-1]
-    assert sent_apply["reply_markup"]["inline_keyboard"][0][0]["callback_data"] == (
-        "upd:confirm:v1.5.0"
-    )
+    assert _FAKE_SHA_B in sent_apply["text"]
+    assert _FAKE_DIGEST_2 in sent_apply["text"]
+    assert PINNED_UPDATE_SIGNER in sent_apply["text"]
+    cb_data = sent_apply["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+    assert cb_data.startswith("upd:c:")
+    assert len(cb_data) == len("upd:c:") + 16
     assert "code-v1.4.0" in (cfg.install_dir / "telegram_bridge" / "app.py").read_text("utf-8")
 
     # Up-to-date case.
-    prov.release = ReleaseInfo(
-        tag="v1.4.0",
-        version="1.4.0",
-        commit_sha="sha-140",
+    prov.release = _signed_release(
+        "v1.4.0",
+        "1.4.0",
+        commit_sha=_FAKE_SHA_C,
+        sha256_digest=_FAKE_DIGEST_3,
         changelog="",
-        tarball_url="https://api.github.com/repos/test/repo/tarball/v1.4.0",
     )
     daemon.language.set_mode("en")
     transport.clear()
@@ -332,15 +368,16 @@ def test_update_command_available_up_to_date_and_confirmation_flow(tmp_path: Pat
 def test_verification_failures_abort_before_swap_leaving_live_code_untouched(
     tmp_path: Path,
 ) -> None:
-    rel = ReleaseInfo(
-        tag="v1.4.1",
-        version="1.4.1",
-        commit_sha="expected-sha",
+    rel = _signed_release(
+        "v1.4.1",
+        "1.4.1",
+        commit_sha=_FAKE_SHA_A,
+        sha256_digest=_FAKE_DIGEST_1,
         changelog="- Fix",
-        tarball_url="https://api.github.com/repos/test/repo/tarball/v1.4.1",
     )
     cases = [
-        ("sha_mismatch", _FakeReleaseProvider(rel, override_sha="wrong-sha"), _FakeRuntimeOps()),
+        ("sha_mismatch", _FakeReleaseProvider(rel, override_sha="9" * 40), _FakeRuntimeOps()),
+        ("digest_mismatch", _FakeReleaseProvider(rel, override_digest="8" * 64), _FakeRuntimeOps()),
         ("pyproject_mismatch", _FakeReleaseProvider(rel, pyproject_ver="9.9.9"), _FakeRuntimeOps()),
         ("init_mismatch", _FakeReleaseProvider(rel, init_ver="9.9.9"), _FakeRuntimeOps()),
         (
@@ -365,13 +402,13 @@ def test_successful_apply_preserves_local_config_and_retains_backup_until_owner_
     cfg, store, _transport, daemon, _p, rt = _make_update_env(
         tmp_path,
         ops=_FakeRuntimeOps(
-            verify=VerificationResult(True, "compile_import", "pytest unavailable; compiled")
+            verify=VerificationResult(True, "sandbox_import", "static AST + import ok")
         ),
     )
     res = daemon.updater.apply_update("v1.4.1", auto=False, now=1700000000.0)
     assert res.ok is True
     assert res.stage == "applied"
-    assert res.verification_mode == "compile_import"
+    assert res.verification_mode == "sandbox_import"
     assert rt.restart_calls == 1
     assert rt.health_calls == 1
 
@@ -386,11 +423,11 @@ def test_successful_apply_preserves_local_config_and_retains_backup_until_owner_
     assert daemon.updater.prune_old_backups() == 0
     assert backup_dir.is_dir()
 
-    # One owner interaction through the router confirms the update and unlocks backup pruning.
+    # One owner interaction confirms the update and automatically prunes the obsolete backup.
     daemon.router.dispatch(_owner_msg("thanks", mid=5))
     assert store.read_dict(store.paths.update_state)["backup_owner_confirmed"] is True
-    assert daemon.updater.prune_old_backups() == 1
     assert not backup_dir.exists()
+    assert daemon.updater.prune_old_backups() == 0
 
 
 def test_health_check_failure_triggers_automatic_rollback_and_doctor_reports_state(
@@ -403,7 +440,17 @@ def test_health_check_failure_triggers_automatic_rollback_and_doctor_reports_sta
         ),
     )
     daemon.language.set_mode("en")
-    daemon.router.dispatch(_owner_cb("c-conf", "upd:confirm:v1.4.1", mid=42))
+    transport.clear()
+    daemon.router.dispatch(_owner_msg("/update apply", mid=41))
+    confirm_send = [p for m, p in transport.calls if m == "sendMessage"][-1]
+    confirm_data = confirm_send["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+    assert confirm_data.startswith("upd:c:")
+    pending_map = store.read_dict(store.paths.update_state)["pending_confirmations"]
+    tok = confirm_data[6:]
+    bound_mid = pending_map[tok]["message_id"]
+    assert isinstance(bound_mid, int) and bound_mid >= 9000
+
+    daemon.router.dispatch(_owner_cb("c-conf", confirm_data, mid=bound_mid))
 
     # Code MUST be rolled back to 1.4.0 with local config preserved!
     assert "1.4.0" in (cfg.install_dir / "telegram_bridge" / "__init__.py").read_text("utf-8")
@@ -425,12 +472,12 @@ def test_health_check_failure_triggers_automatic_rollback_and_doctor_reports_sta
 
 def test_major_gate_downgrade_refusal_interval_and_quiet_network_errors(tmp_path: Path) -> None:
     # 1. Opt-in defaults off -> auto-check makes ZERO provider calls.
-    major_rel = ReleaseInfo(
-        tag="v2.0.0",
-        version="2.0.0",
-        commit_sha="sha-200",
+    major_rel = _signed_release(
+        "v2.0.0",
+        "2.0.0",
+        commit_sha=_FAKE_SHA_D,
+        sha256_digest=_FAKE_DIGEST_4,
         changelog="- Breaking redesign",
-        tarball_url="https://api.github.com/repos/test/repo/tarball/v2.0.0",
     )
     _cfg, store, _transport, daemon, prov, ops = _make_update_env(
         tmp_path,
@@ -484,24 +531,24 @@ def test_major_gate_downgrade_refusal_interval_and_quiet_network_errors(tmp_path
 
     # 6. Downgrade is refused even on direct apply_update.
     prov.error = None
-    prov.release = ReleaseInfo(
-        tag="v1.3.0",
-        version="1.3.0",
-        commit_sha="sha-130",
+    prov.release = _signed_release(
+        "v1.3.0",
+        "1.3.0",
+        commit_sha=_FAKE_SHA_E,
+        sha256_digest=_FAKE_DIGEST_1,
         changelog="- Old",
-        tarball_url="https://api.github.com/repos/test/repo/tarball/v1.3.0",
     )
     dg = daemon.updater.apply_update("v1.3.0", auto=False)
     assert dg.ok is False and dg.stage == "downgrade_refused"
 
 
 def test_auto_apply_runs_for_minor_upgrade_when_explicitly_enabled(tmp_path: Path) -> None:
-    rel = ReleaseInfo(
-        tag="v1.4.2",
-        version="1.4.2",
-        commit_sha="sha-142",
+    rel = _signed_release(
+        "v1.4.2",
+        "1.4.2",
+        commit_sha=_FAKE_SHA_E,
+        sha256_digest=_FAKE_DIGEST_2,
         changelog="- Patch fix",
-        tarball_url="https://api.github.com/repos/test/repo/tarball/v1.4.2",
     )
     _cfg, _store, _transport, daemon, prov, ops = _make_update_env(
         tmp_path,

@@ -388,8 +388,8 @@ class CallbackHandler:
         msg_id: Any,
         text: str,
         buttons: ButtonRows | None = None,
-    ) -> None:
-        if isinstance(msg_id, int):
+    ) -> int | None:
+        if isinstance(msg_id, int) and not isinstance(msg_id, bool):
             markup = build_keyboard(
                 buttons if buttons is not None else [], limits=self.config.limits
             )
@@ -405,8 +405,14 @@ class CallbackHandler:
                 no_log=True,
             )
             if res.get("ok"):
-                return
-        self.commands.send_local(chat_id, text, buttons=buttons)
+                return int(msg_id)
+        sent = self.commands.send_local(chat_id, text, buttons=buttons)
+        result = sent.get("result") if isinstance(sent, Mapping) else None
+        if isinstance(result, Mapping):
+            new_mid = result.get("message_id")
+            if isinstance(new_mid, int) and not isinstance(new_mid, bool):
+                return int(new_mid)
+        return None
 
     def _handle_panel(self, chat_id: int | str, msg_id: Any, tab: str) -> list[InboxItem]:
         lang = self._lang()
@@ -670,19 +676,41 @@ class CallbackHandler:
                     [],
                 )
                 return []
+            if not res.signed:
+                reason = bidi_ltr(html.escape(res.signature_error or "unsigned release"))
+                self._edit_or_send(
+                    chat_id,
+                    msg_id,
+                    t("update.unsigned_refused", lang, reason=reason),
+                    [],
+                )
+                return []
             target_tag = res.latest_tag or tag
-            self._edit_or_send(
+            token = updater.create_confirmation(res, chat_id=chat_id, message_id=None)
+            delivered_mid = self._edit_or_send(
                 chat_id,
                 msg_id,
                 format_update_available_text(res, lang, confirm_step=True),
-                build_update_buttons(target_tag, lang, confirm_step=True),
+                build_update_buttons(target_tag, lang, confirm_step=True, confirm_token=token),
             )
+            if delivered_mid is not None:
+                updater.bind_confirmation_message(token, delivered_mid)
+            else:
+                updater.discard_confirmation(token)
             return []
-        if tail.startswith("confirm:"):
-            tag = tail[8:].strip()
-            if not tag:
-                self.commands.send_local(chat_id, t("callback.stale", lang))
+        if tail.startswith("c:"):
+            token = tail[2:].strip()
+            bound_mid = int(msg_id) if isinstance(msg_id, int) else None
+            conf = updater.consume_confirmation(token, chat_id=chat_id, message_id=bound_mid)
+            if conf is None:
+                self.commands.send_local(
+                    chat_id,
+                    t("update.confirm_expired", lang, cmd=bidi_ltr("/update apply")),
+                )
                 return []
+            tag = str(conf.get("tag") or "")
+            expected_sha = str(conf.get("commit_sha") or "")
+            expected_digest = str(conf.get("sha256_digest") or "")
             self._edit_or_send(
                 chat_id,
                 msg_id,
@@ -691,13 +719,24 @@ class CallbackHandler:
             )
 
             def _run_apply() -> None:
-                outcome = updater.apply_update(tag, auto=False)
+                outcome = updater.apply_update(
+                    tag,
+                    auto=False,
+                    expected_sha=expected_sha,
+                    expected_digest=expected_digest,
+                )
                 self.commands.send_local(chat_id, format_update_outcome(outcome, lang, auto=False))
 
             if self.config.sync_bg:
                 _run_apply()
             else:
                 threading.Thread(target=_run_apply, name="tg-update-apply", daemon=True).start()
+            return []
+        if tail.startswith("confirm:"):
+            self.commands.send_local(
+                chat_id,
+                t("update.confirm_expired", lang, cmd=bidi_ltr("/update apply")),
+            )
             return []
 
         self.commands.send_local(chat_id, t("callback.stale", lang))

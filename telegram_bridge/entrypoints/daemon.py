@@ -232,7 +232,7 @@ class ListenerDaemon:
                 self.commands.send_local(
                     self.config.owner_id,
                     format_update_available_text(check_res, lang, auto_notify=True),
-                    buttons=build_update_buttons(check_res.latest_tag, lang, confirm_step=True),
+                    buttons=build_update_buttons(check_res.latest_tag, lang, confirm_step=False),
                 )
 
         try:
