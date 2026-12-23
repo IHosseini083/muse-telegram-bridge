@@ -685,7 +685,8 @@ def test_transient_failures_below_cap_and_stranger_never_enter_dlq(tmp_path: Pat
     assert [r["text"] for r in store.read_jsonl(store.paths.inbox)] == ["eventual success"]
     assert not any(m == "sendMessage" and "8100" in str(p.get("text")) for m, p in transport.calls)
 
-    # Stranger update that triggers an exception inside log_dropped never enters DLQ/attempts.
+    # Stranger update that triggers an exception inside log_dropped is attempt-counted and
+    # dead-lettered IDs-only (no stranger text, zero API calls) so offset never wedges.
     def _boom_drop(**_kw: Any) -> None:
         raise OSError("disk hiccup")
 
@@ -695,8 +696,18 @@ def test_transient_failures_below_cap_and_stranger_never_enter_dlq(tmp_path: Pat
     transport.clear()
     transport.queue_response("getUpdates", {"ok": True, "result": [stranger_upd]})
     daemon.poll_once()
-    assert "8200" not in store.read_dispatch_attempts()
+    assert store.read_dispatch_attempts()["8200"]["count"] == 1
+    assert "stranger secret text" not in store.paths.dispatch_attempts.read_text(encoding="utf-8")
     assert store.dead_letter_count() == 0
+    for _ in range(4):
+        transport.queue_response("getUpdates", {"ok": True, "result": [stranger_upd]})
+        daemon.poll_once()
+    assert store.dead_letter_count() == 1
+    assert store.is_update_processed(8200) is True
+    assert "8200" not in store.read_dispatch_attempts()
+    dlq_raw = store.paths.dead_letter.read_text(encoding="utf-8")
+    assert "stranger secret text" not in dlq_raw
+    assert store.read_offset() == 8201
     assert not any(m == "sendMessage" for m, _ in transport.calls)
 
 

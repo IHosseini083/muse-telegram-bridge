@@ -46,6 +46,12 @@ UPDATE_MAX_FILE_BYTES: int = 10 * 1024 * 1024
 UPDATE_MAX_FILES: int = 2000
 DEFAULT_PROBE_MIN_INTERVAL_MIN: int = 15
 MIN_PROBE_INTERVAL_MIN: int = 5
+DEFAULT_HISTORY_RETENTION_DAYS: int = 90
+DEFAULT_ARCHIVE_RETENTION_DAYS: int = 30
+DEFAULT_DEAD_LETTER_RETENTION_DAYS: int = 30
+RETENTION_DAY_CHOICES: tuple[int, ...] = (7, 30, 90, 365)
+MIN_RETENTION_DAYS: int = 1
+MAX_RETENTION_DAYS: int = 3650
 
 _HOSTNAME_RE = re.compile(r"^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
 _CREDENTIAL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
@@ -147,6 +153,9 @@ class TelegramLimits:
     pending_max_items: int = 100
     processed_updates_max: int = 2000
     sent_idempotency_max: int = 500
+    dead_letter_max_items: int = 200
+    old_gz_max_bytes: int = 5 * 1024 * 1024
+    poll_batch_limit: int = 100
     topic_name_max: int = 128
     log_max_bytes: int = 512 * 1024
     log_backup_count: int = 3
@@ -213,6 +222,9 @@ class BridgeTiming:
     photo_menu_ttl_s: float = 600.0
     reminder_late_s: float = 300.0
     reminder_retry_s: float = 30.0
+    reminder_retry_cap_s: float = 1800.0
+    reminder_claim_lease_s: float = 120.0
+    reminder_max_attempts: int = 5
     reminder_snooze_s: float = 600.0
     timer_threshold_s: float = 45.0
     export_retention_s: float = 7 * 86400.0
@@ -655,6 +667,9 @@ class BridgeConfig:
             "auto_update": False,
             "auto_apply": False,
             "update_check_interval_hours": DEFAULT_UPDATE_CHECK_INTERVAL_HOURS,
+            "history_retention_days": DEFAULT_HISTORY_RETENTION_DAYS,
+            "archive_retention_days": DEFAULT_ARCHIVE_RETENTION_DAYS,
+            "dead_letter_retention_days": DEFAULT_DEAD_LETTER_RETENTION_DAYS,
         }
 
     def default_settings(self) -> dict[str, Any]:
@@ -960,3 +975,21 @@ def resolve_max_probes_per_day(settings: Mapping[str, Any]) -> int:
         if parsed > 0:
             return parsed
     return derive_max_probes_per_day(settings.get("probe_min_interval_min"))
+
+
+def normalize_retention_days(value: Any, fallback: int) -> int:
+    """Normalize a retention-days setting; invalid values fall back to `fallback`."""
+    if isinstance(value, bool):
+        return fallback
+    if isinstance(value, int):
+        val = value
+    elif isinstance(value, str) and value.strip():
+        try:
+            val = int(value.strip())
+        except ValueError:
+            return fallback
+    else:
+        return fallback
+    if val <= 0:
+        return fallback
+    return max(MIN_RETENTION_DAYS, min(MAX_RETENTION_DAYS, val))

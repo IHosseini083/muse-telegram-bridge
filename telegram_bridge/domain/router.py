@@ -31,6 +31,7 @@ from telegram_bridge.domain.voice import (
     precheck_voice_media,
 )
 from telegram_bridge.logging_utils import (
+    RepeatedEventAggregator,
     correlation_id,
     correlation_scope,
     current_correlation_id,
@@ -254,9 +255,41 @@ class UpdateRouter:
         self.updater = updater
         self._last_overflow_alert_ts = 0.0
         self._last_drop_alert_ts = 0.0
+        self._drop_agg = RepeatedEventAggregator(window_s=60.0)
         self._voice_queue: queue.Queue[str | None] = queue.Queue()
         self._voice_thread: threading.Thread | None = None
         self._voice_lock = threading.Lock()
+
+    def _emit_drop_summary(self, summary: Mapping[str, Any]) -> None:
+        suppressed = int(summary.get("suppressed_count") or 0)
+        reason = str(summary.get("reason") or "not_owner")
+        from_id = summary.get("from_id")
+        chat_id = summary.get("chat_id")
+        update_id = summary.get("update_id")
+        self.store.log_dropped(
+            update_id=update_id,
+            reason=reason,
+            from_id=from_id,
+            chat_id=chat_id,
+            suppressed_count=suppressed,
+        )
+        log_event(
+            _LOGGER,
+            logging.INFO,
+            "update_dropped_summary",
+            update_id=update_id,
+            reason=reason,
+            from_id=from_id,
+            chat_id=chat_id,
+            suppressed_count=suppressed,
+        )
+
+    def flush_drop_summaries(self, *, now: float | None = None, force: bool = False) -> int:
+        """Flush expired coalesced non-owner drop summaries (IDs-only)."""
+        summaries = self._drop_agg.flush(now=now, force=force)
+        for summary in summaries:
+            self._emit_drop_summary(summary)
+        return len(summaries)
 
     def _record_owner_interaction(self) -> None:
         if self.heartbeat is not None:
@@ -291,23 +324,39 @@ class UpdateRouter:
         if not self.firewall.is_owner(sid):
             # HARD INVARIANT: non-owners get ZERO API calls, ZERO queued items, IDs-only log.
             reason = "not_owner" if sid is not None else "unsupported"
-            self.store.log_dropped(
-                update_id=uid,
-                reason=reason,
-                from_id=sid,
-                chat_id=drop_chat_id,
-            )
             if self.metrics is not None:
                 self.metrics.inc_labeled("dropped_reasons", reason)
-            log_event(
-                _LOGGER,
-                logging.INFO,
-                "update_dropped",
-                update_id=uid,
-                reason=reason,
-                from_id=sid,
-                chat_id=drop_chat_id,
+            should_emit, summary = self._drop_agg.record(
+                (reason, sid, drop_chat_id),
+                fields={
+                    "update_id": uid,
+                    "reason": reason,
+                    "from_id": sid,
+                    "chat_id": drop_chat_id,
+                },
             )
+            if should_emit:
+                try:
+                    self.store.log_dropped(
+                        update_id=uid,
+                        reason=reason,
+                        from_id=sid,
+                        chat_id=drop_chat_id,
+                    )
+                except Exception:
+                    self._drop_agg.clear((reason, sid, drop_chat_id))
+                    raise
+                log_event(
+                    _LOGGER,
+                    logging.INFO,
+                    "update_dropped",
+                    update_id=uid,
+                    reason=reason,
+                    from_id=sid,
+                    chat_id=drop_chat_id,
+                )
+            elif summary is not None:
+                self._emit_drop_summary(summary)
             return []
 
         if self.metrics is not None:

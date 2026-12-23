@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import html
+import logging
 import re
 import time
 import uuid
@@ -11,12 +12,14 @@ from datetime import datetime, timedelta
 from typing import Any, cast
 
 from telegram_bridge.config import DEFAULT_TIMEZONE, BridgeConfig
+from telegram_bridge.logging_utils import get_logger, log_event
 from telegram_bridge.models import ReminderRecord
 from telegram_bridge.presentation.i18n import t
 from telegram_bridge.state.store import StateStore
 from telegram_bridge.transport.protocol import ApiResponse
 from telegram_bridge.tz import resolve_owner_timezone, validate_timezone
 
+_LOGGER = get_logger("telegram_bridge.reminders")
 FA_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
 
 _REL_MIN_RE = re.compile(
@@ -183,13 +186,31 @@ class ReminderService:
             if action in ("done", "close"):
                 updated = dict(rec)
                 updated["done"] = True
+                for k in (
+                    "delivering_token",
+                    "delivering_since",
+                    "claim_ts",
+                    "attempts",
+                    "failed",
+                    "failed_at",
+                ):
+                    updated.pop(k, None)
                 out[rid] = updated
                 affected[0] = cast(ReminderRecord, updated)
             elif action == "snz":
                 updated = dict(rec)
                 updated["ts"] = current_ts + self.config.timing.reminder_snooze_s
                 updated["done"] = False
-                updated.pop("delivered", None)
+                for k in (
+                    "delivered",
+                    "delivering_token",
+                    "delivering_since",
+                    "claim_ts",
+                    "attempts",
+                    "failed",
+                    "failed_at",
+                ):
+                    updated.pop(k, None)
                 out[rid] = updated
                 affected[0] = cast(ReminderRecord, updated)
             elif action == "del":
@@ -205,25 +226,57 @@ class ReminderService:
         now: float,
         send_fn: Callable[..., ApiResponse],
     ) -> int:
-        """Deliver due reminders without clobbering reminders added during network I/O."""
-        snapshot = self.store.read_dict(self.store.paths.reminders)
-        due: list[tuple[str, dict[str, Any]]] = []
-        for rid, rec in snapshot.items():
-            if not isinstance(rec, dict):
-                continue
-            if rec.get("done") or rec.get("delivered"):
-                continue
-            ts = rec.get("ts")
-            if isinstance(ts, (int, float)) and float(ts) <= now:
-                due.append((str(rid), rec))
+        """Deliver due reminders using claim-before-send, snooze-safe finalize, and backoff."""
+        lease_s = max(1.0, float(self.config.timing.reminder_claim_lease_s))
+        max_attempts = max(1, int(self.config.timing.reminder_max_attempts))
+        retry_base = max(1.0, float(self.config.timing.reminder_retry_s))
+        retry_cap = max(retry_base, float(self.config.timing.reminder_retry_cap_s))
+
+        claimed: list[tuple[str, dict[str, Any], str, float]] = []
+
+        def _claim(cur: dict[str, Any]) -> dict[str, Any]:
+            changed = False
+            out = dict(cur)
+            for rid, rec in cur.items():
+                if not isinstance(rec, dict):
+                    continue
+                if rec.get("done") or rec.get("delivered"):
+                    continue
+                ts = rec.get("ts")
+                if not isinstance(ts, (int, float)) or float(ts) > now:
+                    continue
+                active_token = rec.get("delivering_token")
+                delivering_since = rec.get("delivering_since")
+                if (
+                    isinstance(active_token, str)
+                    and active_token
+                    and isinstance(delivering_since, (int, float))
+                    and (now - float(delivering_since)) < lease_s
+                ):
+                    continue
+                token = uuid.uuid4().hex[:12]
+                claim_ts = float(ts)
+                updated = {
+                    **rec,
+                    "delivering_token": token,
+                    "delivering_since": now,
+                    "claim_ts": claim_ts,
+                }
+                out[rid] = updated
+                claimed.append((str(rid), updated, token, claim_ts))
+                changed = True
+            return out if changed else cur
+
+        self.store.update_dict(self.store.paths.reminders, _claim)
+        if not claimed:
+            return 0
 
         delivered_count = 0
         ui_lang = self.store.resolve_language()
-        for rid, rec in due:
-            scheduled = float(rec["ts"])
+        for rid, rec, token, claim_ts in claimed:
             late = (
                 t("reminder.late_note", ui_lang)
-                if now - scheduled > self.config.timing.reminder_late_s
+                if now - claim_ts > self.config.timing.reminder_late_s
                 else ""
             )
             body = t(
@@ -246,22 +299,62 @@ class ReminderService:
                 ],
             )
             ok = bool(res.get("ok"))
-            if ok:
-                delivered_count += 1
+            finalized_ok = [False]
+            exhausted_attempts = [0]
 
-            def _mark(
-                cur: dict[str, Any], target_id: str = rid, succeeded: bool = ok
+            def _finalize(
+                cur: dict[str, Any],
+                target_id: str = rid,
+                tok: str = token,
+                orig_ts: float = claim_ts,
+                succeeded: bool = ok,
+                ok_flag: list[bool] = finalized_ok,
+                exh_flag: list[int] = exhausted_attempts,
             ) -> dict[str, Any]:
                 existing = cur.get(target_id)
                 if not isinstance(existing, dict):
                     return cur
+                # Never clobber concurrent snooze, done, delete, or reclaimed lease.
+                if existing.get("done") or existing.get("delivering_token") != tok:
+                    return cur
+                cur_ts = existing.get("ts")
+                if not isinstance(cur_ts, (int, float)) or float(cur_ts) != orig_ts:
+                    return cur
                 updated = dict(existing)
+                updated.pop("delivering_token", None)
+                updated.pop("delivering_since", None)
+                updated.pop("claim_ts", None)
                 if succeeded:
                     updated["delivered"] = now
+                    updated.pop("attempts", None)
+                    ok_flag[0] = True
                 else:
-                    updated["ts"] = now + self.config.timing.reminder_retry_s
+                    raw_att = updated.get("attempts", 0)
+                    prev_att = (
+                        raw_att if isinstance(raw_att, int) and not isinstance(raw_att, bool) else 0
+                    )
+                    attempts = max(0, prev_att) + 1
+                    updated["attempts"] = attempts
+                    if attempts >= max_attempts:
+                        updated["failed"] = True
+                        updated["done"] = True
+                        updated["failed_at"] = now
+                        exh_flag[0] = attempts
+                    else:
+                        delay = min(retry_base * (2 ** (attempts - 1)), retry_cap)
+                        updated["ts"] = now + delay
                 return {**cur, target_id: updated}
 
-            self.store.update_dict(self.store.paths.reminders, _mark)
+            self.store.update_dict(self.store.paths.reminders, _finalize)
+            if finalized_ok[0]:
+                delivered_count += 1
+            elif exhausted_attempts[0] > 0:
+                log_event(
+                    _LOGGER,
+                    logging.WARNING,
+                    "reminder_failed",
+                    reminder_id=rid,
+                    attempts=exhausted_attempts[0],
+                )
 
         return delivered_count

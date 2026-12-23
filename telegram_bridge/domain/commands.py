@@ -77,6 +77,7 @@ PRIVATE_ONLY_COMMANDS: frozenset[str] = frozenset(
         "/topic",
         "/new",
         "/undo",
+        "/privacy",
     }
 )
 

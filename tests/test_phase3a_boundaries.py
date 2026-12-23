@@ -255,6 +255,7 @@ def test_private_only_commands_blocked_in_group(bridge_env: BridgeEnv, cmd: str)
         "verb:quiet",
         "cred_done:gh",
         "save:0",
+        "priv:ask:history",
         "cmd:settings",
         "cmd:status",
     ],

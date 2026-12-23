@@ -721,6 +721,34 @@ FA_CATALOG: dict[str, str] = {
     "panel.groups.btn.revoke_all": "🗑 لغو همه گروه‌ها",
     "panel.groups.revoked_one": "✅ مجوز گروه {chat_id} لغو شد.",
     "panel.groups.revoked_all": "✅ مجوز {count} گروه فعال لغو شد.",
+    # Privacy & retention
+    "privacy.header": "🔒 <b>حریم خصوصی و نگهداری داده</b>\n{retention}\n\n{rows}",
+    "privacy.retention_line": (
+        f"نگهداری: تاریخچه {LRI}{{history_days}}d{PDI} · آرشیو {LRI}{{archive_days}}d{PDI} · "
+        f"صف خطا {LRI}{{dlq_days}}d{PDI}"
+    ),
+    "privacy.row": "• {label}: {count} مورد · {size} · قدیمی‌ترین: {oldest}",
+    "privacy.oldest_none": "—",
+    "privacy.class.history": "تاریخچه",
+    "privacy.class.archive": "آرشیو ورودی",
+    "privacy.class.dead_letter": "صف خطا",
+    "privacy.class.dropped": "گزارش ردشده‌ها",
+    "privacy.class.all": "همه موارد بالا",
+    "privacy.btn.purge_history": "🗑 پاک تاریخچه",
+    "privacy.btn.purge_archive": "🗑 پاک آرشیو",
+    "privacy.btn.purge_dlq": "🗑 پاک صف خطا",
+    "privacy.btn.purge_dropped": "🗑 پاک ردشده‌ها",
+    "privacy.btn.purge_all": "🧹 پاک‌سازی همه",
+    "privacy.btn.cycle_ret": "⏱ تغییر مدت نگهداری",
+    "privacy.btn.confirm": "✅ بله، پاک کن",
+    "privacy.btn.cancel": "❌ لغو",
+    "privacy.confirm_prompt": (
+        "⚠️ <b>تأیید پاک‌سازی</b>\n"
+        "مطمئنی می‌خواهی «{label}» را برای همیشه پاک کنی؟\n"
+        "تنظیمات، یادآورها، ذخیره‌شده‌ها و آفست دست‌نخورده می‌مانند."
+    ),
+    "privacy.purged": "✅ پاک‌سازی «{label}» انجام شد ({count} مورد).",
+    "privacy.cancelled": "↩️ پاک‌سازی لغو شد.",
 }
 
 EN_CATALOG: dict[str, str] = {
@@ -1382,6 +1410,33 @@ EN_CATALOG: dict[str, str] = {
     "panel.groups.btn.revoke_all": "🗑 Revoke all groups",
     "panel.groups.revoked_one": "✅ Revoked allowance for group {chat_id}.",
     "panel.groups.revoked_all": "✅ Revoked {count} active group allowance(s).",
+    # Privacy & retention
+    "privacy.header": "🔒 <b>Privacy &amp; Data Retention</b>\n{retention}\n\n{rows}",
+    "privacy.retention_line": (
+        "Retention: history {history_days}d · archive {archive_days}d · DLQ {dlq_days}d"
+    ),
+    "privacy.row": "• {label}: {count} item(s) · {size} · oldest: {oldest}",
+    "privacy.oldest_none": "—",
+    "privacy.class.history": "History",
+    "privacy.class.archive": "Inbox archive",
+    "privacy.class.dead_letter": "Dead-letter queue",
+    "privacy.class.dropped": "Dropped-update log",
+    "privacy.class.all": "All listed classes",
+    "privacy.btn.purge_history": "🗑 History",
+    "privacy.btn.purge_archive": "🗑 Archive",
+    "privacy.btn.purge_dlq": "🗑 DLQ",
+    "privacy.btn.purge_dropped": "🗑 Dropped",
+    "privacy.btn.purge_all": "🧹 Purge all",
+    "privacy.btn.cycle_ret": "⏱ Retention",
+    "privacy.btn.confirm": "✅ Yes, purge",
+    "privacy.btn.cancel": "❌ Cancel",
+    "privacy.confirm_prompt": (
+        "⚠️ <b>Confirm Purge</b>\n"
+        "Permanently delete “{label}”?\n"
+        "Settings, reminders, saved items, and offset are untouched."
+    ),
+    "privacy.purged": "✅ Purged “{label}” ({count} item(s)).",
+    "privacy.cancelled": "↩️ Purge cancelled.",
 }
 
 CATALOGS: dict[Locale, dict[str, str]] = {
@@ -1603,6 +1658,12 @@ COMMAND_CATALOG: tuple[CommandMeta, ...] = (
         desc_en="🕒 Owner timezone",
         args_fa="Asia/Tehran",
         args_en="Asia/Tehran",
+    ),
+    CommandMeta(
+        name="privacy",
+        group="settings",
+        desc_fa="🔒 حریم خصوصی و نگهداری",
+        desc_en="🔒 Privacy & data retention",
     ),
     # diagnostics (7)
     CommandMeta(
