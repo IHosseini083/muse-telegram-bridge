@@ -864,6 +864,27 @@ def _restore_tree_modes(saved: list[tuple[Path, int]]) -> None:
             os.chmod(path, mode)
 
 
+def _tree_snapshot(root: Path) -> dict[str, tuple[int, str]]:
+    """Map relative path -> (size, sha256) for every regular file under root.
+
+    Used to detect staged-tree mutation during sandboxed verification even
+    when the process runs as root, where read-only permission bits do not
+    block writes.
+    """
+    snap: dict[str, tuple[int, str]] = {}
+    for cur_root, _dirs, files in os.walk(root, followlinks=False):
+        for fname in files:
+            fpath = Path(cur_root) / fname
+            if fpath.is_symlink():
+                continue
+            try:
+                data = fpath.read_bytes()
+            except OSError:
+                continue
+            snap[str(fpath.relative_to(root))] = (len(data), hashlib.sha256(data).hexdigest())
+    return snap
+
+
 def _extract_slsa_workflow_uri(predicate: Any) -> str:
     """Extract normalized GitHub workflow URI from SLSA v1 or v0.2 in-toto predicate."""
     if not isinstance(predicate, dict):
@@ -943,6 +964,7 @@ class LocalUpdateRuntimeOps:
 
         sandbox_tmp = Path(tempfile.mkdtemp(prefix="upd_sbx_"))
         saved_modes: list[tuple[Path, int]] = []
+        before = _tree_snapshot(staged_dir)
         try:
             if os.name == "posix":
                 os.chmod(sandbox_tmp, 0o700)
@@ -963,6 +985,18 @@ class LocalUpdateRuntimeOps:
                 timeout=30,
                 check=False,
             )
+            after = _tree_snapshot(staged_dir)
+            if after != before:
+                # Remove files created during verification (root bypasses
+                # read-only bits, so detection must also clean up).
+                for rel in after.keys() - before.keys():
+                    with contextlib.suppress(OSError):
+                        (staged_dir / rel).unlink()
+                return VerificationResult(
+                    False,
+                    "sandbox_import",
+                    "staged tree mutated during sandboxed verification",
+                )
             if proc.returncode != 0:
                 detail = scrub_secrets((proc.stdout + "\n" + proc.stderr).strip())[-300:]
                 return VerificationResult(
