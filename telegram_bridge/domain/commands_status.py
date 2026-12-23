@@ -64,19 +64,22 @@ class StatusCommands:
         registry.register(("/test",), group="status", handler=self._cmd_test)
 
     def _cmd_menu(
-        self, _msg: Mapping[str, Any], chat_id: int | str, _args: str, lang: str
+        self, msg: Mapping[str, Any], chat_id: int | str, _args: str, lang: str
     ) -> list[InboxItem]:
+        reply_to = msg.get("message_id") if str(chat_id) != str(self.ctx.config.owner_id) else None
         self.ctx.send_local(
             chat_id,
             t("menu.greeting", lang),
             buttons=build_menu_buttons(lang),
+            reply_to=reply_to,
         )
         return []
 
     def _cmd_help(
-        self, _msg: Mapping[str, Any], chat_id: int | str, _args: str, lang: str
+        self, msg: Mapping[str, Any], chat_id: int | str, _args: str, lang: str
     ) -> list[InboxItem]:
-        self.ctx.send_local(chat_id, render_help(lang))
+        reply_to = msg.get("message_id") if str(chat_id) != str(self.ctx.config.owner_id) else None
+        self.ctx.send_local(chat_id, render_help(lang), reply_to=reply_to)
         return []
 
     def _cmd_panel(
@@ -380,10 +383,19 @@ class StatusCommands:
             body += "\n" + t("hb.unproven_notice", lang)
         grants = self.ctx.approvals.list_grants(now)
         if grants:
-            listing = ", ".join(
-                f"{bidi_ltr(html.escape(cat))} ({max(1, int((exp - now) // 60))}m)"
-                for cat, exp in sorted(grants.items())
-            )
+            parts: list[str] = []
+            for digest, rec in sorted(
+                grants.items(),
+                key=lambda pair: (
+                    str(pair[1].get("scope_label") or pair[1].get("category") or pair[0]),
+                    pair[0],
+                ),
+            ):
+                label = str(rec.get("scope_label") or rec.get("category") or digest)
+                exp_ts = float(rec.get("expires_at") or now)
+                mins = max(1, int((exp_ts - now) // 60))
+                parts.append(f"{bidi_ltr(html.escape(label))} ({bidi_ltr(f'{mins}m')})")
+            listing = ", ".join(parts)
         else:
             listing = t("status.grants.none", lang)
         return body + "\n" + t("status.grants", lang, grants=listing)

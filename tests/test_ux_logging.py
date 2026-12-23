@@ -69,7 +69,10 @@ def test_panel_hub_navigation_and_grant_revocation_flow(bridge_env: BridgeEnv) -
                 },
             }
         )
-    assert bridge_env.daemon.approvals.is_granted("deploy") is False
+    assert (
+        bridge_env.daemon.approvals.is_granted("deploy", target="Deploy", chat_id=owner, task_id=10)
+        is False
+    )
     last_edit = [p for m, p in bridge_env.transport.calls if m == "editMessageText"][-1]
     assert "revoked" in last_edit["text"].lower()
 

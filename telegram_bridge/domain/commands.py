@@ -59,6 +59,7 @@ PRIVATE_ONLY_COMMANDS: frozenset[str] = frozenset(
         "/prompts",
         "/files",
         "/panel",
+        "/status",
         "/diag",
         "/doctor",
         "/settings",
@@ -163,7 +164,7 @@ class CommandHandler:
     def _is_private_owner_chat(self, chat_id: int | str, chat_type: str | None) -> bool:
         if not self.config.is_owner_configured:
             return False
-        if chat_type not in (None, "", "private"):
+        if chat_type != "private":
             return False
         return not isinstance(chat_id, bool) and str(chat_id) == str(self.config.owner_id)
 
@@ -305,5 +306,6 @@ class CommandHandler:
                     return []
 
             log_event(_LOGGER, logging.INFO, "command_handled", command=cmd, group="unknown")
-            self.send_local(chat_id, t("cmd.unknown", lang))
+            reply_to = msg_id if str(chat_id) != str(self.config.owner_id) else None
+            self.send_local(chat_id, t("cmd.unknown", lang), reply_to=reply_to)
             return []

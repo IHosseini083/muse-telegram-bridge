@@ -78,6 +78,7 @@ class TelegramGateway:
             self.thinking,
             resolve_thread_fn=self.sender.resolve_thread,
             send_text_fn=self.send_text,
+            secret_guard=self.thinking.streamer.secret_guard,
         )
 
     def _resolve_thread(

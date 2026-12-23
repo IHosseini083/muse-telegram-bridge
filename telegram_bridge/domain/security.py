@@ -5,31 +5,30 @@ from __future__ import annotations
 import os
 import re
 import urllib.parse
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from telegram_bridge.config import BridgeConfig
 from telegram_bridge.errors import SecurityError
-
-# Matches Telegram bot tokens (even when ending with '-'), API keys, PEM keys,
-# and English/Persian password/token assignments.
-SECRET_RE: re.Pattern[str] = re.compile(
-    r"("
-    r"(?<![A-Za-z0-9_-])\d{6,15}:[A-Za-z0-9_-]{30,}(?![A-Za-z0-9_-])"
-    r"|\b(?:sk|rk)-(?:proj-|ant-|live_|test_)?[A-Za-z0-9_-]{20,}"
-    r"|\b(?:sk|rk)_live_[A-Za-z0-9]{16,}"
-    r"|\bgh[pousr]_[A-Za-z0-9]{30,}"
-    r"|\bgithub_pat_[A-Za-z0-9_]{30,}"
-    r"|\bglpat-[A-Za-z0-9_-]{20,}"
-    r"|\bhf_[A-Za-z0-9]{20,}"
-    r"|\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"
-    r"|\bxox[abprs]-[A-Za-z0-9-]{10,}"
-    r"|\bAIza[A-Za-z0-9_-]{30,}"
-    r"|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"
-    r"|(?i:(?:password|passwd|pass|api[_-]?key|secret|token|"
-    r"رمز[\s\u200c]*عبور|کلمه[\s\u200c]*عبور|گذرواژه|رمز|پسورد|توکن)\s*[:=：]\s*\S{4,})"
-    r")"
+from telegram_bridge.logging_utils import (
+    OUTBOUND_CONTENT_METHODS,
+    SECRET_RE,
+    contains_secret,
+    contains_secret_in_outbound,
+    contains_secret_in_value,
+    scrub_secrets,
+    scrub_value,
 )
+
+__all__ = [
+    "OUTBOUND_CONTENT_METHODS",
+    "SECRET_RE",
+    "OwnerFirewall",
+    "SecretGuard",
+    "sanitize_code_lang",
+    "sanitize_temp_filename",
+    "validate_https_url",
+]
 
 _LANG_SAFE_RE = re.compile(r"[^a-zA-Z0-9_+-]")
 
@@ -77,11 +76,7 @@ class OwnerFirewall:
             if isinstance(chat, Mapping):
                 cid = chat.get("id")
                 ctype = chat.get("type")
-                if (
-                    isinstance(cid, int)
-                    and not isinstance(cid, bool)
-                    and ctype in (None, "private")
-                ):
+                if isinstance(cid, int) and not isinstance(cid, bool) and ctype == "private":
                     return cid, "stopped_message_generation", cid
                 return None, "stopped_message_generation", cid
             return None, "stopped_message_generation", None
@@ -155,17 +150,103 @@ class OwnerFirewall:
         return False
 
 
+_INBOX_CONTENT_FIELDS: tuple[str, ...] = (
+    "text",
+    "reply_to_text",
+    "quoted_part",
+    "forwarded_from",
+    "answer_text",
+    "buttons_message_text",
+    "document",
+    "reply_document",
+    "contact",
+    "venue",
+    "location",
+    "poll",
+    "inline_task",
+    "audio",
+    "voice_media",
+    "reply_voice",
+    "plan",
+    "title",
+    "documents",
+)
+
+
 class SecretGuard:
-    """Detects accidental secrets/tokens in owner messages before queueing or logging."""
+    """Central secret policy covering ingress, inbox persistence, logs, and outbound sends."""
 
     def __init__(self, pattern: re.Pattern[str] = SECRET_RE) -> None:
         self._pattern = pattern
 
     def contains_secret(self, text: str | None) -> bool:
-        """Return True if text matches any known secret/token/password pattern."""
-        if not text:
-            return False
-        return bool(self._pattern.search(text))
+        """Return True if text (or HTML-stripped text) matches any secret/token/password pattern."""
+        return contains_secret(text, self._pattern)
+
+    def redact_text(self, text: str) -> str:
+        """Redact all canonical secret patterns from text."""
+        return scrub_secrets(text)
+
+    def contains_secret_in_value(self, value: Any) -> bool:
+        """Recursively scan strings inside nested dicts, lists, tuples, and sets."""
+        return contains_secret_in_value(value, self._pattern)
+
+    def _scan_message_fields(self, msg: Mapping[str, Any]) -> bool:
+        for key in ("text", "caption", "forward_sender_name"):
+            val = msg.get(key)
+            if isinstance(val, str) and self.contains_secret(val):
+                return True
+        doc = msg.get("document")
+        if isinstance(doc, Mapping) and self.contains_secret_in_value(doc.get("file_name")):
+            return True
+        audio = msg.get("audio")
+        if isinstance(audio, Mapping):
+            for akey in ("file_name", "title", "performer"):
+                if self.contains_secret_in_value(audio.get(akey)):
+                    return True
+        quote = msg.get("quote")
+        if isinstance(quote, Mapping) and self.contains_secret_in_value(quote.get("text")):
+            return True
+        for nested_key in (
+            "forward_origin",
+            "forward_from",
+            "forward_from_chat",
+            "location",
+            "venue",
+            "contact",
+            "poll",
+        ):
+            nested = msg.get(nested_key)
+            if nested and self.contains_secret_in_value(nested):
+                return True
+        return False
+
+    def scan_message(self, message: Mapping[str, Any]) -> bool:
+        """Scan every ingress field of a Telegram message (reply, quote, forward, media, poll)."""
+        if self._scan_message_fields(message):
+            return True
+        reply_to = message.get("reply_to_message")
+        return bool(isinstance(reply_to, Mapping) and self._scan_message_fields(reply_to))
+
+    def sanitize_inbox_item(self, item: Mapping[str, Any]) -> dict[str, Any]:
+        """Defense-in-depth scrub of content fields before persisting to inbox or history."""
+        out: dict[str, Any] = dict(item)
+        for field in _INBOX_CONTENT_FIELDS:
+            if field in out:
+                out[field] = scrub_value(out[field])
+        return out
+
+    def contains_secret_in_outbound(
+        self,
+        method: str,
+        payload: Mapping[str, Any],
+        *,
+        filenames: Sequence[str] = (),
+    ) -> bool:
+        """Return True if an outbound Telegram API call or upload filename carries a secret."""
+        return contains_secret_in_outbound(
+            method, payload, filenames=filenames, pattern=self._pattern
+        )
 
 
 def validate_https_url(url: str) -> str:

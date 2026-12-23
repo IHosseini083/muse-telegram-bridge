@@ -11,9 +11,11 @@ from pathlib import Path
 from typing import Any
 
 from telegram_bridge.config import BridgeConfig
+from telegram_bridge.domain.security import SecretGuard
 from telegram_bridge.domain.thinking import ThinkingManager
+from telegram_bridge.errors import ErrorClass
 from telegram_bridge.logging_utils import correlation_scope, get_logger, log_event
-from telegram_bridge.presentation.html_render import html_split, visible_len
+from telegram_bridge.presentation.html_render import html_split, strip_html, visible_len
 from telegram_bridge.state.store import StateStore
 from telegram_bridge.transport.protocol import ApiResponse, TelegramTransport
 
@@ -76,6 +78,7 @@ class GatewayMedia:
         *,
         resolve_thread_fn: Callable[[int | str, int | str | None, int | str | None], int | None],
         send_text_fn: Callable[..., ApiResponse],
+        secret_guard: SecretGuard | None = None,
     ) -> None:
         self.config = config
         self.store = store
@@ -83,6 +86,24 @@ class GatewayMedia:
         self.thinking = thinking
         self._resolve_thread = resolve_thread_fn
         self._send_text = send_text_fn
+        self.secret_guard = secret_guard or thinking.streamer.secret_guard
+
+    def _has_media_secret(self, caption: str | None, filenames: Sequence[str]) -> bool:
+        if caption and (
+            self.secret_guard.contains_secret(caption)
+            or self.secret_guard.contains_secret(strip_html(caption))
+        ):
+            return True
+        return any(self.secret_guard.contains_secret(name) for name in filenames if name)
+
+    def _secret_blocked(self, surface: str) -> ApiResponse:
+        log_event(_LOGGER, logging.WARNING, "secret_blocked", surface=surface)
+        return {
+            "ok": False,
+            "secret_blocked": True,
+            "error_class": ErrorClass.FORBIDDEN.value,
+            "description": "outbound content blocked by secret policy",
+        }
 
     def send_media(
         self,
@@ -104,6 +125,15 @@ class GatewayMedia:
         with correlation_scope(chat_id, task_id):
             if self.store.is_cancelled(chat_id, task_id):
                 return {"ok": False, "cancelled": True}
+
+            fpath = Path(path)
+            if self._has_media_secret(caption, (fpath.name,)):
+                if not no_thinking:
+                    th_state = self.thinking.consume_state(chat_id, task_id)
+                    self.thinking.finalize_bubble(
+                        chat_id, th_state, outcome="failed", reason="secret blocked"
+                    )
+                return self._secret_blocked(f"send_media:{kind}")
 
             method_map = {
                 "photo": "sendPhoto",
@@ -149,7 +179,6 @@ class GatewayMedia:
             if above and kind in ("photo", "video", "animation"):
                 extra["show_caption_above_media"] = True
 
-            fpath = Path(path)
             if kind == "video":
                 extra["supports_streaming"] = True
                 extra.update(probe_video_metadata(fpath))
@@ -190,10 +219,17 @@ class GatewayMedia:
             if self.store.is_cancelled(chat_id, reply_to):
                 return {"ok": False, "cancelled": True}
 
+            capped_paths = [Path(p) for p in list(paths)[: self.config.limits.album_max_items]]
+            if self._has_media_secret(caption, [p.name for p in capped_paths]):
+                th_state = self.thinking.consume_state(chat_id, reply_to)
+                self.thinking.finalize_bubble(
+                    chat_id, th_state, outcome="failed", reason="secret blocked"
+                )
+                return self._secret_blocked("send_album")
+
             th_state = self.thinking.consume_state(chat_id, reply_to)
             self.thinking.finalize_bubble(chat_id, th_state, outcome="completed")
 
-            capped_paths = [Path(p) for p in list(paths)[: self.config.limits.album_max_items]]
             media: list[dict[str, Any]] = []
             overflow_caption: str | None = None
             for idx, fpath in enumerate(capped_paths):
