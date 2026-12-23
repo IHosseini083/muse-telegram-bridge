@@ -163,28 +163,29 @@ def test_daemon_startup_runs_set_profile_and_survives_api_failure(bridge_env: Br
     assert {p.get("language_code") for p in set_cmd_calls} == {"fa", "en", None}
     assert any(m == "setChatMenuButton" for m, _ in transport.calls)
     get_cmd_calls = [p for m, p in transport.calls if m == "getMyCommands"]
-    assert {p.get("language_code") for p in get_cmd_calls} == {"fa", "en", None}
+    assert get_cmd_calls == []
 
     expected_n = len(COMMAND_CATALOG)
     assert len(transport.bot_commands["fa"]) == expected_n
     assert len(transport.bot_commands["en"]) == expected_n
     assert len(transport.bot_commands["default"]) == expected_n
 
-    # API failure response returns False without raising
+    # API failure response returns False without raising (force=True bypasses hash gate)
     transport.queue_response(
         "setMyCommands", {"ok": False, "error_code": 500, "description": "err"}
     )
-    assert daemon.sync_profile_on_startup() is False
+    assert daemon.sync_profile_on_startup(force=True) is False
 
     # Exception in gateway.set_profile returns False without raising
     orig_set_profile = daemon.gateway.set_profile
 
-    def _boom() -> dict[str, Any]:
+    def _boom(*, verify: bool = False) -> dict[str, Any]:
+        _ = verify
         raise RuntimeError("network down")
 
     daemon.gateway.set_profile = _boom  # type: ignore[method-assign]
     try:
-        assert daemon.sync_profile_on_startup() is False
+        assert daemon.sync_profile_on_startup(force=True) is False
     finally:
         daemon.gateway.set_profile = orig_set_profile  # type: ignore[method-assign]
 

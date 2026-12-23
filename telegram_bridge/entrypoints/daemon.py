@@ -16,6 +16,7 @@ from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from typing import Any
 
+from telegram_bridge import __version__
 from telegram_bridge.config import (
     ALLOWED_UPDATES,
     BridgeConfig,
@@ -42,7 +43,7 @@ from telegram_bridge.domain.updater import (
     UpdateRuntimeOps,
     UpdateService,
 )
-from telegram_bridge.entrypoints.gateway import TelegramGateway
+from telegram_bridge.entrypoints.gateway import TelegramGateway, compute_profile_hash
 from telegram_bridge.errors import (
     ErrorClass,
     FutureSchemaError,
@@ -60,7 +61,7 @@ from telegram_bridge.models import InboxItem
 from telegram_bridge.presentation.i18n import bidi_ltr, t
 from telegram_bridge.presentation.keyboards import build_keyboard, build_update_buttons
 from telegram_bridge.state.metrics import MetricsStore
-from telegram_bridge.state.store import StateStore
+from telegram_bridge.state.store import _IDEMPOTENCY_TTL_S, StateStore
 from telegram_bridge.transport.client import TelegramClient
 from telegram_bridge.transport.protocol import TelegramTransport
 
@@ -485,10 +486,13 @@ class ListenerDaemon:
         if current_ts - self._last_rotate_ts > self.config.timing.rotate_interval_s:
             self._last_rotate_ts = current_ts
             self.store.rotate_all(current_ts)
+        flush_logs_fn = getattr(self.transport, "flush_log_summaries", None)
+        if callable(flush_logs_fn):
+            flush_logs_fn()
         self.metrics.flush()
 
         # Show typing indicator per active processing chat (stop when done, waiting on approval,
-        # or sitting asleep in the queue past wake grace).
+        # when a visible bubble/draft is active, or sitting asleep in the queue past wake grace).
         pending = self.store.read_pending()
         thinking_snap = self.store.read_dict(self.store.paths.thinking) if pending else {}
         inbox_keys = self.store.inbox_key_set() if pending else set()
@@ -507,6 +511,13 @@ class ListenerDaemon:
             if self.thinking.has_active_approval(chat_target, src, now=current_ts):
                 continue
             th_rec = thinking_snap.get(key) if isinstance(thinking_snap.get(key), dict) else {}
+            if (
+                isinstance(th_rec, dict)
+                and not th_rec.get("done")
+                and th_rec.get("mode") in ("bubble", "draft")
+                and (th_rec.get("bubble_id") or th_rec.get("draft_id"))
+            ):
+                continue
             if (
                 key in inbox_keys
                 and not presence_snap.muse_verified_online
@@ -644,16 +655,29 @@ class ListenerDaemon:
         items: list[InboxItem] = []
         queued_uids: list[int] = []
         local_done_uids: list[int] = []
+        local_batch_uids: list[int] = []
         deduped_uids: list[int] = []
         dead_lettered_uids: list[int] = []
         pending_dead_letter_alerts: list[tuple[int, int]] = []
         retry_updates: list[dict[str, Any]] = []
         contiguous_ok_uid: int | None = None
         hit_failure = False
+        batch_now = time.time()
         attempts_snapshot = self.store.read_dispatch_attempts() if updates else {}
+        processed_snapshot: set[str] = set()
+        dead_letter_snapshot: set[str] = set()
+        if updates:
+            raw_processed = self.store.read_dict(self.store.paths.processed_updates)
+            processed_snapshot = {
+                str(k)
+                for k, v in raw_processed.items()
+                if isinstance(v, (int, float)) and (batch_now - float(v)) < _IDEMPOTENCY_TTL_S
+            }
+            raw_dead = self.store.read_dict(self.store.paths.dead_letter)
+            dead_letter_snapshot = {str(k) for k, v in raw_dead.items() if isinstance(v, dict)}
         max_attempts = resolve_max_dispatch_attempts(self.store.get_settings()) if updates else 0
 
-        for upd in updates:
+        for idx, upd in enumerate(updates):
             if not isinstance(upd, dict):
                 continue
             raw_uid = upd.get("update_id")
@@ -663,7 +687,7 @@ class ListenerDaemon:
             if valid_uid is not None and eff_offset > 0 and valid_uid < eff_offset:
                 deduped_uids.append(valid_uid)
                 continue
-            if valid_uid is not None and self.store.is_update_dead_lettered(valid_uid):
+            if valid_uid is not None and str(valid_uid) in dead_letter_snapshot:
                 log_event(_LOGGER, logging.INFO, "update_deduplicated", update_id=valid_uid)
                 deduped_uids.append(valid_uid)
                 if not hit_failure:
@@ -673,7 +697,7 @@ class ListenerDaemon:
                         else max(contiguous_ok_uid, valid_uid)
                     )
                 continue
-            if valid_uid is not None and self.store.is_update_processed(valid_uid):
+            if valid_uid is not None and str(valid_uid) in processed_snapshot:
                 log_event(_LOGGER, logging.INFO, "update_deduplicated", update_id=valid_uid)
                 deduped_uids.append(valid_uid)
                 if not hit_failure:
@@ -724,6 +748,7 @@ class ListenerDaemon:
                             )
                             self.store.clear_dispatch_attempts(valid_uid)
                             dead_lettered_uids.append(valid_uid)
+                            dead_letter_snapshot.add(str(valid_uid))
                             log_event(
                                 _LOGGER,
                                 logging.ERROR,
@@ -758,12 +783,17 @@ class ListenerDaemon:
 
             if not dispatched:
                 # Pure local update (command/callback/reaction/async-voice-queued): mark processed
-                # immediately so a later failure in the batch never re-executes side effects.
+                # immediately when more updates follow in this batch so a later failure never
+                # re-executes side effects; otherwise batch into the single end-of-batch write.
                 if valid_uid is not None:
-                    self.store.mark_update_processed(valid_uid)
-                    if str(valid_uid) in attempts_snapshot:
-                        self.store.clear_dispatch_attempts(valid_uid)
-                    self.store.remove_pending_updates([valid_uid])
+                    processed_snapshot.add(str(valid_uid))
+                    if idx < len(updates) - 1:
+                        self.store.mark_update_processed(valid_uid)
+                        if str(valid_uid) in attempts_snapshot:
+                            self.store.clear_dispatch_attempts(valid_uid)
+                        self.store.remove_pending_updates([valid_uid])
+                    else:
+                        local_batch_uids.append(valid_uid)
                     local_done_uids.append(valid_uid)
                     if not hit_failure:
                         contiguous_ok_uid = (
@@ -801,19 +831,28 @@ class ListenerDaemon:
                 error=str(exc),
                 exc_info=True,
             )
+            if local_batch_uids:
+                self.store.mark_updates_processed(local_batch_uids)
+                self.store.clear_dispatch_attempts_batch(
+                    [uid for uid in local_batch_uids if str(uid) in attempts_snapshot]
+                )
+                self.store.remove_pending_updates(local_batch_uids)
             queued_set = set(queued_uids)
             queue_retry = [
                 u for u in updates if isinstance(u, dict) and u.get("update_id") in queued_set
             ]
             return next_notice_due, None, queue_retry + retry_updates
 
-        for uid in queued_uids:
-            self.store.mark_update_processed(uid)
-            if str(uid) in attempts_snapshot:
-                self.store.clear_dispatch_attempts(uid)
-        self.store.clear_dispatch_journal(queued_uids)
-        for uid in dead_lettered_uids:
-            self.store.mark_update_processed(uid)
+        mark_batch = queued_uids + dead_lettered_uids + local_batch_uids
+        if mark_batch:
+            self.store.mark_updates_processed(mark_batch)
+        clear_attempts = [
+            uid for uid in (queued_uids + local_batch_uids) if str(uid) in attempts_snapshot
+        ]
+        if clear_attempts:
+            self.store.clear_dispatch_attempts_batch(clear_attempts)
+        if queued_uids:
+            self.store.clear_dispatch_journal(queued_uids)
 
         finished_spool = queued_uids + local_done_uids + dead_lettered_uids + deduped_uids
         if finished_spool:
@@ -896,6 +935,10 @@ class ListenerDaemon:
             if code == 401:
                 self.set_last_error(f"getUpdates (401): {desc}", error_class="auth")
                 return False, self.config.timing.auth_error_sleep_s
+            if code in (400, 409) and "webhook" in desc.lower():
+                self.transport.call("deleteWebhook", {"drop_pending_updates": False}, no_log=True)
+                self.set_last_error(f"getUpdates ({code}): {desc}", error_class="conflict")
+                return False, self.config.timing.conflict_error_sleep_s
             if code == 409:
                 self.set_last_error(f"getUpdates (409): {desc}", error_class="conflict")
                 return False, self.config.timing.conflict_error_sleep_s
@@ -1025,10 +1068,33 @@ class ListenerDaemon:
         """Signal the daemon loop and background threads to exit gracefully."""
         self._stop_event.set()
 
-    def sync_profile_on_startup(self) -> bool:
-        """Best-effort refresh of Telegram commands and profile metadata on startup."""
+    def sync_profile_on_startup(
+        self,
+        *,
+        force: bool = False,
+        now: float | None = None,
+    ) -> bool:
+        """Hash- and TTL-gated refresh of Telegram commands and profile metadata."""
+        current_ts = float(now if now is not None else time.time())
+        profile_hash = compute_profile_hash()
+        cached = self.store.read_dict(self.store.paths.profile_sync)
+        last_synced = float(cached.get("synced_at") or 0.0)
+        if (
+            not force
+            and cached.get("hash") == profile_hash
+            and (current_ts - last_synced) < self.config.timing.profile_sync_ttl_s
+        ):
+            log_event(
+                _LOGGER,
+                logging.DEBUG,
+                "profile_sync_skipped",
+                version=__version__,
+                age_s=round(max(0.0, current_ts - last_synced), 1),
+            )
+            return True
+
         try:
-            res = self.gateway.set_profile()
+            res = self.gateway.set_profile(verify=False)
         except Exception as exc:
             log_event(
                 _LOGGER,
@@ -1046,6 +1112,17 @@ class ListenerDaemon:
                 if isinstance(resp, dict) and isinstance(resp.get("result"), list):
                     counts[str(locale_key)] = len(resp["result"])
         ok = bool(res.get("ok"))
+        if ok:
+            self.store.update_dict(
+                self.store.paths.profile_sync,
+                lambda cur: {
+                    **cur,
+                    "hash": profile_hash,
+                    "synced_at": current_ts,
+                    "version": __version__,
+                    "webhook_cleared": True,
+                },
+            )
         log_event(
             _LOGGER,
             logging.INFO if ok else logging.WARNING,
@@ -1055,22 +1132,37 @@ class ListenerDaemon:
         )
         return ok
 
+    def _run_post_startup_tasks(self) -> bool:
+        """Run non-blocking startup maintenance and profile sync after polling begins."""
+        with suppress(Exception):
+            self.store.cleanup_stale_state_files(startup=True)
+        with suppress(Exception):
+            self.store.reclaim_stale_dead_letter_claims()
+        with suppress(Exception):
+            self.router.recover_pending_voices()
+        with suppress(Exception):
+            self.thinking.reconcile_on_startup()
+        notice_due = False
+        with suppress(Exception):
+            notice_due = self.wake_check()
+        cached_profile = self.store.read_dict(self.store.paths.profile_sync)
+        if not cached_profile.get("webhook_cleared"):
+            with suppress(Exception):
+                self.transport.call("deleteWebhook", {"drop_pending_updates": False}, no_log=True)
+        self.sync_profile_on_startup()
+        return notice_due
+
     def run_forever(self) -> None:
         """Start background maintenance threads and run the sole getUpdates loop."""
         self.config.validate_runtime()
         self.store.ensure_dir()
-        self.store.validate_state_schemas()
         configure_logging(
             log_file=self.store.paths.bridge_log,
             max_bytes=self.config.limits.log_max_bytes,
             backup_count=self.config.limits.log_backup_count,
         )
-        self.store.cleanup_stale_state_files(startup=True)
-        self.store.reclaim_stale_dead_letter_claims()
-        self.router.recover_pending_voices()
         recovered_updates = self.store.load_pending_updates()
-        self.thinking.reconcile_on_startup()
-        notice_due = self.wake_check()
+        notice_due = False
         self.store.touch_heartbeat(self.store.paths.loop_heartbeat)
 
         def _handle_sig(_signum: int, _frame: Any) -> None:
@@ -1108,8 +1200,14 @@ class ListenerDaemon:
                 self._process_updates(recovered_updates)
 
         sd_notify("READY=1")
-        self.transport.call("deleteWebhook", {"drop_pending_updates": False}, no_log=True)
-        self.sync_profile_on_startup()
+        post_startup_done = False
+        if not self.config.sync_bg:
+            post_startup_done = True
+            threading.Thread(
+                target=self._run_post_startup_tasks,
+                name="tg-startup-maint",
+                daemon=True,
+            ).start()
 
         err_attempt = 0
         try:
@@ -1144,6 +1242,10 @@ class ListenerDaemon:
                     self._sleep(delay)
                     continue
 
+                if not post_startup_done:
+                    post_startup_done = True
+                    notice_due = self._run_post_startup_tasks()
+
                 if err_delay == 0.0:
                     err_attempt = 0
                 elif err_delay is not None:
@@ -1165,12 +1267,20 @@ class ListenerDaemon:
             with suppress(Exception):
                 self.albums.flush_all(queue_fn=self.router.queue_items)
             self.metrics.flush()
+            flush_logs_fn = getattr(self.transport, "flush_log_summaries", None)
+            if callable(flush_logs_fn):
+                with suppress(Exception):
+                    flush_logs_fn(force=True)
             with suppress(Exception):
                 self.presence.sync_short_description(
                     self.transport,
                     force_offline=True,
                     timeout=self.config.timing.health_api_timeout_s,
                 )
+            close_fn = getattr(self.transport, "close", None)
+            if callable(close_fn):
+                with suppress(Exception):
+                    close_fn()
 
 
 def run_daemon(config: BridgeConfig | None = None) -> None:

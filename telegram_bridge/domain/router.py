@@ -1107,14 +1107,6 @@ class UpdateRouter:
         cid = item.get("chat_id")
         if mid is None or cid is None:
             return
-        self.transport.call(
-            "setMessageReaction",
-            {
-                "chat_id": cid,
-                "message_id": mid,
-                "reaction": [{"type": "emoji", "emoji": "👀"}],
-            },
-        )
         raw_thread = item.get("message_thread_id")
         thread_id = int(raw_thread) if isinstance(raw_thread, int) else None
         self.thinking.start(
@@ -1125,5 +1117,14 @@ class UpdateRouter:
             thread_id=thread_id,
             concurrent=bool(item.get("concurrent")),
         )
-        if self.approvals.get_pending_for(cid, mid) is None:
-            self.transport.call("sendChatAction", {"chat_id": cid, "action": "typing"})
+        if not self.thinking.has_visible_indicator(cid, mid):
+            self.transport.call(
+                "setMessageReaction",
+                {
+                    "chat_id": cid,
+                    "message_id": mid,
+                    "reaction": [{"type": "emoji", "emoji": "👀"}],
+                },
+            )
+            if self.approvals.get_pending_for(cid, mid) is None:
+                self.transport.call("sendChatAction", {"chat_id": cid, "action": "typing"})

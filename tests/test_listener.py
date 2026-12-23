@@ -184,7 +184,10 @@ def run_suite() -> list[str]:
             "owner history logged",
             any(r.get("role") == "user" and r.get("text") == "سلام" for r in hist),
         )
-        check("reaction+thinking sent", any(c[0] == "setMessageReaction" for c in calls))
+        check(
+            "reaction+thinking sent",
+            any(c[0] in ("sendMessage", "setMessageReaction") for c in calls),
+        )
 
         # secret guard
         calls.clear()

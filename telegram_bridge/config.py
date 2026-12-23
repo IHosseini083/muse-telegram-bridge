@@ -184,9 +184,10 @@ class BridgeTiming:
     thinking_draft_interval_s: float = 1.6
     draft_min_interval_s: float = 0.5  # Hard ceiling: max 2 draft calls/sec per chat
     draft_keepalive_interval_s: float = 10.0  # Keepalive refresh well under ~30s draft expiry
-    typewriter_frame_interval_s: float = 0.55  # Cleanly above 0.5s per-chat ceiling
-    typewriter_max_total_s: float = 1.7  # Hard cap on total typewriter reveal latency
+    typewriter_frame_interval_s: float = 0.50  # Matches 0.5s per-chat draft ceiling
+    typewriter_max_total_s: float = 1.1  # Hard cap on total typewriter reveal latency
     typewriter_fractions: tuple[float, ...] = (0.30, 0.65, 0.90)
+    profile_sync_ttl_s: float = 86400.0  # Re-sync unchanged bot profile at most once per 24h
     thinking_tick_s: float = 1.5
     thinking_timeout_s: float = 600.0
     thinking_done_retention_s: float = 3600.0
@@ -389,6 +390,10 @@ class BridgePaths:
     @property
     def metrics(self) -> Path:
         return self.state_dir / "metrics.json"
+
+    @property
+    def profile_sync(self) -> Path:
+        return self.state_dir / "profile_sync.json"
 
     @property
     def processed_updates(self) -> Path:

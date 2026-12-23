@@ -309,6 +309,7 @@ class LatencyStats(TypedDict):
 class MetricsSnapshot(TypedDict):
     """Aggregated local counters, labeled counters, and latencies."""
 
+    since_ts: float
     counters: dict[str, int]
     labeled: dict[str, dict[str, int]]
     latencies: dict[str, LatencyStats]

@@ -11,17 +11,21 @@ Security invariants:
 
 from __future__ import annotations
 
+import http.client
 import importlib
+import io
 import json
 import logging
 import os
 import re
 import secrets
+import ssl
 import sys
 import threading
 import time
-import urllib.error
+import urllib.parse
 import urllib.request
+from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
@@ -47,6 +51,7 @@ from telegram_bridge.errors import (
     compute_backoff_s,
 )
 from telegram_bridge.logging_utils import (
+    RepeatedEventAggregator,
     contains_secret_in_outbound,
     get_logger,
     log_event,
@@ -62,6 +67,16 @@ from telegram_bridge.transport.protocol import ApiResponse, CredentialProvider
 from telegram_bridge.tz import is_in_clock_window, resolve_owner_timezone
 
 _DOWNLOAD_CHUNK_SIZE = 64 * 1024
+_POOL_MAX_IDLE_PER_HOST = 4
+_POOL_IDLE_TTL_S = 45.0
+_DEFAULT_SURROGATE_TTL_S = 30.0
+_REUSABLE_CONN_ERRORS = (
+    http.client.RemoteDisconnected,
+    http.client.BadStatusLine,
+    http.client.CannotSendRequest,
+    ConnectionResetError,
+    BrokenPipeError,
+)
 _LOGGER = get_logger("telegram_bridge.transport")
 
 
@@ -83,9 +98,19 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 class DynamicCredentialProvider:
     """Loads egress credential surrogates from Muse's dynamic_credentials module."""
 
-    def __init__(self, connector_bin_dir: str = DEFAULT_CONNECTOR_BIN_DIR) -> None:
+    def __init__(
+        self,
+        connector_bin_dir: str = DEFAULT_CONNECTOR_BIN_DIR,
+        *,
+        surrogate_ttl_s: float = _DEFAULT_SURROGATE_TTL_S,
+        mono_fn: Callable[[], float] = time.monotonic,
+    ) -> None:
         self._connector_bin_dir = connector_bin_dir
+        self._surrogate_ttl_s = max(0.0, float(surrogate_ttl_s))
+        self._mono = mono_fn
         self._module: Any = None
+        self._lock = threading.Lock()
+        self._cache: dict[str, tuple[str, float]] = {}
 
     def _load(self) -> Any:
         if self._module is not None:
@@ -107,12 +132,29 @@ class DynamicCredentialProvider:
         return self._module
 
     def get_surrogate(self, credential_id: str) -> str:
+        now = float(self._mono())
+        if self._surrogate_ttl_s > 0.0:
+            with self._lock:
+                cached = self._cache.get(credential_id)
+                if cached is not None and now < cached[1]:
+                    return cached[0]
         mod = self._load()
         entry = mod.dynamic_credential_entry(credential_id)
         surrogate = str(entry["surrogate"]).strip()
         if not surrogate:
             raise TransportError("empty credential surrogate")
+        if self._surrogate_ttl_s > 0.0:
+            with self._lock:
+                self._cache[credential_id] = (surrogate, now + self._surrogate_ttl_s)
         return surrogate
+
+    def invalidate(self, credential_id: str | None = None) -> None:
+        """Clear cached credential surrogates (called on HTTP 401)."""
+        with self._lock:
+            if credential_id is None:
+                self._cache.clear()
+            else:
+                self._cache.pop(credential_id, None)
 
     def read_json_response(self, response: Any) -> ApiResponse:
         mod = self._load()
@@ -124,6 +166,168 @@ class DynamicCredentialProvider:
             "error_class": ErrorClass.MALFORMED_UPDATE.value,
             "description": "non-object JSON response from Telegram",
         }
+
+
+class _HTTPSConnectionPool:
+    """Thread-safe keep-alive HTTPS pool with strict no-redirect enforcement."""
+
+    def __init__(
+        self,
+        *,
+        max_idle_per_host: int = _POOL_MAX_IDLE_PER_HOST,
+        idle_ttl_s: float = _POOL_IDLE_TTL_S,
+        mono_fn: Callable[[], float] = time.monotonic,
+        connection_factory: Callable[..., http.client.HTTPSConnection] | None = None,
+    ) -> None:
+        self._max_idle = max(1, int(max_idle_per_host))
+        self._idle_ttl_s = max(1.0, float(idle_ttl_s))
+        self._mono = mono_fn
+        self._ssl_ctx = ssl.create_default_context()
+        self._conn_factory = connection_factory
+        self._lock = threading.Lock()
+        self._idle: dict[tuple[str, int], deque[tuple[http.client.HTTPSConnection, float]]] = {}
+        self._dedicated: dict[tuple[str, int], tuple[http.client.HTTPSConnection, float]] = {}
+
+    def _new_conn(self, host: str, port: int, timeout: float) -> http.client.HTTPSConnection:
+        if self._conn_factory is not None:
+            return self._conn_factory(host, port=port, timeout=timeout, context=self._ssl_ctx)
+        return http.client.HTTPSConnection(host, port=port, timeout=timeout, context=self._ssl_ctx)
+
+    def _close_quietly(self, conn: http.client.HTTPSConnection) -> None:
+        with suppress(OSError, http.client.HTTPException):
+            conn.close()
+
+    def _borrow(
+        self,
+        host: str,
+        port: int,
+        timeout: float,
+        *,
+        dedicated: bool,
+    ) -> tuple[http.client.HTTPSConnection, bool]:
+        key = (host, port)
+        now = float(self._mono())
+        with self._lock:
+            if dedicated:
+                entry = self._dedicated.pop(key, None)
+                if entry is not None:
+                    conn, last_used = entry
+                    if (now - last_used) <= self._idle_ttl_s:
+                        conn.timeout = timeout
+                        if conn.sock is not None:
+                            with suppress(OSError):
+                                conn.sock.settimeout(timeout)
+                        return conn, True
+                    self._close_quietly(conn)
+            else:
+                bucket = self._idle.get(key)
+                while bucket:
+                    conn, last_used = bucket.pop()
+                    if (now - last_used) <= self._idle_ttl_s:
+                        conn.timeout = timeout
+                        if conn.sock is not None:
+                            with suppress(OSError):
+                                conn.sock.settimeout(timeout)
+                        return conn, True
+                    self._close_quietly(conn)
+        return self._new_conn(host, port, timeout), False
+
+    def _release(
+        self,
+        host: str,
+        port: int,
+        conn: http.client.HTTPSConnection,
+        *,
+        dedicated: bool,
+        reusable: bool,
+    ) -> None:
+        if not reusable:
+            self._close_quietly(conn)
+            return
+        key = (host, port)
+        now = float(self._mono())
+        evicted: http.client.HTTPSConnection | None = None
+        with self._lock:
+            if dedicated:
+                prev = self._dedicated.get(key)
+                self._dedicated[key] = (conn, now)
+                if prev is not None and prev[0] is not conn:
+                    evicted = prev[0]
+            else:
+                bucket = self._idle.setdefault(key, deque())
+                while len(bucket) >= self._max_idle:
+                    old_conn, _ts = bucket.popleft()
+                    self._close_quietly(old_conn)
+                bucket.append((conn, now))
+        if evicted is not None:
+            self._close_quietly(evicted)
+
+    def request_raw(
+        self,
+        url: str,
+        *,
+        method: str,
+        body: bytes | None,
+        headers: Mapping[str, str],
+        timeout: float,
+        dedicated: bool = False,
+    ) -> tuple[int, str, dict[str, str], bytes]:
+        """Send an HTTPS request reusing idle connections; strictly refuse 3xx redirects."""
+        parsed = urllib.parse.urlparse(url)
+        if parsed.scheme != "https" or not parsed.hostname:
+            raise SecurityError("only https Telegram Bot API URLs are permitted")
+        host = parsed.hostname
+        port = parsed.port or 443
+        target = parsed.path or "/"
+        if parsed.query:
+            target = f"{target}?{parsed.query}"
+
+        req_headers = {str(k): str(v) for k, v in headers.items()}
+        req_headers.setdefault("Connection", "keep-alive")
+
+        for attempt in range(2):
+            conn, reused = self._borrow(host, port, timeout, dedicated=dedicated)
+            try:
+                conn.request(method, target, body=body, headers=req_headers)
+                resp = conn.getresponse()
+                status = int(resp.status)
+                reason = str(resp.reason or "")
+                resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+                raw_body = resp.read()
+            except _REUSABLE_CONN_ERRORS:
+                self._close_quietly(conn)
+                if reused and attempt == 0:
+                    continue
+                raise
+            except Exception:
+                self._close_quietly(conn)
+                raise
+
+            if 300 <= status < 400:
+                self._close_quietly(conn)
+                raise SecurityError("HTTP redirect refused on authenticated Telegram request")
+
+            conn_hdr = resp_headers.get("connection", "").lower()
+            reusable = conn_hdr != "close" and 200 <= status < 500
+            self._release(host, port, conn, dedicated=dedicated, reusable=reusable)
+            return status, reason, resp_headers, raw_body
+
+        raise TransportError("HTTPS request failed after stale-connection retry")
+
+    def close(self) -> None:
+        """Close all pooled and dedicated HTTPS connections."""
+        conns: list[http.client.HTTPSConnection] = []
+        with self._lock:
+            for bucket in self._idle.values():
+                while bucket:
+                    conn, _ts = bucket.popleft()
+                    conns.append(conn)
+            self._idle.clear()
+            for conn, _ts in self._dedicated.values():
+                conns.append(conn)
+            self._dedicated.clear()
+        for conn in conns:
+            self._close_quietly(conn)
 
 
 def is_quiet_time(
@@ -579,14 +783,42 @@ class TelegramClient:
         sleep_fn: Any = time.sleep,
         metrics: MetricsStore | None = None,
         breaker: CircuitBreaker | None = None,
+        pool: _HTTPSConnectionPool | None = None,
+        error_agg: RepeatedEventAggregator | None = None,
     ) -> None:
         self.config = config
         self.store = store
         self.credentials: CredentialProvider = credentials or DynamicCredentialProvider()
         self._sleep = sleep_fn
         self._opener = urllib.request.build_opener(_NoRedirectHandler())
+        self._pool = pool or _HTTPSConnectionPool()
+        self._error_agg = error_agg or RepeatedEventAggregator(window_s=60.0)
         self.metrics = metrics
         self.breaker = breaker or CircuitBreaker()
+
+    def close(self) -> None:
+        """Close all pooled and dedicated HTTPS connections."""
+        self._pool.close()
+
+    def _emit_error_summary(self, summary: Mapping[str, Any]) -> None:
+        log_level = (
+            logging.DEBUG
+            if summary.get("method") == "getUpdates"
+            and summary.get("error_class") == ErrorClass.NETWORK_TIMEOUT.value
+            else logging.WARNING
+        )
+        log_event(_LOGGER, log_level, "api_error_summary", **dict(summary))
+
+    def _flush_recovered_errors(self, method: str) -> None:
+        for summary in self._error_agg.clear_prefix(method):
+            self._emit_error_summary(summary)
+
+    def flush_log_summaries(self, *, force: bool = False) -> int:
+        """Emit any due aggregated `api_error_summary` records."""
+        summaries = self._error_agg.flush(force=force)
+        for summary in summaries:
+            self._emit_error_summary(summary)
+        return len(summaries)
 
     def _build_url(self, method_or_path: str, *, is_file: bool = False) -> str:
         # CRITICAL: Surrogate MUST be interpolated unescaped (encoding ':' causes 404).
@@ -677,6 +909,7 @@ class TelegramClient:
 
     def _record_error_outcome(self, method: str, res: ApiResponse) -> ApiResponse:
         if res.get("ok"):
+            self._flush_recovered_errors(method)
             if self.breaker.record_success():
                 log_event(_LOGGER, logging.INFO, "circuit_closed", method=method)
             return res
@@ -703,15 +936,20 @@ class TelegramClient:
             if method == "getUpdates" and err_class == ErrorClass.NETWORK_TIMEOUT
             else logging.WARNING
         )
-        log_event(
-            _LOGGER,
-            log_level,
-            "api_error",
-            method=method,
-            error_class=err_class.value,
-            error_code=enriched.get("error_code"),
-            description=str(enriched.get("description") or "")[:200],
+        error_fields: dict[str, Any] = {
+            "method": method,
+            "error_class": err_class.value,
+            "error_code": enriched.get("error_code"),
+            "description": str(enriched.get("description") or "")[:200],
+        }
+        should_emit, summary = self._error_agg.record(
+            (method, err_class.value, enriched.get("error_code")),
+            fields=error_fields,
         )
+        if should_emit:
+            log_event(_LOGGER, log_level, "api_error", **error_fields)
+        elif summary is not None:
+            self._emit_error_summary(summary)
         return enriched
 
     def _raw_json_call(self, method: str, payload: Mapping[str, Any], timeout: int) -> ApiResponse:
@@ -749,26 +987,39 @@ class TelegramClient:
         self, req: urllib.request.Request, timeout: int, *, method: str = "request"
     ) -> ApiResponse:
         try:
-            with self._opener.open(req, timeout=timeout) as response:
-                return self.credentials.read_json_response(response)
-        except urllib.error.HTTPError as exc:
+            body_bytes = req.data if isinstance(req.data, bytes) else None
+            headers = dict(req.header_items())
+            status, reason, _resp_headers, raw_body = self._pool.request_raw(
+                req.full_url,
+                method=req.get_method(),
+                body=body_bytes,
+                headers=headers,
+                timeout=float(timeout),
+                dedicated=(method == "getUpdates"),
+            )
+            if 200 <= status < 300:
+                return self.credentials.read_json_response(io.BytesIO(raw_body))
+            if status == 401:
+                invalidate_fn = getattr(self.credentials, "invalidate", None)
+                if callable(invalidate_fn):
+                    invalidate_fn(self.config.credential_id)
             try:
-                body = exc.read().decode("utf-8", errors="replace")
+                body = raw_body.decode("utf-8", errors="replace")
                 parsed = json.loads(body)
                 if isinstance(parsed, dict):
                     if "description" in parsed and isinstance(parsed["description"], str):
                         parsed["description"] = scrub_secrets(parsed["description"])
-                    parsed.setdefault("error_code", exc.code)
+                    parsed.setdefault("error_code", status)
                     parsed["error_class"] = classify_api_error(parsed).value
                     return parsed
             except (OSError, json.JSONDecodeError, ValueError):
                 pass
-            err_class = classify_api_error({"error_code": exc.code, "description": str(exc.reason)})
+            err_class = classify_api_error({"error_code": status, "description": reason})
             return {
                 "ok": False,
-                "error_code": exc.code,
+                "error_code": status,
                 "error_class": err_class.value,
-                "description": scrub_secrets(f"HTTP {exc.code}: {exc.reason}"),
+                "description": scrub_secrets(f"HTTP {status}: {reason}"),
             }
         except Exception as exc:
             err_class = classify_exception(exc)
@@ -838,8 +1089,8 @@ class TelegramClient:
         rem = round(self.breaker.remaining_cooldown_s(), 1)
         log_event(
             _LOGGER,
-            logging.WARNING,
-            "api_error",
+            logging.DEBUG,
+            "circuit_rejected",
             method=method,
             error_class=ErrorClass.TELEGRAM_5XX.value,
             circuit_open=True,
