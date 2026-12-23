@@ -138,16 +138,16 @@ def test_settings_language_toggle_and_live_menu_switch(bridge_env: BridgeEnv) ->
     assert bridge_env.store.get_settings()["language"] == "auto"
     assert bridge_env.daemon.language.resolve() == "fa"
 
-    # Open /settings -> initial Persian panel with language cycle button
+    # Open /settings -> initial Persian sectioned hub summarizing current language
     transport.clear()
     assert router.dispatch(_owner_msg(bridge_env, "/settings", mid=1)) == []
     settings_msg = [p for m, p in transport.calls if m == "sendMessage"][-1]
     assert "تنظیمات" in settings_msg["text"]
+    assert "خودکار" in settings_msg["text"]
     first_btn = settings_msg["reply_markup"]["inline_keyboard"][0][0]
-    assert first_btn["callback_data"] == "set:language"
-    assert "خودکار" in first_btn["text"]
+    assert first_btn["callback_data"] == "set:sec:conversation"
 
-    # Tap set:language once: auto -> fa
+    # Legacy set:language button still cycles: auto -> fa -> en -> auto
     def _tap_set_language(update_id: int) -> dict[str, Any]:
         transport.clear()
         router.dispatch(
@@ -167,11 +167,11 @@ def test_settings_language_toggle_and_live_menu_switch(bridge_env: BridgeEnv) ->
     assert bridge_env.store.get_settings()["language"] == "fa"
     assert "تنظیمات" in edit1["text"]
 
-    # Tap set:language again: fa -> en (panel immediately re-renders in English!)
+    # Tap set:language again: fa -> en (hub immediately re-renders in English!)
     edit2 = _tap_set_language(3)
     assert bridge_env.store.get_settings()["language"] == "en"
     assert "Settings" in edit2["text"]
-    assert "Language: English" in edit2["reply_markup"]["inline_keyboard"][0][0]["text"]
+    assert "Language: English" in edit2["text"]
 
     # Now send /menu -> entire menu greeting & buttons render in English!
     transport.clear()

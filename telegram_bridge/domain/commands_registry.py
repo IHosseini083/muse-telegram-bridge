@@ -165,3 +165,50 @@ class CommandRegistry:
 
     def names(self) -> tuple[str, ...]:
         return tuple(sorted(self._routes))
+
+
+def _edit_distance(a: str, b: str) -> int:
+    if a == b:
+        return 0
+    if not a:
+        return len(b)
+    if not b:
+        return len(a)
+    prev = list(range(len(b) + 1))
+    for i, ch_a in enumerate(a, start=1):
+        cur = [i] + [0] * len(b)
+        for j, ch_b in enumerate(b, start=1):
+            cost = 0 if ch_a == ch_b else 1
+            cur[j] = min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost)
+        prev = cur
+    return prev[-1]
+
+
+def suggest_command(
+    unknown_cmd: str,
+    alias_to_canonical: Mapping[str, str],
+) -> str | None:
+    """Suggest the closest canonical command name for an unknown `/command` typo."""
+    raw = unknown_cmd.strip().lstrip("/").split("@", 1)[0].lower()
+    if not raw or not alias_to_canonical:
+        return None
+    if raw in alias_to_canonical:
+        return alias_to_canonical[raw]
+
+    max_dist = 2 if len(raw) <= 6 else 3
+    best_dist = max_dist + 1
+    best_canon: str | None = None
+    for candidate, canonical in sorted(alias_to_canonical.items()):
+        dist = _edit_distance(raw, candidate)
+        if dist < best_dist:
+            best_dist = dist
+            best_canon = canonical
+    if best_canon is not None:
+        return best_canon
+
+    prefix_hits = sorted(
+        {canon for cand, canon in alias_to_canonical.items() if cand.startswith(raw)}
+    )
+    if len(prefix_hits) == 1:
+        return prefix_hits[0]
+    return None

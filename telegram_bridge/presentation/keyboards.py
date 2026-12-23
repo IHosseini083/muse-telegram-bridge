@@ -6,8 +6,19 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from telegram_bridge.config import (
+    DEFAULT_EPHEMERAL,
+    DEFAULT_QUIET_FROM,
+    DEFAULT_QUIET_TO,
+    DEFAULT_RICH,
+    DEFAULT_STATUS_VERBOSITY,
+    DEFAULT_STREAM,
+    DEFAULT_VOICE_LOCK,
+    LENGTH_CHOICES,
+    QUIET_HOUR_CHOICES,
     STATUS_VERBOSITY_LEVELS,
+    UPDATE_CHECK_INTERVAL_CHOICES,
     TelegramLimits,
+    is_ephemeral_env_disabled,
     is_rich_env_disabled,
     is_stream_env_disabled,
     is_voice_env_disabled,
@@ -29,11 +40,23 @@ from telegram_bridge.presentation.i18n import (
 
 _LIMITS = TelegramLimits()
 _ALLOWED_STYLES: frozenset[str] = frozenset({"success", "danger", "primary"})
+SETTINGS_SECTIONS: tuple[str, ...] = (
+    "main",
+    "conversation",
+    "display",
+    "notifications",
+    "system",
+    "advanced",
+)
 
 
 def build_menu_buttons(lang: str = DEFAULT_LOCALE) -> ButtonRows:
-    """Build the main interactive command menu keyboard (max 2 per row for phone readability)."""
+    """Build the redesigned main menu (max 2 per row; diagnostics live in `/panel` only)."""
     return [
+        [
+            {"text": t("menu.btn.new", lang), "data": "cmd:new"},
+            {"text": t("menu.btn.reminders", lang), "data": "cmd:reminders"},
+        ],
         [
             {"text": t("menu.btn.image", lang), "data": "cmd:image"},
             {"text": t("menu.btn.video", lang), "data": "cmd:video"},
@@ -47,33 +70,47 @@ def build_menu_buttons(lang: str = DEFAULT_LOCALE) -> ButtonRows:
             {"text": t("menu.btn.saved", lang), "data": "cmd:saved"},
         ],
         [
+            {"text": t("menu.btn.history", lang), "data": "cmd:history"},
+            {"text": t("menu.btn.about", lang), "data": "menu:about"},
+        ],
+        [
             {"text": t("menu.btn.settings", lang), "data": "cmd:settings"},
             {"text": t("menu.btn.status", lang), "data": "cmd:status"},
         ],
         [
-            {"text": t("menu.btn.diag", lang), "data": "cmd:diag"},
             {"text": t("menu.btn.help", lang), "data": "cmd:help"},
         ],
     ]
 
 
-def build_panel_buttons(lang: str = DEFAULT_LOCALE) -> ButtonRows:
-    """Build the unified `/panel` hub inline keyboard."""
+def build_onboarding_buttons(lang: str = DEFAULT_LOCALE) -> ButtonRows:
+    """Build the first-run `/start` suggested actions keyboard."""
     return [
         [
-            {"text": t("panel.btn.status", lang), "data": "panel:status"},
+            {"text": t("onboarding.btn.test", lang), "data": "onb:test"},
+            {"text": t("onboarding.btn.language", lang), "data": "onb:language"},
+        ],
+        [
+            {"text": t("onboarding.btn.status", lang), "data": "cmd:status"},
+            {"text": t("onboarding.btn.help", lang), "data": "cmd:help"},
+        ],
+    ]
+
+
+def build_panel_buttons(lang: str = DEFAULT_LOCALE) -> ButtonRows:
+    """Build the focused `/panel` hub inline keyboard."""
+    return [
+        [
             {"text": t("panel.btn.settings", lang), "data": "panel:settings"},
-        ],
-        [
             {"text": t("panel.btn.grants", lang), "data": "panel:grants"},
+        ],
+        [
             {"text": t("panel.btn.heartbeat", lang), "data": "panel:heartbeat"},
-        ],
-        [
-            {"text": t("panel.btn.diag", lang), "data": "panel:diag"},
-            {"text": t("panel.btn.doctor", lang), "data": "panel:doctor"},
-        ],
-        [
             {"text": t("panel.btn.groups", lang), "data": "panel:groups"},
+        ],
+        [
+            {"text": t("panel.btn.status", lang), "data": "panel:status"},
+            {"text": t("panel.btn.tech", lang), "data": "panel:diag"},
         ],
     ]
 
@@ -102,8 +139,10 @@ def build_heartbeat_buttons(
 def build_verbosity_buttons(
     current_level: str,
     lang: str = DEFAULT_LOCALE,
+    *,
+    back_data: str = "set:sec:display",
 ) -> ButtonRows:
-    """Build the `/verbose` status-verbosity picker (max 2 buttons per row)."""
+    """Build the status-verbosity picker (max 2 buttons per row)."""
     norm = normalize_status_verbosity(current_level)
 
     def _lbl(level: str) -> str:
@@ -120,13 +159,15 @@ def build_verbosity_buttons(
             {"text": _lbl(levels[2]), "data": f"verb:{levels[2]}"},
             {"text": _lbl(levels[3]), "data": f"verb:{levels[3]}"},
         ],
-        [{"text": t("panel.btn.back", lang), "data": "panel:settings"}],
+        [{"text": t("settings.btn.back", lang), "data": back_data}],
     ]
 
 
 def build_language_buttons(
     current_mode: str,
     lang: str = DEFAULT_LOCALE,
+    *,
+    back_data: str | None = None,
 ) -> ButtonRows:
     """Build the explicit `/language` picker keyboard with active selection marked."""
     norm = normalize_language_mode(current_mode)
@@ -135,13 +176,93 @@ def build_language_buttons(
         prefix = "✓ " if norm == mode else ""
         return f"{prefix}{t(key, lang)}"
 
-    return [
+    rows: ButtonRows = [
         [{"text": _lbl("auto", "language.btn.auto"), "data": "lang:auto"}],
         [
             {"text": _lbl("fa", "language.btn.fa"), "data": "lang:fa"},
             {"text": _lbl("en", "language.btn.en"), "data": "lang:en"},
         ],
     ]
+    if back_data:
+        rows.append([{"text": t("settings.btn.back", lang), "data": back_data}])
+    return rows
+
+
+def build_length_picker_buttons(
+    current_length: str,
+    lang: str = DEFAULT_LOCALE,
+) -> ButtonRows:
+    """Build the response-length picker marking the active choice."""
+    cur = current_length if current_length in LENGTH_CHOICES else "normal"
+    return [
+        [
+            {
+                "text": f"{'✓ ' if cur == opt else ''}{t(f'settings.length.{opt}', lang)}",
+                "data": f"set:val:length:{opt}",
+            }
+            for opt in LENGTH_CHOICES[:2]
+        ],
+        [
+            {
+                "text": (
+                    f"{'✓ ' if cur == LENGTH_CHOICES[2] else ''}"
+                    f"{t(f'settings.length.{LENGTH_CHOICES[2]}', lang)}"
+                ),
+                "data": f"set:val:length:{LENGTH_CHOICES[2]}",
+            }
+        ],
+        [{"text": t("settings.btn.back", lang), "data": "set:sec:conversation"}],
+    ]
+
+
+def build_interval_picker_buttons(
+    current_hours: int,
+    lang: str = DEFAULT_LOCALE,
+) -> ButtonRows:
+    """Build the auto-update check interval picker marking the active choice."""
+    cur = normalize_update_check_interval_hours(current_hours)
+    rows: ButtonRows = []
+    pair: list[dict[str, str]] = []
+    for hrs in UPDATE_CHECK_INTERVAL_CHOICES:
+        mark = "✓ " if cur == hrs else ""
+        pair.append(
+            {
+                "text": f"{mark}{t('settings.interval_opt', lang, hours=hrs)}",
+                "data": f"set:val:interval:{hrs}",
+            }
+        )
+        if len(pair) == 2:
+            rows.append(pair)  # type: ignore[arg-type]
+            pair = []
+    if pair:
+        rows.append(pair)  # type: ignore[arg-type]
+    rows.append([{"text": t("settings.btn.back", lang), "data": "set:sec:system"}])
+    return rows
+
+
+def build_quiet_time_picker_buttons(
+    which: str,
+    current_hhmm: str,
+    lang: str = DEFAULT_LOCALE,
+) -> ButtonRows:
+    """Build the quiet-hours start/end time picker (`which` is `'from'` or `'to'`)."""
+    field_key = "quiet_from" if which == "from" else "quiet_to"
+    rows: ButtonRows = []
+    pair: list[dict[str, str]] = []
+    for hhmm in QUIET_HOUR_CHOICES:
+        pair.append(
+            {
+                "text": f"{'✓ ' if current_hhmm == hhmm else ''}{hhmm}",
+                "data": f"set:val:{field_key}:{hhmm}",
+            }
+        )
+        if len(pair) == 2:
+            rows.append(pair)  # type: ignore[arg-type]
+            pair = []
+    if pair:
+        rows.append(pair)  # type: ignore[arg-type]
+    rows.append([{"text": t("settings.btn.back", lang), "data": "set:sec:notifications"}])
+    return rows
 
 
 # Backward-compatible Persian defaults for callers importing constants directly.
@@ -228,122 +349,243 @@ def strip_keyboard_styles(reply_markup: Mapping[str, Any]) -> dict[str, Any]:
     return {"inline_keyboard": cleaned_rows}
 
 
+def render_settings_text(
+    settings: Mapping[str, Any],
+    lang: str = DEFAULT_LOCALE,
+    *,
+    section: str = "main",
+    detected_lang: str | None = None,
+) -> str:
+    """Render concise localized header text for the settings hub or a specific section."""
+    ui_lang = normalize_locale(lang)
+    sec = section if section in SETTINGS_SECTIONS else "main"
+    if sec != "main":
+        return t(f"settings.sec.{sec}.body", ui_lang)
+    lang_mode = normalize_language_mode(settings.get("language", "auto"))
+    det = normalize_locale(detected_lang) if detected_lang is not None else None
+    lang_label = format_language_mode_label(lang_mode, ui_lang, det)
+    verb_val = normalize_status_verbosity(
+        settings.get("status_verbosity", DEFAULT_STATUS_VERBOSITY)
+    )
+    verb_label = t(f"settings.verbosity.{verb_val}", ui_lang)
+    q_from = str(settings.get("quiet_from") or DEFAULT_QUIET_FROM)
+    q_to = str(settings.get("quiet_to") or DEFAULT_QUIET_TO)
+    q_state = f"{'✅' if settings.get('quiet') else '⬜️'} {q_from}–{q_to}"
+    return t(
+        "settings.hub.body",
+        ui_lang,
+        lang_label=lang_label,
+        verbosity=verb_label,
+        quiet=q_state,
+    )
+
+
 def build_settings_buttons(
     settings: Mapping[str, Any],
     lang: str = DEFAULT_LOCALE,
     *,
     detected_lang: str | None = None,
+    section: str = "main",
 ) -> ButtonRows:
-    """Render the localized interactive inline settings toggle panel."""
+    """Render the sectioned inline settings panel (4 sections + Advanced, canonical defaults)."""
     ui_lang = normalize_locale(lang)
+    sec = section if section in SETTINGS_SECTIONS else "main"
 
     def _on(val: Any) -> str:
         return "✅" if val else "⬜️"
 
-    length_val = str(settings.get("length", "normal"))
-    length_label = t(f"settings.length.{length_val}", ui_lang)
-    lang_mode = normalize_language_mode(settings.get("language", "auto"))
-    det = normalize_locale(detected_lang) if detected_lang is not None else None
-    lang_label = format_language_mode_label(lang_mode, ui_lang, det)
+    if sec == "main":
+        return [
+            [
+                {
+                    "text": t("settings.sec.conversation.btn", ui_lang),
+                    "data": "set:sec:conversation",
+                },
+                {"text": t("settings.sec.display.btn", ui_lang), "data": "set:sec:display"},
+            ],
+            [
+                {
+                    "text": t("settings.sec.notifications.btn", ui_lang),
+                    "data": "set:sec:notifications",
+                },
+                {"text": t("settings.sec.system.btn", ui_lang), "data": "set:sec:system"},
+            ],
+            [
+                {"text": t("settings.sec.advanced.btn", ui_lang), "data": "set:sec:advanced"},
+                {"text": t("settings.close", ui_lang), "data": "set:close"},
+            ],
+        ]
 
-    stream_btn_text = (
-        t("settings.stream_locked", ui_lang)
-        if is_stream_env_disabled()
-        else t("settings.stream", ui_lang, on=_on(settings.get("stream", True)))
-    )
-    rich_btn_text = (
-        t("settings.rich_locked", ui_lang)
-        if is_rich_env_disabled()
-        else t("settings.rich", ui_lang, on=_on(settings.get("rich", True)))
-    )
-    verb_val = normalize_status_verbosity(settings.get("status_verbosity", "normal"))
-    verb_label = t(f"settings.verbosity.{verb_val}", ui_lang)
-    voice_btn_text = (
-        t("settings.voice_env_locked", ui_lang)
-        if is_voice_env_disabled()
-        else t(
-            "settings.voice",
-            ui_lang,
-            on=_on(not bool(settings.get("voice_lock", True))),
+    if sec == "conversation":
+        length_val = str(settings.get("length", "normal"))
+        length_label = t(f"settings.length.{length_val}", ui_lang)
+        lang_mode = normalize_language_mode(settings.get("language", "auto"))
+        det = normalize_locale(detected_lang) if detected_lang is not None else None
+        lang_label = format_language_mode_label(lang_mode, ui_lang, det)
+        voice_btn_text = (
+            t("settings.voice_env_locked", ui_lang)
+            if is_voice_env_disabled()
+            else t(
+                "settings.voice",
+                ui_lang,
+                on=_on(not bool(settings.get("voice_lock", DEFAULT_VOICE_LOCK))),
+            )
         )
-    )
+        return [
+            [
+                {
+                    "text": t("settings.language", ui_lang, value=lang_label),
+                    "data": "set:pick:language",
+                }
+            ],
+            [
+                {
+                    "text": t("settings.length", ui_lang, value=length_label),
+                    "data": "set:pick:length",
+                }
+            ],
+            [{"text": voice_btn_text, "data": "set:voice_lock"}],
+            [{"text": t("settings.btn.back", ui_lang), "data": "set:sec:main"}],
+        ]
 
+    if sec == "display":
+        verb_val = normalize_status_verbosity(
+            settings.get("status_verbosity", DEFAULT_STATUS_VERBOSITY)
+        )
+        verb_label = t(f"settings.verbosity.{verb_val}", ui_lang)
+        stream_btn_text = (
+            t("settings.stream_locked", ui_lang)
+            if is_stream_env_disabled()
+            else t("settings.stream", ui_lang, on=_on(settings.get("stream", DEFAULT_STREAM)))
+        )
+        rich_btn_text = (
+            t("settings.rich_locked", ui_lang)
+            if is_rich_env_disabled()
+            else t("settings.rich", ui_lang, on=_on(settings.get("rich", DEFAULT_RICH)))
+        )
+        return [
+            [
+                {
+                    "text": t("settings.verbosity", ui_lang, value=verb_label),
+                    "data": "set:pick:verbosity",
+                }
+            ],
+            [
+                {
+                    "text": t("settings.timer", ui_lang, on=_on(settings.get("timer", True))),
+                    "data": "set:timer",
+                }
+            ],
+            [{"text": stream_btn_text, "data": "set:stream"}],
+            [{"text": rich_btn_text, "data": "set:rich"}],
+            [{"text": t("settings.btn.back", ui_lang), "data": "set:sec:main"}],
+        ]
+
+    if sec == "notifications":
+        q_from = str(settings.get("quiet_from") or DEFAULT_QUIET_FROM)
+        q_to = str(settings.get("quiet_to") or DEFAULT_QUIET_TO)
+        return [
+            [
+                {
+                    "text": t(
+                        "settings.quiet_range",
+                        ui_lang,
+                        on=_on(settings.get("quiet", False)),
+                        start=q_from,
+                        end=q_to,
+                    ),
+                    "data": "set:quiet",
+                }
+            ],
+            [
+                {
+                    "text": t("settings.quiet_from.btn", ui_lang, time=q_from),
+                    "data": "set:pick:quiet_from",
+                },
+                {
+                    "text": t("settings.quiet_to.btn", ui_lang, time=q_to),
+                    "data": "set:pick:quiet_to",
+                },
+            ],
+            [
+                {
+                    "text": t("settings.effects", ui_lang, on=_on(settings.get("effects", True))),
+                    "data": "set:effects",
+                }
+            ],
+            [{"text": t("settings.btn.back", ui_lang), "data": "set:sec:main"}],
+        ]
+
+    if sec == "system":
+        return [
+            [
+                {
+                    "text": t(
+                        "settings.auto_update",
+                        ui_lang,
+                        on=_on(normalize_bool_setting(settings.get("auto_update"), False)),
+                    ),
+                    "data": "set:auto_update",
+                },
+                {
+                    "text": t(
+                        "settings.auto_apply",
+                        ui_lang,
+                        on=_on(normalize_bool_setting(settings.get("auto_apply"), False)),
+                    ),
+                    "data": "set:auto_apply",
+                },
+            ],
+            [
+                {
+                    "text": t(
+                        "settings.update_interval",
+                        ui_lang,
+                        hours=normalize_update_check_interval_hours(
+                            settings.get("update_check_interval_hours")
+                        ),
+                    ),
+                    "data": "set:pick:interval",
+                }
+            ],
+            [
+                {
+                    "text": t(
+                        "settings.auto_topic", ui_lang, on=_on(settings.get("auto_topic", False))
+                    ),
+                    "data": "set:auto_topic",
+                }
+            ],
+            [{"text": t("settings.btn.back", ui_lang), "data": "set:sec:main"}],
+        ]
+
+    # section == "advanced"
+    ephem_text = (
+        t("settings.ephemeral_locked", ui_lang)
+        if is_ephemeral_env_disabled()
+        else t("settings.ephemeral", ui_lang, on=_on(settings.get("ephemeral", DEFAULT_EPHEMERAL)))
+    )
     return [
-        [{"text": t("settings.language", ui_lang, value=lang_label), "data": "set:language"}],
-        [{"text": t("settings.length", ui_lang, value=length_label), "data": "set:length"}],
         [
             {
-                "text": t("settings.verbosity", ui_lang, value=verb_label),
-                "data": "set:status_verbosity",
-            }
-        ],
-        [{"text": voice_btn_text, "data": "set:voice_lock"}],
-        [
-            {
-                "text": t("settings.actions", ui_lang, on=_on(settings.get("actions"))),
+                "text": t("settings.actions", ui_lang, on=_on(settings.get("actions", True))),
                 "data": "set:actions",
             },
             {
-                "text": t("settings.suggest", ui_lang, on=_on(settings.get("suggest"))),
+                "text": t("settings.suggest", ui_lang, on=_on(settings.get("suggest", True))),
                 "data": "set:suggest",
             },
         ],
         [
             {
-                "text": t("settings.effects", ui_lang, on=_on(settings.get("effects"))),
-                "data": "set:effects",
-            },
-            {
-                "text": t("settings.timer", ui_lang, on=_on(settings.get("timer"))),
-                "data": "set:timer",
-            },
-        ],
-        [{"text": stream_btn_text, "data": "set:stream"}],
-        [{"text": rich_btn_text, "data": "set:rich"}],
-        [
-            {
-                "text": t("settings.quiet", ui_lang, on=_on(settings.get("quiet"))),
-                "data": "set:quiet",
-            },
-            {"text": t("settings.anim", ui_lang, on=_on(settings.get("anim"))), "data": "set:anim"},
-        ],
-        [
-            {
                 "text": t(
-                    "settings.auto_update",
-                    ui_lang,
-                    on=_on(normalize_bool_setting(settings.get("auto_update"), False)),
+                    "settings.wake_notice", ui_lang, on=_on(settings.get("wake_notice", False))
                 ),
-                "data": "set:auto_update",
+                "data": "set:wake_notice",
             },
-            {
-                "text": t(
-                    "settings.auto_apply",
-                    ui_lang,
-                    on=_on(normalize_bool_setting(settings.get("auto_apply"), False)),
-                ),
-                "data": "set:auto_apply",
-            },
+            {"text": ephem_text, "data": "set:ephemeral"},
         ],
-        [
-            {
-                "text": t(
-                    "settings.update_interval",
-                    ui_lang,
-                    hours=normalize_update_check_interval_hours(
-                        settings.get("update_check_interval_hours")
-                    ),
-                ),
-                "data": "set:update_check_interval_hours",
-            }
-        ],
-        [
-            {
-                "text": t("settings.auto_topic", ui_lang, on=_on(settings.get("auto_topic"))),
-                "data": "set:auto_topic",
-            },
-            {"text": t("settings.close", ui_lang), "data": "set:close"},
-        ],
+        [{"text": t("settings.btn.back", ui_lang), "data": "set:sec:main"}],
     ]
 
 

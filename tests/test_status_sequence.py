@@ -135,13 +135,15 @@ def test_elapsed_thinking_phases_apply_only_before_specific_phase(tmp_path: Path
     after_8 = [p["text"] for m, p in transport.calls if m == "editMessageText"][-1]
     assert "✅ Message received and queued" in after_8
     assert "✅ Muse woke up" in after_8
-    assert "Checking" in after_8
+    assert "Working" in after_8
+    assert "Checking" not in after_8
 
-    clock.advance(15.0)  # 23s elapsed -> Writing
+    clock.advance(15.0)  # 23s elapsed -> still honestly Working (never invented "Writing")
     daemon.thinking.tick(now=clock())
     after_23 = [p["text"] for m, p in transport.calls if m == "editMessageText"][-1]
-    assert "Writing" in after_23
-    assert "Checking" not in after_23  # single generic line updated in place
+    assert "Working" in after_23
+    assert "Writing" not in after_23
+    assert "Checking" not in after_23
 
     # Now worker reports a specific phase -> generic line is replaced and never returns
     clock.advance(2.0)
@@ -227,7 +229,8 @@ def test_verbosity_tiers_finalize_as_specified(tmp_path: Path) -> None:
     d.thinking.tick(now=clk())
     assert tr.calls == []
     gw.send_text(cfg.owner_id, "Final quiet answer", reply_to=1)
-    assert [m for m, _ in tr.calls] == ["sendMessage"]
+    assert [m for m, _ in tr.calls] == ["setMessageReaction", "sendMessage"]
+    assert tr.calls[0][1]["reaction"][0]["emoji"] == "✅"
 
     # 2. normal: bubble has no tool suffix, deleted at turn end, final reply sent after
     cfg, _s, tr, clk, d, gw = _make_env(tmp_path / "normal", lang="en", verbosity="normal")
@@ -351,7 +354,8 @@ def test_failure_and_cancellation_preserve_sequence_except_quiet(tmp_path: Path)
     assert d.thinking.start(cfg.owner_id, 10, d.commands.send_local, lang="en", now=clk()) is None
     tr.clear()
     gw.send_text(cfg.owner_id, "Failed msg", reply_to=10, failed=True, fail_reason="boom")
-    assert [m for m, _ in tr.calls] == ["sendMessage"]
+    assert [m for m, _ in tr.calls] == ["setMessageReaction", "sendMessage"]
+    assert tr.calls[0][1]["reaction"][0]["emoji"] == "❌"
 
     assert d.thinking.start(cfg.owner_id, 11, d.commands.send_local, lang="en", now=clk()) is None
     d.store.record_pending([f"{cfg.owner_id}:11"], now=clk())

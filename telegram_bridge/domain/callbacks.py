@@ -11,6 +11,11 @@ from collections.abc import Mapping
 from typing import Any
 
 from telegram_bridge.config import (
+    DEFAULT_QUIET_FROM,
+    DEFAULT_QUIET_TO,
+    DEFAULT_STATUS_VERBOSITY,
+    LENGTH_CHOICES,
+    QUIET_HOUR_CHOICES,
     STATUS_VERBOSITY_LEVELS,
     UPDATE_CHECK_INTERVAL_CHOICES,
     BridgeConfig,
@@ -39,13 +44,18 @@ from telegram_bridge.presentation.i18n import (
     t,
 )
 from telegram_bridge.presentation.keyboards import (
+    SETTINGS_SECTIONS,
     build_heartbeat_buttons,
+    build_interval_picker_buttons,
     build_keyboard,
     build_language_buttons,
+    build_length_picker_buttons,
     build_panel_buttons,
+    build_quiet_time_picker_buttons,
     build_settings_buttons,
     build_update_buttons,
     build_verbosity_buttons,
+    render_settings_text,
 )
 from telegram_bridge.state.store import StateStore
 from telegram_bridge.transport.protocol import TelegramTransport
@@ -73,6 +83,8 @@ _PERSISTENT_PREFIXES: tuple[str, ...] = (
     "upd:",
     "grp:",
     "priv:",
+    "menu:",
+    "onb:",
 )
 
 _PRIVATE_ONLY_CALLBACK_PREFIXES: tuple[str, ...] = (
@@ -96,6 +108,7 @@ _PRIVATE_ONLY_CALLBACK_PREFIXES: tuple[str, ...] = (
     "cred_done:",
     "save:",
     "priv:",
+    "onb:",
 )
 
 
@@ -271,6 +284,27 @@ class CallbackHandler:
             return self._handle_group_allowance(chat_id, msg_id, data[4:])
         if data.startswith("priv:"):
             return self._handle_privacy(chat_id, msg_id, data[5:])
+        if data == "menu:about":
+            self._edit_or_send(
+                chat_id,
+                msg_id,
+                self.commands.status_cmds.about_text(lang),
+                [[{"text": t("menu.btn.back", lang), "data": "cmd:menu"}]],
+            )
+            return []
+        if data == "onb:test":
+            self.commands.send_local(chat_id, t("onboarding.test_ok", lang))
+            return []
+        if data == "onb:language":
+            cur_mode = self.language.mode()
+            cur_label = format_language_mode_label(cur_mode, lang, self.language.detected())
+            self._edit_or_send(
+                chat_id,
+                msg_id,
+                t("language.title", lang, current=cur_label),
+                build_language_buttons(cur_mode, lang, back_data="cmd:menu"),
+            )
+            return []
         if data.startswith("cmd:"):
             name = data[4:]
             fake_msg = {
@@ -448,11 +482,12 @@ class CallbackHandler:
             return []
         if tab == "settings":
             cur = self.store.get_settings()
+            det = self.language.detected()
             self._edit_or_send(
                 chat_id,
                 msg_id,
-                t("settings.title", lang),
-                build_settings_buttons(cur, lang, detected_lang=self.language.detected()),
+                render_settings_text(cur, lang, section="main", detected_lang=det),
+                build_settings_buttons(cur, lang, detected_lang=det, section="main"),
             )
             return []
         if tab == "grants":
@@ -772,11 +807,138 @@ class CallbackHandler:
                 self.transport.call("deleteMessage", {"chat_id": chat_id, "message_id": msg_id})
             return []
         current = self.store.get_settings()
-        if key == "language":
+        lang = self._lang()
+        section_for_key: dict[str, str] = {
+            "voice_lock": "conversation",
+            "timer": "display",
+            "stream": "display",
+            "rich": "display",
+            "quiet": "notifications",
+            "effects": "notifications",
+            "auto_update": "system",
+            "auto_apply": "system",
+            "auto_topic": "system",
+            "actions": "advanced",
+            "suggest": "advanced",
+            "wake_notice": "advanced",
+            "ephemeral": "advanced",
+        }
+
+        if key.startswith("sec:"):
+            target_sec = key[4:]
+            if target_sec not in SETTINGS_SECTIONS:
+                self.commands.send_local(chat_id, t("callback.stale", lang))
+                return []
+            det = self.language.detected()
+            self._edit_or_send(
+                chat_id,
+                msg_id,
+                render_settings_text(current, lang, section=target_sec, detected_lang=det),
+                build_settings_buttons(current, lang, detected_lang=det, section=target_sec),
+            )
+            return []
+
+        if key.startswith("pick:"):
+            pick_kind = key[5:]
+            if pick_kind == "language":
+                cur_mode = self.language.mode()
+                cur_label = format_language_mode_label(cur_mode, lang, self.language.detected())
+                self._edit_or_send(
+                    chat_id,
+                    msg_id,
+                    t("language.title", lang, current=cur_label),
+                    build_language_buttons(cur_mode, lang, back_data="set:sec:conversation"),
+                )
+                return []
+            if pick_kind == "length":
+                self._edit_or_send(
+                    chat_id,
+                    msg_id,
+                    t("settings.pick.length.title", lang),
+                    build_length_picker_buttons(str(current.get("length", "normal")), lang),
+                )
+                return []
+            if pick_kind == "verbosity":
+                cur_verb = normalize_status_verbosity(
+                    current.get("status_verbosity", DEFAULT_STATUS_VERBOSITY)
+                )
+                cur_label = t(f"settings.verbosity.{cur_verb}", lang)
+                self._edit_or_send(
+                    chat_id,
+                    msg_id,
+                    t("verbose.title", lang, current=cur_label),
+                    build_verbosity_buttons(cur_verb, lang, back_data="set:sec:display"),
+                )
+                return []
+            if pick_kind == "interval":
+                cur_h = normalize_update_check_interval_hours(
+                    current.get("update_check_interval_hours")
+                )
+                self._edit_or_send(
+                    chat_id,
+                    msg_id,
+                    t("settings.pick.interval.title", lang),
+                    build_interval_picker_buttons(cur_h, lang),
+                )
+                return []
+            if pick_kind in ("quiet_from", "quiet_to"):
+                which = "from" if pick_kind == "quiet_from" else "to"
+                default_t = DEFAULT_QUIET_FROM if which == "from" else DEFAULT_QUIET_TO
+                cur_t = str(current.get(pick_kind) or default_t)
+                self._edit_or_send(
+                    chat_id,
+                    msg_id,
+                    t(f"settings.pick.{pick_kind}.title", lang),
+                    build_quiet_time_picker_buttons(which, cur_t, lang),
+                )
+                return []
+            self.commands.send_local(chat_id, t("callback.stale", lang))
+            return []
+
+        if key.startswith("val:"):
+            parts = key.split(":", 2)
+            if len(parts) != 3:
+                self.commands.send_local(chat_id, t("callback.stale", lang))
+                return []
+            _, field_name, raw_val = parts
+            target_sec = "main"
+            if field_name == "length" and raw_val in LENGTH_CHOICES:
+                updated = self.store.update_settings({"length": raw_val})
+                target_sec = "conversation"
+            elif field_name == "interval" and raw_val.isdigit():
+                hrs = int(raw_val)
+                if hrs not in UPDATE_CHECK_INTERVAL_CHOICES:
+                    self.commands.send_local(chat_id, t("callback.stale", lang))
+                    return []
+                updated = self.store.update_settings({"update_check_interval_hours": hrs})
+                target_sec = "system"
+            elif field_name in ("quiet_from", "quiet_to") and raw_val in QUIET_HOUR_CHOICES:
+                updated = self.store.update_settings({field_name: raw_val})
+                target_sec = "notifications"
+            else:
+                self.commands.send_local(chat_id, t("callback.stale", lang))
+                return []
+            new_lang = self._lang()
+            det = self.language.detected()
+            self._edit_or_send(
+                chat_id,
+                msg_id,
+                render_settings_text(updated, new_lang, section=target_sec, detected_lang=det),
+                build_settings_buttons(updated, new_lang, detected_lang=det, section=target_sec),
+            )
+            return []
+
+        render_sec = section_for_key.get(key, "main")
+        if key == "anim":
+            # Legacy removed setting button: clean no-op re-rendering the hub.
+            updated = current
+        elif key == "language":
             self.language.cycle_mode()
             updated = self.store.get_settings()
         elif key == "status_verbosity":
-            cur_verb = normalize_status_verbosity(current.get("status_verbosity", "normal"))
+            cur_verb = normalize_status_verbosity(
+                current.get("status_verbosity", DEFAULT_STATUS_VERBOSITY)
+            )
             idx = STATUS_VERBOSITY_LEVELS.index(cur_verb)
             next_verb = STATUS_VERBOSITY_LEVELS[(idx + 1) % len(STATUS_VERBOSITY_LEVELS)]
             updated = self.store.update_settings({"status_verbosity": next_verb})
@@ -798,10 +960,11 @@ class CallbackHandler:
             else:
                 updated = self.store.update_settings({"voice_lock": True})
         elif key == "length":
-            order = ("short", "normal", "detailed")
             cur_val = str(current.get("length", "normal"))
-            idx = order.index(cur_val) if cur_val in order else 1
-            updated = self.store.update_settings({"length": order[(idx + 1) % len(order)]})
+            idx = LENGTH_CHOICES.index(cur_val) if cur_val in LENGTH_CHOICES else 1
+            updated = self.store.update_settings(
+                {"length": LENGTH_CHOICES[(idx + 1) % len(LENGTH_CHOICES)]}
+            )
         elif key in ("auto_update", "auto_apply"):
             cur_bool = normalize_bool_setting(current.get(key), False)
             updated = self.store.update_settings({key: not cur_bool})
@@ -823,19 +986,23 @@ class CallbackHandler:
             updated = current
 
         new_lang = self._lang()
+        det = self.language.detected()
         if isinstance(msg_id, int):
             self.transport.call(
                 "editMessageText",
                 {
                     "chat_id": chat_id,
                     "message_id": msg_id,
-                    "text": t("settings.title", new_lang),
+                    "text": render_settings_text(
+                        updated, new_lang, section=render_sec, detected_lang=det
+                    ),
                     "parse_mode": "HTML",
                     "reply_markup": build_keyboard(
                         build_settings_buttons(
                             updated,
                             new_lang,
-                            detected_lang=self.language.detected(),
+                            detected_lang=det,
+                            section=render_sec,
                         )
                     ),
                 },

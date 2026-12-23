@@ -123,8 +123,11 @@ def test_mobile_readable_keyboard_layouts(
 
     for lang in ("fa", "en"):
         menu_rows = build_menu_buttons(lang)
-        assert len(menu_rows) == 5
-        assert all(len(row) == 2 for row in menu_rows)
+        assert len(menu_rows) == 7
+        assert all(len(row) <= 2 for row in menu_rows)
+        menu_datas = [b["data"] for r in menu_rows for b in r]
+        assert "cmd:diag" not in menu_datas
+        assert "menu:about" in menu_datas
 
         panel_rows = build_panel_buttons(lang)
         assert all(len(row) <= 2 for row in panel_rows)
@@ -142,10 +145,16 @@ def test_mobile_readable_keyboard_layouts(
             else:
                 monkeypatch.delenv("TG_NO_STREAM", raising=False)
                 monkeypatch.delenv("TG_NO_RICH", raising=False)
-            settings_rows = build_settings_buttons(bridge_env.store.get_settings(), lang)
-            assert all(len(row) <= 2 for row in settings_rows)
-            stream_row = [r for r in settings_rows if any(b.get("data") == "set:stream" for b in r)]
-            rich_row = [r for r in settings_rows if any(b.get("data") == "set:rich" for b in r)]
+            for sec in ("main", "conversation", "display", "notifications", "system", "advanced"):
+                sec_rows = build_settings_buttons(
+                    bridge_env.store.get_settings(), lang, section=sec
+                )
+                assert all(len(row) <= 2 for row in sec_rows)
+            display_rows = build_settings_buttons(
+                bridge_env.store.get_settings(), lang, section="display"
+            )
+            stream_row = [r for r in display_rows if any(b.get("data") == "set:stream" for b in r)]
+            rich_row = [r for r in display_rows if any(b.get("data") == "set:rich" for b in r)]
             assert len(stream_row[0]) == 1
             assert len(rich_row[0]) == 1
 

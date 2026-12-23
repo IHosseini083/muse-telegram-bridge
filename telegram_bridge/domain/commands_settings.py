@@ -31,6 +31,7 @@ from telegram_bridge.presentation.keyboards import (
     build_language_buttons,
     build_settings_buttons,
     build_verbosity_buttons,
+    render_settings_text,
 )
 from telegram_bridge.state.store import StateStore
 from telegram_bridge.tz import format_local_time, resolve_owner_timezone, validate_timezone
@@ -165,13 +166,15 @@ class SettingsCommands:
         self, _msg: Mapping[str, Any], chat_id: int | str, _args: str, lang: str
     ) -> list[InboxItem]:
         cur_settings = self.ctx.store.get_settings()
+        det = self.ctx.language.detected()
         self.ctx.send_local(
             chat_id,
-            t("settings.title", lang),
+            render_settings_text(cur_settings, lang, section="main", detected_lang=det),
             buttons=build_settings_buttons(
                 cur_settings,
                 lang,
-                detected_lang=self.ctx.language.detected(),
+                detected_lang=det,
+                section="main",
             ),
         )
         return []
