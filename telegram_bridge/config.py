@@ -6,6 +6,7 @@ import json
 import os
 import re
 import stat
+import urllib.parse
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -512,6 +513,26 @@ def _validate_runtime_dir(path: Path, *, name: str, require_private: bool) -> No
             )
 
 
+def validate_https_url(url: str) -> str:
+    """Validate that a URL is strict HTTPS with a valid hostname and no credentials/whitespace."""
+    raw = url or ""
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        raise SecurityError("url must not contain control characters")
+    candidate = raw.strip()
+    if not candidate or any(ch.isspace() for ch in candidate):
+        raise SecurityError("url must be a valid https URL without whitespace")
+    parsed = urllib.parse.urlparse(candidate)
+    if parsed.scheme != "https" or not parsed.hostname:
+        raise SecurityError("url must be https with a valid hostname")
+    if "@" in parsed.netloc or parsed.username is not None or parsed.password is not None:
+        raise SecurityError("url must not embed credentials")
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        raise SecurityError("url has invalid port") from exc
+    return candidate
+
+
 @dataclass(frozen=True, slots=True)
 class BridgeConfig:
     """Immutable runtime configuration for the Telegram bridge."""
@@ -522,6 +543,7 @@ class BridgeConfig:
     timezone: str = DEFAULT_TIMEZONE
     api_host: str = DEFAULT_API_HOST
     allowed_api_hosts: tuple[str, ...] = DEFAULT_ALLOWED_API_HOSTS
+    allowed_cli_roots: tuple[Path, ...] = ()
     credential_id: str = DEFAULT_CREDENTIAL_ID
     muse_app_url: str = ""
     update_repo: str = DEFAULT_UPDATE_REPO
@@ -697,6 +719,23 @@ class BridgeConfig:
             if raw_install_dir
             else Path(__file__).resolve().parent.parent
         )
+        raw_cli_roots_env = os.environ.get("TG_ALLOWED_CLI_ROOTS", "").strip()
+        if raw_cli_roots_env:
+            allowed_cli_roots = tuple(
+                Path(os.path.expanduser(part.strip()))
+                for part in raw_cli_roots_env.split(os.pathsep)
+                if part.strip()
+            )
+        else:
+            raw_cli_roots = local.get("allowed_cli_roots")
+            if isinstance(raw_cli_roots, (list, tuple)):
+                allowed_cli_roots = tuple(
+                    Path(os.path.expanduser(str(item).strip()))
+                    for item in raw_cli_roots
+                    if str(item).strip()
+                )
+            else:
+                allowed_cli_roots = ()
         sync_bg = os.environ.get("TG_SYNC_BG", "") == "1"
         return cls(
             owner_id=owner_id,
@@ -705,6 +744,7 @@ class BridgeConfig:
             timezone=timezone,
             api_host=api_host,
             allowed_api_hosts=allowed_api_hosts,
+            allowed_cli_roots=allowed_cli_roots,
             credential_id=credential_id,
             muse_app_url=muse_app_url,
             update_repo=update_repo,

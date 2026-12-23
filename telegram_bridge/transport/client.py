@@ -24,6 +24,7 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -169,6 +170,400 @@ def _extract_reply_to_message_id(payload: Mapping[str, Any]) -> int | None:
     mid = payload.get("reply_to_message_id")
     if isinstance(mid, int) and not isinstance(mid, bool) and mid > 0:
         return mid
+    return None
+
+
+@dataclass(frozen=True, slots=True)
+class MethodSchema:
+    """Strict payload schema for one allowlisted Telegram Bot API method."""
+
+    required: frozenset[str] = frozenset()
+    fields: Mapping[str, str] = ()  # type: ignore[assignment]
+    one_of: tuple[tuple[str, ...], ...] = ()
+    require_message_id_with_chat_id: bool = False
+
+
+_COMMON_SEND_FIELDS: dict[str, str] = {
+    "chat_id": "chat_id",
+    "message_thread_id": "int",
+    "disable_notification": "bool",
+    "reply_parameters": "mapping",
+    "reply_to_message_id": "int",
+    "reply_markup": "mapping",
+    "protect_content": "bool",
+}
+
+_COMMON_MEDIA_FIELDS: dict[str, str] = {
+    **_COMMON_SEND_FIELDS,
+    "caption": "str",
+    "parse_mode": "str",
+}
+
+ALLOWED_API_METHODS: dict[str, MethodSchema] = {
+    "answerCallbackQuery": MethodSchema(
+        required=frozenset({"callback_query_id"}),
+        fields={
+            "callback_query_id": "str",
+            "text": "str",
+            "show_alert": "bool",
+            "url": "str",
+            "cache_time": "int",
+        },
+    ),
+    "answerInlineQuery": MethodSchema(
+        required=frozenset({"inline_query_id", "results"}),
+        fields={
+            "inline_query_id": "str",
+            "results": "seq",
+            "cache_time": "int",
+            "is_personal": "bool",
+            "next_offset": "str",
+            "button": "mapping",
+        },
+    ),
+    "copyMessage": MethodSchema(
+        required=frozenset({"chat_id", "from_chat_id", "message_id"}),
+        fields={
+            **_COMMON_MEDIA_FIELDS,
+            "from_chat_id": "chat_id",
+            "message_id": "int",
+        },
+    ),
+    "createForumTopic": MethodSchema(
+        required=frozenset({"chat_id", "name"}),
+        fields={
+            "chat_id": "chat_id",
+            "name": "str",
+            "icon_color": "int",
+            "icon_custom_emoji_id": "str",
+        },
+    ),
+    "deleteEphemeralMessage": MethodSchema(
+        required=frozenset({"chat_id", "receiver_user_id", "ephemeral_message_id"}),
+        fields={
+            "chat_id": "chat_id",
+            "receiver_user_id": "int",
+            "ephemeral_message_id": "int",
+        },
+    ),
+    "deleteMessage": MethodSchema(
+        required=frozenset({"chat_id", "message_id"}),
+        fields={"chat_id": "chat_id", "message_id": "int"},
+    ),
+    "deleteWebhook": MethodSchema(
+        fields={"drop_pending_updates": "bool"},
+    ),
+    "editEphemeralMessageText": MethodSchema(
+        required=frozenset({"chat_id", "receiver_user_id", "ephemeral_message_id"}),
+        one_of=(("text", "rich_message"),),
+        fields={
+            "chat_id": "chat_id",
+            "receiver_user_id": "int",
+            "ephemeral_message_id": "int",
+            "text": "str",
+            "rich_message": "mapping",
+            "parse_mode": "str",
+            "reply_markup": "mapping",
+        },
+    ),
+    "editForumTopic": MethodSchema(
+        required=frozenset({"chat_id", "message_thread_id"}),
+        fields={
+            "chat_id": "chat_id",
+            "message_thread_id": "int",
+            "name": "str",
+            "icon_custom_emoji_id": "str",
+        },
+    ),
+    "editMessageCaption": MethodSchema(
+        one_of=(("chat_id", "inline_message_id"),),
+        require_message_id_with_chat_id=True,
+        fields={
+            "chat_id": "chat_id",
+            "message_id": "int",
+            "inline_message_id": "str",
+            "caption": "str",
+            "parse_mode": "str",
+            "reply_markup": "mapping",
+            "show_caption_above_media": "bool",
+        },
+    ),
+    "editMessageReplyMarkup": MethodSchema(
+        one_of=(("chat_id", "inline_message_id"),),
+        require_message_id_with_chat_id=True,
+        fields={
+            "chat_id": "chat_id",
+            "message_id": "int",
+            "inline_message_id": "str",
+            "reply_markup": "mapping",
+        },
+    ),
+    "editMessageText": MethodSchema(
+        one_of=(("chat_id", "inline_message_id"), ("text", "rich_message")),
+        require_message_id_with_chat_id=True,
+        fields={
+            "chat_id": "chat_id",
+            "message_id": "int",
+            "inline_message_id": "str",
+            "text": "str",
+            "rich_message": "mapping",
+            "parse_mode": "str",
+            "reply_markup": "mapping",
+            "link_preview_options": "mapping",
+        },
+    ),
+    "forwardMessage": MethodSchema(
+        required=frozenset({"chat_id", "from_chat_id", "message_id"}),
+        fields={
+            "chat_id": "chat_id",
+            "from_chat_id": "chat_id",
+            "message_id": "int",
+            "message_thread_id": "int",
+            "disable_notification": "bool",
+            "protect_content": "bool",
+        },
+    ),
+    "getChat": MethodSchema(
+        required=frozenset({"chat_id"}),
+        fields={"chat_id": "chat_id"},
+    ),
+    "getFile": MethodSchema(
+        required=frozenset({"file_id"}),
+        fields={"file_id": "str"},
+    ),
+    "getMe": MethodSchema(fields={}),
+    "getMyCommands": MethodSchema(
+        fields={"scope": "mapping", "language_code": "str"},
+    ),
+    "getUpdates": MethodSchema(
+        fields={
+            "offset": "int",
+            "limit": "int",
+            "timeout": "int",
+            "allowed_updates": "seq",
+        },
+    ),
+    "sendAnimation": MethodSchema(
+        required=frozenset({"chat_id", "animation"}),
+        fields={
+            **_COMMON_MEDIA_FIELDS,
+            "animation": "str",
+            "has_spoiler": "bool",
+            "show_caption_above_media": "bool",
+            "duration": "int",
+            "width": "int",
+            "height": "int",
+        },
+    ),
+    "sendChatAction": MethodSchema(
+        required=frozenset({"chat_id", "action"}),
+        fields={"chat_id": "chat_id", "action": "str", "message_thread_id": "int"},
+    ),
+    "sendDocument": MethodSchema(
+        required=frozenset({"chat_id", "document"}),
+        fields={
+            **_COMMON_MEDIA_FIELDS,
+            "document": "str",
+            "disable_content_type_detection": "bool",
+        },
+    ),
+    "sendMediaGroup": MethodSchema(
+        required=frozenset({"chat_id", "media"}),
+        fields={
+            "chat_id": "chat_id",
+            "media": "seq",
+            "message_thread_id": "int",
+            "disable_notification": "bool",
+            "reply_parameters": "mapping",
+            "reply_to_message_id": "int",
+            "protect_content": "bool",
+        },
+    ),
+    "sendMessage": MethodSchema(
+        required=frozenset({"chat_id", "text"}),
+        fields={
+            **_COMMON_SEND_FIELDS,
+            "text": "str",
+            "parse_mode": "str",
+            "link_preview_options": "mapping",
+            "message_effect_id": "str",
+            "ephemeral_message_parameters": "mapping",
+        },
+    ),
+    "sendMessageDraft": MethodSchema(
+        required=frozenset({"chat_id", "draft_id", "text"}),
+        fields={
+            "chat_id": "chat_id",
+            "draft_id": "int",
+            "text": "str",
+            "message_thread_id": "int",
+            "parse_mode": "str",
+            "can_stop": "bool",
+            "keep_on_stop": "bool",
+        },
+    ),
+    "sendPhoto": MethodSchema(
+        required=frozenset({"chat_id", "photo"}),
+        fields={
+            **_COMMON_MEDIA_FIELDS,
+            "photo": "str",
+            "has_spoiler": "bool",
+            "show_caption_above_media": "bool",
+        },
+    ),
+    "sendPoll": MethodSchema(
+        required=frozenset({"chat_id", "question", "options"}),
+        fields={
+            **_COMMON_SEND_FIELDS,
+            "question": "str",
+            "options": "seq",
+            "is_anonymous": "bool",
+            "type": "str",
+            "allows_multiple_answers": "bool",
+            "correct_option_id": "int",
+            "explanation": "str",
+            "explanation_parse_mode": "str",
+            "open_period": "int",
+            "close_date": "int",
+            "is_closed": "bool",
+        },
+    ),
+    "sendRichMessage": MethodSchema(
+        required=frozenset({"chat_id", "rich_message"}),
+        fields={
+            **_COMMON_SEND_FIELDS,
+            "rich_message": "mapping",
+            "message_effect_id": "str",
+            "ephemeral_message_parameters": "mapping",
+        },
+    ),
+    "sendRichMessageDraft": MethodSchema(
+        required=frozenset({"chat_id", "draft_id", "rich_message"}),
+        fields={
+            "chat_id": "chat_id",
+            "draft_id": "int",
+            "rich_message": "mapping",
+            "message_thread_id": "int",
+            "can_stop": "bool",
+            "keep_on_stop": "bool",
+        },
+    ),
+    "sendVideo": MethodSchema(
+        required=frozenset({"chat_id", "video"}),
+        fields={
+            **_COMMON_MEDIA_FIELDS,
+            "video": "str",
+            "has_spoiler": "bool",
+            "show_caption_above_media": "bool",
+            "supports_streaming": "bool",
+            "duration": "int",
+            "width": "int",
+            "height": "int",
+        },
+    ),
+    "sendWidget": MethodSchema(
+        required=frozenset({"chat_id", "html"}),
+        fields={
+            **_COMMON_SEND_FIELDS,
+            "html": "str",
+            "chat_data": "str",
+        },
+    ),
+    "setChatMenuButton": MethodSchema(
+        fields={"chat_id": "chat_id", "menu_button": "mapping"},
+    ),
+    "setMessageReaction": MethodSchema(
+        required=frozenset({"chat_id", "message_id"}),
+        fields={
+            "chat_id": "chat_id",
+            "message_id": "int",
+            "reaction": "seq",
+            "is_big": "bool",
+        },
+    ),
+    "setMyCommands": MethodSchema(
+        required=frozenset({"commands"}),
+        fields={"commands": "seq", "scope": "mapping", "language_code": "str"},
+    ),
+    "setMyDescription": MethodSchema(
+        fields={"description": "str", "language_code": "str"},
+    ),
+    "setMySettings": MethodSchema(
+        fields={
+            "supports_inline_queries": "bool",
+            "inline_query_placeholder": "str",
+            "can_join_groups": "bool",
+            "can_read_all_group_messages": "bool",
+            "has_topics_enabled": "bool",
+            "has_topic_sidebar": "bool",
+            "allows_users_to_create_topics": "bool",
+        },
+    ),
+    "setMyShortDescription": MethodSchema(
+        fields={"short_description": "str", "language_code": "str"},
+    ),
+}
+
+
+def _matches_field_type(value: Any, expected: str) -> bool:
+    if expected == "chat_id":
+        return (isinstance(value, int) and not isinstance(value, bool)) or isinstance(value, str)
+    if expected == "int":
+        return isinstance(value, int) and not isinstance(value, bool)
+    if expected == "str":
+        return isinstance(value, str)
+    if expected == "bool":
+        return isinstance(value, bool)
+    if expected == "mapping":
+        return isinstance(value, Mapping)
+    if expected == "seq":
+        return isinstance(value, (list, tuple))
+    return False
+
+
+def validate_api_method_payload(
+    method: str,
+    payload: Mapping[str, Any],
+    *,
+    upload_field: str | None = None,
+) -> str | None:
+    """Validate Telegram API method name and payload keys/types before any HTTP call."""
+    schema = ALLOWED_API_METHODS.get(method)
+    if schema is None:
+        return f"API method not allowed: {method}"
+
+    if upload_field is not None and upload_field not in schema.fields:
+        return f"unexpected upload field {upload_field!r} for {method}"
+
+    unknown = sorted(k for k in payload if k not in schema.fields)
+    if unknown:
+        return f"unexpected payload field(s) for {method}: {', '.join(unknown)}"
+
+    missing = sorted(
+        k for k in schema.required if k != upload_field and (k not in payload or payload[k] is None)
+    )
+    if missing:
+        return f"missing required field(s) for {method}: {', '.join(missing)}"
+
+    for group in schema.one_of:
+        if not any(k in payload and payload[k] is not None for k in group):
+            return f"{method} requires one of: {', '.join(group)}"
+
+    if (
+        schema.require_message_id_with_chat_id
+        and "chat_id" in payload
+        and payload.get("message_id") is None
+        and payload.get("inline_message_id") is None
+    ):
+        return f"{method} requires message_id when chat_id is provided"
+
+    for key, value in payload.items():
+        if value is None:
+            continue
+        expected = schema.fields[key]
+        if not _matches_field_type(value, expected):
+            return f"invalid type for {method}.{key}: expected {expected}"
+
     return None
 
 
@@ -465,9 +860,31 @@ class TelegramClient:
         no_log: bool = False,
     ) -> ApiResponse:
         body: dict[str, Any] = dict(payload or {})
+        if method not in ALLOWED_API_METHODS:
+            log_event(_LOGGER, logging.WARNING, "api_method_blocked", method=method)
+            return {
+                "ok": False,
+                "error_class": ErrorClass.FORBIDDEN.value,
+                "description": f"API method not allowed: {method}",
+            }
         guard_error = self._check_chat_guard(method, body)
         if guard_error is not None:
             return guard_error
+
+        schema_error = validate_api_method_payload(method, body)
+        if schema_error is not None:
+            log_event(
+                _LOGGER,
+                logging.WARNING,
+                "api_schema_rejected",
+                method=method,
+                reason=schema_error,
+            )
+            return {
+                "ok": False,
+                "error_class": ErrorClass.USER_INPUT.value,
+                "description": schema_error,
+            }
 
         secret_error = self._check_secret_guard(method, body)
         if secret_error is not None:
@@ -514,13 +931,35 @@ class TelegramClient:
         *,
         no_log: bool = False,
     ) -> ApiResponse:
-        guard_error = self._check_chat_guard(method, {**(fields or {}), "chat_id": chat_id})
+        upload_payload = {**(fields or {}), "chat_id": chat_id}
+        if method not in ALLOWED_API_METHODS:
+            log_event(_LOGGER, logging.WARNING, "api_method_blocked", method=method)
+            return {
+                "ok": False,
+                "error_class": ErrorClass.FORBIDDEN.value,
+                "description": f"API method not allowed: {method}",
+            }
+        guard_error = self._check_chat_guard(method, upload_payload)
         if guard_error is not None:
             return guard_error
+        schema_error = validate_api_method_payload(method, upload_payload, upload_field=field_name)
+        if schema_error is not None:
+            log_event(
+                _LOGGER,
+                logging.WARNING,
+                "api_schema_rejected",
+                method=method,
+                reason=schema_error,
+            )
+            return {
+                "ok": False,
+                "error_class": ErrorClass.USER_INPUT.value,
+                "description": schema_error,
+            }
         safe_name = sanitize_upload_filename(file_path.name)
         secret_error = self._check_secret_guard(
             method,
-            {**(fields or {}), "chat_id": chat_id},
+            upload_payload,
             filenames=(file_path.name, safe_name),
         )
         if secret_error is not None:
@@ -604,16 +1043,31 @@ class TelegramClient:
         *,
         no_log: bool = False,
     ) -> ApiResponse:
+        album_payload = {**(extra_fields or {}), "chat_id": chat_id, "media": list(media)}
         guard_error = self._check_chat_guard(
             "sendMediaGroup", {**(extra_fields or {}), "chat_id": chat_id}
         )
         if guard_error is not None:
             return guard_error
+        schema_error = validate_api_method_payload("sendMediaGroup", album_payload)
+        if schema_error is not None:
+            log_event(
+                _LOGGER,
+                logging.WARNING,
+                "api_schema_rejected",
+                method="sendMediaGroup",
+                reason=schema_error,
+            )
+            return {
+                "ok": False,
+                "error_class": ErrorClass.USER_INPUT.value,
+                "description": schema_error,
+            }
         raw_names = [fp.name for fp in file_paths]
         safe_names = [sanitize_upload_filename(fp.name) for fp in file_paths]
         secret_error = self._check_secret_guard(
             "sendMediaGroup",
-            {**(extra_fields or {}), "chat_id": chat_id, "media": list(media)},
+            album_payload,
             filenames=raw_names + safe_names,
         )
         if secret_error is not None:

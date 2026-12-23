@@ -21,7 +21,12 @@ from telegram_bridge.domain.diag_bundle import (
 from telegram_bridge.domain.heartbeat import HeartbeatService
 from telegram_bridge.domain.probe105 import run_probe_105
 from telegram_bridge.domain.reminders import parse_when
-from telegram_bridge.domain.security import SecretGuard, sanitize_code_lang, validate_https_url
+from telegram_bridge.domain.security import (
+    SecretGuard,
+    sanitize_code_lang,
+    validate_cli_path,
+    validate_https_url,
+)
 from telegram_bridge.errors import ErrorClass, SecurityError, StateError, ValidationError
 from telegram_bridge.presentation.i18n import bidi_ltr, t
 from telegram_bridge.state.store import StateStore
@@ -114,6 +119,7 @@ def build_arg_parser(default_owner_id: int) -> argparse.ArgumentParser:
         m.add_argument("--reply-to")
         m.add_argument("--thread")
         m.add_argument("--task")
+        m.add_argument("--allow-outside-workspace", action="store_true")
 
     al = sub.add_parser("album")
     al.add_argument("--chat", required=True)
@@ -121,6 +127,7 @@ def build_arg_parser(default_owner_id: int) -> argparse.ArgumentParser:
     al.add_argument("--caption")
     al.add_argument("--reply-to")
     al.add_argument("--thread")
+    al.add_argument("--allow-outside-workspace", action="store_true")
 
     co = sub.add_parser("code")
     co.add_argument("--chat", required=True)
@@ -129,6 +136,7 @@ def build_arg_parser(default_owner_id: int) -> argparse.ArgumentParser:
     co.add_argument("--title")
     co.add_argument("--reply-to")
     co.add_argument("--thread")
+    co.add_argument("--allow-outside-workspace", action="store_true")
 
     po = sub.add_parser("poll")
     po.add_argument("--chat", required=True)
@@ -204,6 +212,8 @@ def build_arg_parser(default_owner_id: int) -> argparse.ArgumentParser:
     dl = sub.add_parser("download")
     dl.add_argument("--file-id", required=True)
     dl.add_argument("--out", required=True)
+    dl.add_argument("--allow-outside-workspace", action="store_true")
+    dl.add_argument("--overwrite", action="store_true")
 
     sub.add_parser("get-me")
     sub.add_parser("delete-webhook")
@@ -385,10 +395,23 @@ def dispatch_cli(gateway: TelegramGateway, args: argparse.Namespace) -> ApiRespo
         )
 
     if cmd in ("photo", "video", "animation", "document"):
+        try:
+            safe_path = validate_cli_path(
+                args.path,
+                gateway.config,
+                for_write=False,
+                allow_outside_workspace=bool(getattr(args, "allow_outside_workspace", False)),
+            )
+        except SecurityError as exc:
+            return {
+                "ok": False,
+                "error_class": ErrorClass.FORBIDDEN.value,
+                "description": str(exc),
+            }
         res = gateway.send_media(
             args.chat,
             cmd,
-            args.path,
+            safe_path,
             caption=args.caption,
             reply_to=args.reply_to,
             thread=args.thread,
@@ -400,7 +423,7 @@ def dispatch_cli(gateway: TelegramGateway, args: argparse.Namespace) -> ApiRespo
             gateway.send_media(
                 args.chat,
                 "document",
-                args.path,
+                safe_path,
                 reply_to=args.reply_to,
                 thread=args.thread,
                 no_thinking=True,
@@ -408,16 +431,46 @@ def dispatch_cli(gateway: TelegramGateway, args: argparse.Namespace) -> ApiRespo
         return res
 
     if cmd == "album":
+        safe_paths: list[Path] = []
+        allow_out = bool(getattr(args, "allow_outside_workspace", False))
+        for raw_p in args.paths:
+            try:
+                safe_paths.append(
+                    validate_cli_path(
+                        raw_p,
+                        gateway.config,
+                        for_write=False,
+                        allow_outside_workspace=allow_out,
+                    )
+                )
+            except SecurityError as exc:
+                return {
+                    "ok": False,
+                    "error_class": ErrorClass.FORBIDDEN.value,
+                    "description": str(exc),
+                }
         return gateway.send_album(
             args.chat,
-            args.paths,
+            safe_paths,
             caption=args.caption,
             reply_to=args.reply_to,
             thread=args.thread,
         )
 
     if cmd == "code":
-        fpath = Path(args.path)
+        try:
+            fpath = validate_cli_path(
+                args.path,
+                gateway.config,
+                for_write=False,
+                allow_outside_workspace=bool(getattr(args, "allow_outside_workspace", False)),
+            )
+        except SecurityError as exc:
+            return {
+                "ok": False,
+                "error_class": ErrorClass.FORBIDDEN.value,
+                "description": str(exc),
+            }
         try:
             code = fpath.read_text(encoding="utf-8", errors="replace")
         except OSError as exc:
@@ -718,7 +771,21 @@ def dispatch_cli(gateway: TelegramGateway, args: argparse.Namespace) -> ApiRespo
         )
 
     if cmd == "download":
-        return gateway.transport.download_file(args.file_id, Path(args.out))
+        try:
+            safe_out = validate_cli_path(
+                args.out,
+                gateway.config,
+                for_write=True,
+                allow_outside_workspace=bool(getattr(args, "allow_outside_workspace", False)),
+                overwrite=bool(getattr(args, "overwrite", False)),
+            )
+        except SecurityError as exc:
+            return {
+                "ok": False,
+                "error_class": ErrorClass.FORBIDDEN.value,
+                "description": str(exc),
+            }
+        return gateway.transport.download_file(args.file_id, safe_out)
 
     if cmd == "get-me":
         res = gateway.transport.call("getMe", {})

@@ -14,6 +14,7 @@ from telegram_bridge.config import (
     normalize_bool_setting,
     normalize_status_verbosity,
     normalize_update_check_interval_hours,
+    validate_https_url,
 )
 from telegram_bridge.errors import ValidationError
 from telegram_bridge.models import ButtonRows
@@ -173,7 +174,7 @@ def build_keyboard(
                     raise ValidationError(msg)
                 btn["callback_data"] = data
             elif "url" in button:
-                btn["url"] = str(button["url"])
+                btn["url"] = validate_https_url(str(button["url"]))
             elif "copy" in button:
                 copy_val = str(button["copy"])[: limits.copy_text_limit]
                 if not copy_val:

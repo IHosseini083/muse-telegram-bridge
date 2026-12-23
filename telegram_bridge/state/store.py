@@ -715,7 +715,12 @@ class StateStore:
             return ("corrupt", []) if corrupt_lines else ("empty", [])
 
         with file_lock(self._lock_for(self.paths.inbox_archive)):
-            with open(self.paths.inbox_archive, "a", encoding="utf-8", newline="\n") as arch:
+            fd = os.open(
+                self.paths.inbox_archive,
+                os.O_WRONLY | os.O_CREAT | os.O_APPEND,
+                0o600,
+            )
+            with os.fdopen(fd, "a", encoding="utf-8", newline="\n") as arch:
                 for line in valid_lines:
                     arch.write(line + "\n")
                 arch.flush()

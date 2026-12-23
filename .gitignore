@@ -52,6 +52,8 @@ local_config.toml
 *.local.toml
 *.local.yaml
 !config.local.example.json
+.pii-denylist.local
+*.pii-denylist*
 
 # OS / Editor
 .DS_Store

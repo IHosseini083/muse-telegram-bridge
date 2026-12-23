@@ -40,6 +40,8 @@ EVENT_TAXONOMY: frozenset[str] = frozenset(
         "callback_handled",
         "api_error",
         "api_retry",
+        "api_method_blocked",
+        "api_schema_rejected",
         "circuit_open",
         "circuit_closed",
         "state_quarantined",
