@@ -66,6 +66,7 @@ from telegram_bridge.transport.client import TelegramClient
 from telegram_bridge.transport.protocol import TelegramTransport
 
 _LOGGER = get_logger("telegram_bridge.daemon")
+EXIT_FUTURE_SCHEMA: int = 78
 _SENSITIVE_WORK_RE = re.compile(
     r"\b(pay|payment|purchase|buy|transfer|wire|delete|remove|drop|rm|wipe|"
     r"email|mail|send|login|sign\s*in|password|secret|token|credential|"
@@ -486,9 +487,12 @@ class ListenerDaemon:
         if current_ts - self._last_rotate_ts > self.config.timing.rotate_interval_s:
             self._last_rotate_ts = current_ts
             self.store.rotate_all(current_ts)
+            with suppress(OSError):
+                self.updater.prune_old_backups()
         flush_logs_fn = getattr(self.transport, "flush_log_summaries", None)
         if callable(flush_logs_fn):
             flush_logs_fn()
+        self.router.flush_drop_summaries(now=current_ts)
         self.metrics.flush()
 
         # Show typing indicator per active processing chat (stop when done, waiting on approval,
@@ -723,10 +727,12 @@ class ListenerDaemon:
                     err_class = classify_exception(exc).value
                     self.set_last_error(f"dispatch: {exc}", error_class=err_class)
                     is_owner_update = False
+                    drop_sid: int | None = None
+                    drop_cid: int | str | None = None
                     with suppress(Exception):
-                        sid, _kind, _cid = self.firewall.extract_sender(upd)
-                        is_owner_update = self.firewall.is_owner(sid)
-                    if valid_uid is not None and is_owner_update:
+                        drop_sid, _kind, drop_cid = self.firewall.extract_sender(upd)
+                        is_owner_update = self.firewall.is_owner(drop_sid)
+                    if valid_uid is not None:
                         attempt_count = self.store.record_dispatch_failure(valid_uid, err_class)
                         log_event(
                             _LOGGER,
@@ -739,12 +745,22 @@ class ListenerDaemon:
                             exc_info=True,
                         )
                         if attempt_count >= max_attempts:
+                            dl_payload: Mapping[str, Any] = (
+                                upd
+                                if is_owner_update
+                                else {
+                                    "update_id": valid_uid,
+                                    "non_owner": True,
+                                    "from_id": drop_sid,
+                                    "chat_id": drop_cid,
+                                }
+                            )
                             newly_dead = self.store.record_dead_letter(
                                 valid_uid,
-                                upd,
+                                dl_payload,
                                 attempts=attempt_count,
                                 error_class=err_class,
-                                error=str(exc),
+                                error=str(exc) if is_owner_update else err_class,
                             )
                             self.store.clear_dispatch_attempts(valid_uid)
                             dead_lettered_uids.append(valid_uid)
@@ -758,7 +774,7 @@ class ListenerDaemon:
                                 error_class=err_class,
                                 newly=newly_dead,
                             )
-                            if newly_dead:
+                            if newly_dead and is_owner_update:
                                 pending_dead_letter_alerts.append((valid_uid, attempt_count))
                             if not hit_failure:
                                 contiguous_ok_uid = (
@@ -913,11 +929,13 @@ class ListenerDaemon:
         else:
             current_offset = persisted_offset
 
+        batch_limit = max(1, min(100, int(self.config.limits.poll_batch_limit)))
         try:
             resp = self.transport.call(
                 "getUpdates",
                 {
                     "timeout": timeout,
+                    "limit": batch_limit,
                     "allowed_updates": list(ALLOWED_UPDATES),
                     "offset": current_offset,
                 },
@@ -967,7 +985,11 @@ class ListenerDaemon:
 
         raw_updates = resp.get("result")
         updates = raw_updates if isinstance(raw_updates, list) else []
-        if not updates:
+        if updates:
+            self.metrics.observe("poll_batch_size", float(len(updates)))
+            if len(updates) >= batch_limit:
+                self.metrics.inc("poll_batches_capped")
+        else:
             suppressed = self._poll_tracker.record_empty_poll()
             if suppressed is not None:
                 log_event(_LOGGER, logging.DEBUG, "poll_suppressed", empty_polls=suppressed)
@@ -1164,6 +1186,7 @@ class ListenerDaemon:
         recovered_updates = self.store.load_pending_updates()
         notice_due = False
         self.store.touch_heartbeat(self.store.paths.loop_heartbeat)
+        self.store.touch_heartbeat(self.store.paths.listener_heartbeat)
 
         def _handle_sig(_signum: int, _frame: Any) -> None:
             self.request_stop()

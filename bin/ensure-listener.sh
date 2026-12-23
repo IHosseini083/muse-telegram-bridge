@@ -10,6 +10,13 @@ PYTHON_BIN="${TG_PYTHON:-/usr/bin/python3}"
 mkdir -p "$STATE"
 chmod 700 "$STATE" 2>/dev/null || true
 
+# Serialize concurrent ensure-listener invocations across cron/hooks.
+exec 9>"$STATE/ensure-listener.lock"
+chmod 600 "$STATE/ensure-listener.lock" 2>/dev/null || true
+if command -v flock >/dev/null 2>&1; then
+  flock -w 15 9 || { echo "lock busy" >&2; exit 1; }
+fi
+
 # Detect whether system bus or user bus is available.
 SYSTEMCTL=(systemctl)
 SYSTEMD_RUN=(systemd-run)
@@ -29,6 +36,14 @@ if "${SYSTEMCTL[@]}" is-active --quiet "$UNIT"; then
   if [ $((now - hb)) -lt 45 ]; then
     exit 0
   fi
+  # Startup grace: do not kill a freshly started unit before its first heartbeat write.
+  active_since_raw=$("${SYSTEMCTL[@]}" show -p ActiveEnterTimestamp --value "$UNIT" 2>/dev/null || echo "")
+  if [ -n "$active_since_raw" ]; then
+    active_since=$(date -d "$active_since_raw" +%s 2>/dev/null || echo 0)
+    if [[ "$active_since" =~ ^[0-9]+$ ]] && [ "$active_since" -gt 0 ] && [ $((now - active_since)) -lt 15 ]; then
+      exit 0
+    fi
+  fi
   "${SYSTEMCTL[@]}" stop "$UNIT" || true
 fi
 "${SYSTEMCTL[@]}" reset-failed "$UNIT" >/dev/null 2>&1 || true
@@ -47,13 +62,9 @@ for v in no_proxy NO_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY all_pro
   fi
 done
 
-tmp_hb="$HB.tmp.$$"
-date +%s > "$tmp_hb"
-chmod 600 "$tmp_hb" 2>/dev/null || true
-mv -f "$tmp_hb" "$HB"
-
 "${SYSTEMD_RUN[@]}" --quiet --unit="$UNIT" --collect \
-  -p Restart=always -p RestartSec=1 -p WatchdogSec=30 -p NotifyAccess=main \
+  -p Restart=always -p RestartSec=1 -p RestartPreventExitStatus=78 \
+  -p WatchdogSec=30 -p NotifyAccess=main \
   -p StartLimitIntervalSec=0 -p KillMode=control-group -p TimeoutStopSec=10 \
   -p MemoryMax=200M -p WorkingDirectory="$HOME" \
   "${envargs[@]}" "$PYTHON_BIN" -u "$BIN"

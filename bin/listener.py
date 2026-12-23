@@ -7,6 +7,7 @@ thinking bubbles, reminders, and health/rotation via `telegram_bridge`.
 
 from __future__ import annotations
 
+import logging
 import os
 import sys
 import time
@@ -24,7 +25,9 @@ from telegram_bridge.config import ALLOWED_UPDATES, BridgeConfig
 from telegram_bridge.domain.commands import message_to_item as msg_item
 from telegram_bridge.domain.router import AlbumCollector
 from telegram_bridge.domain.security import SECRET_RE
-from telegram_bridge.entrypoints.daemon import ListenerDaemon, sd_notify
+from telegram_bridge.entrypoints.daemon import EXIT_FUTURE_SCHEMA, ListenerDaemon, sd_notify
+from telegram_bridge.errors import FutureSchemaError
+from telegram_bridge.logging_utils import get_logger, log_event
 from telegram_bridge.models import InboxItem
 from telegram_bridge.state.store import StateStore
 
@@ -114,7 +117,16 @@ def main() -> None:
     """Run the production listener daemon."""
     cfg = BridgeConfig.from_env(cli_mode=False)
     daemon = ListenerDaemon(cfg)
-    daemon.run_forever()
+    try:
+        daemon.run_forever()
+    except FutureSchemaError as exc:
+        log_event(
+            get_logger("telegram_bridge.listener"),
+            logging.CRITICAL,
+            "state_future_schema",
+            error=str(exc),
+        )
+        sys.exit(EXIT_FUTURE_SCHEMA)
 
 
 __all__ = [

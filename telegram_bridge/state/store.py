@@ -25,16 +25,21 @@ from pathlib import Path
 from typing import Any, NamedTuple, TypeVar
 
 from telegram_bridge.config import (
+    DEFAULT_ARCHIVE_RETENTION_DAYS,
+    DEFAULT_DEAD_LETTER_RETENTION_DAYS,
+    DEFAULT_HISTORY_RETENTION_DAYS,
     GZIP_ARCHIVE_LOGS,
     ROTATION_CAPS,
     BridgeConfig,
     BridgePaths,
+    normalize_retention_days,
     task_key,
 )
-from telegram_bridge.errors import ErrorClass, FutureSchemaError
+from telegram_bridge.errors import ErrorClass, FutureSchemaError, StateError
 from telegram_bridge.logging_utils import get_logger, log_event, scrub_secrets, scrub_value
 from telegram_bridge.state.locking import (
     ensure_private_dir,
+    evict_thread_lock,
     file_lock,
     set_private_mode,
     try_file_lock,
@@ -111,6 +116,82 @@ def _read_jsonl_tail(
         return []
 
 
+def _fsync_dir(dir_path: Path) -> None:
+    """Best-effort fsync of a parent directory so atomic renames survive power loss."""
+    if os.name != "posix":
+        return
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    try:
+        dir_fd = os.open(str(dir_path), flags)
+    except OSError:
+        return
+    try:
+        os.fsync(dir_fd)
+    except OSError:
+        pass
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(dir_fd)
+
+
+def _extract_row_ts(raw_line: str) -> float | None:
+    """Extract numeric timestamp (`ts`, `archived_at`, or `created_at`) from a JSONL line."""
+    try:
+        parsed = json.loads(raw_line)
+    except (json.JSONDecodeError, ValueError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    for field in ("ts", "archived_at", "created_at"):
+        val = parsed.get(field)
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            return float(val)
+    return None
+
+
+def _cap_gzip_archive(gz_path: Path, max_bytes: int) -> None:
+    """Enforce a hard byte cap on a `.old.gz` archive by keeping only the newest tail."""
+    if max_bytes <= 0:
+        with contextlib.suppress(OSError):
+            gz_path.unlink(missing_ok=True)
+        return
+    try:
+        if gz_path.stat().st_size <= max_bytes:
+            return
+        with gzip.open(gz_path, "rb") as gz:
+            lines = gz.readlines()
+    except (OSError, EOFError):
+        with contextlib.suppress(OSError):
+            gz_path.unlink(missing_ok=True)
+        return
+
+    # Binary search the largest suffix of lines whose gzipped size fits within max_bytes.
+    lo = 0
+    hi = len(lines)
+    best: bytes = b""
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        candidate = gzip.compress(b"".join(lines[mid:])) if mid < len(lines) else b""
+        if len(candidate) <= max_bytes:
+            best = candidate
+            hi = mid - 1
+        else:
+            lo = mid + 1
+    tmp = Path(f"{gz_path}.tmp.{os.getpid()}.{threading.get_ident()}")
+    try:
+        if best:
+            tmp.write_bytes(best)
+            set_private_mode(tmp, 0o600)
+            os.replace(tmp, gz_path)
+            set_private_mode(gz_path, 0o600)
+            _fsync_dir(gz_path.parent)
+        else:
+            gz_path.unlink(missing_ok=True)
+    except OSError:
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
+
+
 def migrate_state_payload(filename: str, from_version: int, data: Any) -> Any:
     """Migrate a decoded state payload from `from_version` to `STATE_SCHEMA_VERSION`."""
     _ = (filename, from_version)
@@ -172,6 +253,8 @@ class StateStore:
             set_private_mode(tmp, 0o600)
             os.replace(tmp, path)
             set_private_mode(path, 0o600)
+            if fsync:
+                _fsync_dir(path.parent)
         except OSError:
             try:
                 if tmp.exists():
@@ -311,8 +394,19 @@ class StateStore:
             return default_factory(), None, False
         try:
             prev_raw = path.read_text(encoding="utf-8")
+        except OSError as exc:
+            log_event(
+                _LOGGER,
+                logging.ERROR,
+                "state_read_failed",
+                path=path.name,
+                error=str(exc),
+                error_class=ErrorClass.STATE_CORRUPTION.value,
+            )
+            return default_factory(), None, False
+        try:
             raw: Any = json.loads(prev_raw)
-        except (OSError, json.JSONDecodeError, ValueError):
+        except (json.JSONDecodeError, ValueError, TypeError):
             self._quarantine_corrupt(path, reason="decode_error")
             return default_factory(), None, False
         expected = default_factory()
@@ -412,8 +506,10 @@ class StateStore:
         path: Path,
         records: Sequence[Mapping[str, Any]],
         lock_path: Path | None = None,
+        *,
+        fsync: bool = True,
     ) -> None:
-        """Append JSON records atomically under an exclusive lock and fsync."""
+        """Append JSON records atomically under an exclusive lock and optional fsync."""
         if not records:
             return
         self.ensure_dir()
@@ -422,7 +518,8 @@ class StateStore:
                 for record in records:
                     handle.write(json.dumps(dict(record), ensure_ascii=False) + "\n")
                 handle.flush()
-                os.fsync(handle.fileno())
+                if fsync:
+                    os.fsync(handle.fileno())
             set_private_mode(path, 0o600)
         self.invalidate_cache(path)
 
@@ -992,26 +1089,54 @@ class StateStore:
         *,
         gzip_archive: bool = False,
         lock_path: Path | None = None,
+        max_age_s: float | None = None,
+        gz_max_bytes: int | None = None,
+        now: float | None = None,
     ) -> int:
-        """Trim a JSONL file under its lock (1.2x hysteresis) without losing concurrent appends."""
+        """Trim a JSONL file by age and/or count (1.2x hysteresis) under its lock."""
         if not path.exists():
             return 0
         threshold = int(cap * self.config.timing.rotate_hysteresis)
+        cutoff = (
+            (float(now) if now is not None else time.time()) - max(0.0, float(max_age_s))
+            if max_age_s is not None
+            else None
+        )
+        eff_gz_cap = (
+            int(gz_max_bytes) if gz_max_bytes is not None else self.config.limits.old_gz_max_bytes
+        )
         with file_lock(self._lock_for(path, lock_path)):
             try:
                 with open(path, encoding="utf-8", errors="replace") as handle:
                     lines = handle.readlines()
             except OSError:
                 return 0
-            if len(lines) <= threshold:
+            trimmed: list[str] = []
+            kept = lines
+            if cutoff is not None:
+                age_kept: list[str] = []
+                for line in kept:
+                    row_ts = _extract_row_ts(line)
+                    if row_ts is not None and row_ts < cutoff:
+                        trimmed.append(line)
+                    else:
+                        age_kept.append(line)
+                kept = age_kept
+            if len(kept) > threshold or (trimmed and len(kept) > cap):
+                trimmed.extend(kept[:-cap])
+                kept = kept[-cap:]
+            if not trimmed:
+                if gzip_archive:
+                    gz_path = Path(f"{path}.old.gz")
+                    if gz_path.exists():
+                        _cap_gzip_archive(gz_path, eff_gz_cap)
                 return 0
-            trimmed = lines[:-cap]
-            kept = lines[-cap:]
             if gzip_archive and trimmed:
                 gz_path = Path(f"{path}.old.gz")
                 with gzip.open(gz_path, "ab") as gz:
                     gz.writelines(line.encode("utf-8") for line in trimmed)
                 set_private_mode(gz_path, 0o600)
+                _cap_gzip_archive(gz_path, eff_gz_cap)
             self.atomic_write_text(path, "".join(kept))
             return len(trimmed)
 
@@ -1433,13 +1558,54 @@ class StateStore:
         return count[0]
 
     def read_offset(self) -> int:
-        """Read the persisted getUpdates offset, returning 0 if missing or invalid."""
+        """Read the persisted getUpdates offset; return 0 only if the file is missing."""
         try:
             raw = self.paths.offset.read_text(encoding="utf-8").strip()
-            value = int(raw)
-            return value if value >= 0 else 0
-        except (OSError, ValueError):
+        except FileNotFoundError:
             return 0
+        except OSError as exc:
+            log_event(
+                _LOGGER,
+                logging.ERROR,
+                "state_read_failed",
+                path=self.paths.offset.name,
+                error=str(exc),
+                error_class=ErrorClass.STATE_CORRUPTION.value,
+            )
+            raise StateError(f"Failed to read offset file {self.paths.offset.name}: {exc}") from exc
+        if not raw:
+            log_event(
+                _LOGGER,
+                logging.ERROR,
+                "state_read_failed",
+                path=self.paths.offset.name,
+                reason="empty_offset",
+                error_class=ErrorClass.STATE_CORRUPTION.value,
+            )
+            raise StateError(f"Corrupt offset file {self.paths.offset.name}: empty")
+        try:
+            value = int(raw)
+        except ValueError as exc:
+            log_event(
+                _LOGGER,
+                logging.ERROR,
+                "state_read_failed",
+                path=self.paths.offset.name,
+                reason="invalid_int",
+                error_class=ErrorClass.STATE_CORRUPTION.value,
+            )
+            raise StateError(f"Corrupt offset file {self.paths.offset.name}: {raw[:32]!r}") from exc
+        if value < 0:
+            log_event(
+                _LOGGER,
+                logging.ERROR,
+                "state_read_failed",
+                path=self.paths.offset.name,
+                reason="negative_offset",
+                error_class=ErrorClass.STATE_CORRUPTION.value,
+            )
+            raise StateError(f"Corrupt offset file {self.paths.offset.name}: negative value")
+        return value
 
     def write_offset(self, value: int) -> None:
         """Atomically persist the next getUpdates offset."""
@@ -1558,6 +1724,45 @@ class StateStore:
         """Atomically clear the dispatch failure counter for `update_id` if present."""
         self.clear_dispatch_attempts_batch([update_id])
 
+    def _prune_dead_letter_map(
+        self,
+        cur: dict[str, Any],
+        *,
+        max_items: int,
+        max_age_s: float | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Prune dead-letter records by age and count (dropping replayed entries first)."""
+        items: dict[str, dict[str, Any]] = {
+            str(k): dict(v) for k, v in cur.items() if isinstance(v, dict)
+        }
+        changed = len(items) != len(cur)
+        if max_age_s is not None:
+            current_ts = float(now) if now is not None else time.time()
+            cutoff = current_ts - max(0.0, float(max_age_s))
+            kept: dict[str, dict[str, Any]] = {}
+            for k, rec in items.items():
+                dl_ts = rec.get("dead_lettered_at")
+                if isinstance(dl_ts, (int, float)) and float(dl_ts) < cutoff:
+                    changed = True
+                    continue
+                kept[k] = rec
+            items = kept
+        if len(items) > max_items:
+            # Prefer dropping replayed entries oldest-first, then remaining oldest-first.
+            ordered = sorted(
+                items.items(),
+                key=lambda pair: (
+                    0 if pair[1].get("replayed") else 1,
+                    float(pair[1].get("dead_lettered_at") or 0.0),
+                ),
+            )
+            drop_n = len(items) - max_items
+            drop_keys = {k for k, _ in ordered[:drop_n]}
+            items = {k: v for k, v in items.items() if k not in drop_keys}
+            changed = True
+        return items if changed else cur
+
     def record_dead_letter(
         self,
         update_id: int,
@@ -1574,12 +1779,13 @@ class StateStore:
         inserted = [False]
         scrubbed_update = scrub_value(dict(update))
         scrubbed_error = scrub_secrets(error)[:300]
+        max_items = max(1, int(self.config.limits.dead_letter_max_items))
 
         def _apply(cur: dict[str, Any]) -> dict[str, Any]:
             if key in cur and isinstance(cur[key], dict):
                 return cur
             inserted[0] = True
-            return {
+            updated: dict[str, Any] = {
                 **cur,
                 key: {
                     "update_id": int(update_id),
@@ -1593,6 +1799,7 @@ class StateStore:
                     "update": scrubbed_update,
                 },
             }
+            return self._prune_dead_letter_map(updated, max_items=max_items)
 
         self.update_dict(self.paths.dead_letter, _apply)
         return inserted[0]
@@ -1760,6 +1967,8 @@ class StateStore:
             if ok:
                 updated["replayed"] = True
                 updated["replayed_at"] = current_ts
+                updated.pop("update", None)
+                updated["payload_stripped"] = True
                 updated.pop("last_replay_error_class", None)
                 updated.pop("last_replay_error", None)
             else:
@@ -2201,20 +2410,20 @@ class StateStore:
         reason: str,
         from_id: Any,
         chat_id: Any = None,
+        *,
+        suppressed_count: int | None = None,
     ) -> None:
         """Record a dropped non-owner/unsupported update (IDs ONLY, never content)."""
-        self.append_jsonl_locked(
-            self.paths.dropped,
-            [
-                {
-                    "ts": time.time(),
-                    "update_id": update_id,
-                    "reason": reason,
-                    "from_id": from_id,
-                    "chat_id": chat_id,
-                }
-            ],
-        )
+        rec: dict[str, Any] = {
+            "ts": time.time(),
+            "update_id": update_id,
+            "reason": reason,
+            "from_id": from_id,
+            "chat_id": chat_id,
+        }
+        if suppressed_count is not None:
+            rec["suppressed_count"] = int(suppressed_count)
+        self.append_jsonl_locked(self.paths.dropped, [rec], fsync=False)
 
     def record_thread(self, message_id: int, thread_id: int) -> None:
         """Record owner private-chat message -> topic thread mapping."""
@@ -2262,12 +2471,52 @@ class StateStore:
     def rotate_all(self, now: float | None = None) -> None:
         """Rotate all JSONL logs, prune expired state entries, exports, and temp files."""
         current_ts = now if now is not None else time.time()
+        settings = self.get_settings()
+        hist_days = normalize_retention_days(
+            settings.get("history_retention_days"), DEFAULT_HISTORY_RETENTION_DAYS
+        )
+        arch_days = normalize_retention_days(
+            settings.get("archive_retention_days"), DEFAULT_ARCHIVE_RETENTION_DAYS
+        )
+        dlq_days = normalize_retention_days(
+            settings.get("dead_letter_retention_days"), DEFAULT_DEAD_LETTER_RETENTION_DAYS
+        )
+        age_map: dict[str, float] = {
+            "history.jsonl": hist_days * 86400.0,
+            "sent_files.jsonl": hist_days * 86400.0,
+            "inbox.archive.jsonl": arch_days * 86400.0,
+            "dropped.log": arch_days * 86400.0,
+            "sent_msgs.jsonl": hist_days * 86400.0,
+            "progress.jsonl": arch_days * 86400.0,
+            "tool_progress.jsonl": arch_days * 86400.0,
+        }
+        gz_cap = int(self.config.limits.old_gz_max_bytes)
         for name, cap in ROTATION_CAPS.items():
             path = self.paths.state_dir / name
             try:
-                self.rotate_jsonl(path, cap, gzip_archive=(name in GZIP_ARCHIVE_LOGS))
+                self.rotate_jsonl(
+                    path,
+                    cap,
+                    gzip_archive=(name in GZIP_ARCHIVE_LOGS),
+                    max_age_s=age_map.get(name),
+                    gz_max_bytes=gz_cap,
+                    now=current_ts,
+                )
             except OSError as exc:
                 log_event(_LOGGER, logging.WARNING, "rotate_failed", file=name, error=str(exc))
+
+        if self.paths.dead_letter.exists():
+            dlq_cap = max(1, int(self.config.limits.dead_letter_max_items))
+            with contextlib.suppress(OSError):
+                self.update_dict(
+                    self.paths.dead_letter,
+                    lambda cur: self._prune_dead_letter_map(
+                        cur,
+                        max_items=dlq_cap,
+                        max_age_s=dlq_days * 86400.0,
+                        now=current_ts,
+                    ),
+                )
 
         self._prune_ttl_map(self.paths.cancel, self.config.timing.cancel_ttl_s, current_ts)
         self._prune_ttl_map(self.paths.processed_updates, _IDEMPOTENCY_TTL_S, current_ts)
@@ -2385,6 +2634,8 @@ class StateStore:
                         if acquired:
                             child.unlink(missing_ok=True)
                             removed_locks += 1
+                    if not child.exists():
+                        evict_thread_lock(child)
                 except OSError:
                     pass
 
@@ -2559,3 +2810,117 @@ class StateStore:
                         pass
         except OSError:
             pass
+
+    def _jsonl_privacy_stats(self, path: Path) -> dict[str, Any]:
+        count = 0
+        total_bytes = 0
+        oldest_ts: float | None = None
+        gz_path = Path(f"{path}.old.gz")
+        for candidate in (path, gz_path):
+            with contextlib.suppress(OSError):
+                total_bytes += candidate.stat().st_size
+        if path.exists():
+            try:
+                with open(path, encoding="utf-8", errors="replace") as handle:
+                    for line in handle:
+                        if not line.strip():
+                            continue
+                        count += 1
+                        row_ts = _extract_row_ts(line)
+                        if row_ts is not None and (oldest_ts is None or row_ts < oldest_ts):
+                            oldest_ts = row_ts
+            except OSError:
+                pass
+        return {"count": count, "bytes": total_bytes, "oldest_ts": oldest_ts}
+
+    def privacy_summary(self, now: float | None = None) -> dict[str, Any]:
+        """Return retention settings and per-class size/count/oldest timestamp summary."""
+        _ = now
+        settings = self.get_settings()
+        hist_days = normalize_retention_days(
+            settings.get("history_retention_days"), DEFAULT_HISTORY_RETENTION_DAYS
+        )
+        arch_days = normalize_retention_days(
+            settings.get("archive_retention_days"), DEFAULT_ARCHIVE_RETENTION_DAYS
+        )
+        dlq_days = normalize_retention_days(
+            settings.get("dead_letter_retention_days"), DEFAULT_DEAD_LETTER_RETENTION_DAYS
+        )
+
+        dlq_bytes = 0
+        with contextlib.suppress(OSError):
+            dlq_bytes = self.paths.dead_letter.stat().st_size
+        dlq_data = self.read_dict(self.paths.dead_letter)
+        dlq_count = 0
+        dlq_oldest: float | None = None
+        for rec in dlq_data.values():
+            if not isinstance(rec, dict):
+                continue
+            dlq_count += 1
+            dl_ts = rec.get("dead_lettered_at")
+            if isinstance(dl_ts, (int, float)) and not isinstance(dl_ts, bool):
+                fval = float(dl_ts)
+                if dlq_oldest is None or fval < dlq_oldest:
+                    dlq_oldest = fval
+
+        return {
+            "retention": {
+                "history_days": hist_days,
+                "archive_days": arch_days,
+                "dead_letter_days": dlq_days,
+            },
+            "classes": {
+                "history": self._jsonl_privacy_stats(self.paths.history),
+                "archive": self._jsonl_privacy_stats(self.paths.inbox_archive),
+                "dead_letter": {
+                    "count": dlq_count,
+                    "bytes": dlq_bytes,
+                    "oldest_ts": dlq_oldest,
+                },
+                "dropped": self._jsonl_privacy_stats(self.paths.dropped),
+            },
+        }
+
+    def purge_privacy_class(self, kind: str) -> dict[str, int]:
+        """Purge retained records for one privacy class (`history|archive|dead_letter|dropped|all`).
+
+        Never touches `offset`, `settings`, `allowed_chats`, `reminders`, `saved`, `prompts`,
+        `bot_profile`, or credentials.
+        """
+        targets: tuple[str, ...]
+        if kind == "all":
+            targets = ("history", "archive", "dead_letter", "dropped")
+        elif kind in ("history", "archive", "dead_letter", "dropped"):
+            targets = (kind,)
+        else:
+            raise ValueError(f"Unknown privacy purge class: {kind}")
+
+        removed: dict[str, int] = {}
+        jsonl_map: dict[str, Path] = {
+            "history": self.paths.history,
+            "archive": self.paths.inbox_archive,
+            "dropped": self.paths.dropped,
+        }
+        for cls_name in targets:
+            if cls_name == "dead_letter":
+                cur_n = len(self.read_dict(self.paths.dead_letter))
+                self.update_dict(self.paths.dead_letter, lambda _cur: {})
+                removed[cls_name] = cur_n
+                continue
+            path = jsonl_map[cls_name]
+            gz_path = Path(f"{path}.old.gz")
+            cleared = 0
+            with file_lock(self._lock_for(path)):
+                if path.exists():
+                    try:
+                        with open(path, encoding="utf-8", errors="replace") as handle:
+                            cleared = sum(1 for ln in handle if ln.strip())
+                    except OSError:
+                        cleared = 0
+                    self.atomic_write_text(path, "")
+                if gz_path.exists():
+                    with contextlib.suppress(OSError):
+                        gz_path.unlink(missing_ok=True)
+            self.invalidate_cache(path)
+            removed[cls_name] = cleared
+        return removed

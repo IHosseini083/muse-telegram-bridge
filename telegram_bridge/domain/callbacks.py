@@ -20,6 +20,7 @@ from telegram_bridge.config import (
 )
 from telegram_bridge.domain.approvals import ApprovalService
 from telegram_bridge.domain.commands import PRIVATE_ONLY_COMMANDS, CommandHandler
+from telegram_bridge.domain.commands_settings import next_retention_profile, render_privacy_view
 from telegram_bridge.domain.commands_update import (
     format_update_available_text,
     format_update_outcome,
@@ -71,6 +72,7 @@ _PERSISTENT_PREFIXES: tuple[str, ...] = (
     "verb:",
     "upd:",
     "grp:",
+    "priv:",
 )
 
 _PRIVATE_ONLY_CALLBACK_PREFIXES: tuple[str, ...] = (
@@ -93,6 +95,7 @@ _PRIVATE_ONLY_CALLBACK_PREFIXES: tuple[str, ...] = (
     "verb:",
     "cred_done:",
     "save:",
+    "priv:",
 )
 
 
@@ -266,6 +269,8 @@ class CallbackHandler:
             return []
         if data.startswith("grp:"):
             return self._handle_group_allowance(chat_id, msg_id, data[4:])
+        if data.startswith("priv:"):
+            return self._handle_privacy(chat_id, msg_id, data[5:])
         if data.startswith("cmd:"):
             name = data[4:]
             fake_msg = {
@@ -1276,3 +1281,74 @@ class CallbackHandler:
         if rec.get("amount") is not None:
             item["amount"] = rec["amount"]
         return [item]
+
+    def _handle_privacy(self, chat_id: int | str, msg_id: Any, action: str) -> list[InboxItem]:
+        """Handle `/privacy` retention cycling and confirmation-gated data purges."""
+        lang = self._lang()
+        valid_classes = ("history", "archive", "dead_letter", "dropped", "all")
+
+        def _render_or_edit(text: str, buttons: ButtonRows | None = None) -> None:
+            markup = build_keyboard(buttons or [], limits=self.config.limits)
+            if isinstance(msg_id, int) and not isinstance(msg_id, bool):
+                self.transport.call(
+                    "editMessageText",
+                    {
+                        "chat_id": chat_id,
+                        "message_id": msg_id,
+                        "text": text,
+                        "parse_mode": "HTML",
+                        "reply_markup": markup,
+                    },
+                    no_log=True,
+                )
+            else:
+                self.commands.send_local(chat_id, text, buttons=buttons)
+
+        if action == "refresh" or action == "cancel":
+            text, buttons = render_privacy_view(self.store, self.config.timezone, lang)
+            if action == "cancel":
+                text = f"{t('privacy.cancelled', lang)}\n\n{text}"
+            _render_or_edit(text, buttons)
+            return []
+
+        if action == "cycle":
+            new_profile = next_retention_profile(self.store.get_settings())
+            self.store.update_settings(new_profile)
+            text, buttons = render_privacy_view(self.store, self.config.timezone, lang)
+            _render_or_edit(text, buttons)
+            return []
+
+        if action.startswith("ask:"):
+            cls_name = action[4:]
+            if cls_name not in valid_classes:
+                self.commands.send_local(chat_id, t("callback.stale", lang))
+                return []
+            prompt = t("privacy.confirm_prompt", lang, label=t(f"privacy.class.{cls_name}", lang))
+            confirm_buttons: ButtonRows = [
+                [
+                    {"text": t("privacy.btn.confirm", lang), "data": f"priv:confirm:{cls_name}"},
+                    {"text": t("privacy.btn.cancel", lang), "data": "priv:cancel"},
+                ]
+            ]
+            _render_or_edit(prompt, confirm_buttons)
+            return []
+
+        if action.startswith("confirm:"):
+            cls_name = action[8:]
+            if cls_name not in valid_classes:
+                self.commands.send_local(chat_id, t("callback.stale", lang))
+                return []
+            removed = self.store.purge_privacy_class(cls_name)
+            total_removed = sum(removed.values())
+            notice = t(
+                "privacy.purged",
+                lang,
+                label=t(f"privacy.class.{cls_name}", lang),
+                count=bidi_ltr(str(total_removed)),
+            )
+            text, buttons = render_privacy_view(self.store, self.config.timezone, lang)
+            _render_or_edit(f"{notice}\n\n{text}", buttons)
+            return []
+
+        self.commands.send_local(chat_id, t("callback.stale", lang))
+        return []

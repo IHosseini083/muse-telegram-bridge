@@ -26,7 +26,7 @@ import time
 import urllib.parse
 import urllib.request
 from collections import deque
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime
@@ -166,6 +166,78 @@ class DynamicCredentialProvider:
             "error_class": ErrorClass.MALFORMED_UPDATE.value,
             "description": "non-object JSON response from Telegram",
         }
+
+
+_STREAM_CHUNK_SIZE: int = 65536
+
+
+class _MultipartStreamBody:
+    """Streaming multipart/form-data body with precomputed exact Content-Length."""
+
+    def __init__(
+        self,
+        boundary: str,
+        prefix_bytes: bytes,
+        file_parts: Sequence[tuple[bytes, Path, int, bytes]],
+        closing_bytes: bytes,
+    ) -> None:
+        self.boundary = boundary
+        self._prefix_bytes = prefix_bytes
+        self._file_parts = tuple(file_parts)
+        self._closing_bytes = closing_bytes
+        total = len(prefix_bytes) + len(closing_bytes)
+        for hdr, _path, fsize, trailer in self._file_parts:
+            total += len(hdr) + fsize + len(trailer)
+        self.content_length = total
+
+    def iter_chunks(self, chunk_size: int = _STREAM_CHUNK_SIZE) -> Iterator[bytes]:
+        """Yield multipart body chunks while streaming files from disk without buffering."""
+        if self._prefix_bytes:
+            yield self._prefix_bytes
+        for hdr, fpath, expected_size, trailer in self._file_parts:
+            if hdr:
+                yield hdr
+            written = 0
+            with open(fpath, "rb") as handle:
+                while True:
+                    chunk = handle.read(chunk_size)
+                    if not chunk:
+                        break
+                    written += len(chunk)
+                    if written > expected_size:
+                        raise TransportError(f"upload file grew during streaming: {fpath.name}")
+                    yield chunk
+            if written != expected_size:
+                raise TransportError(f"upload file shrank during streaming: {fpath.name}")
+            if trailer:
+                yield trailer
+        if self._closing_bytes:
+            yield self._closing_bytes
+
+
+def _build_multipart_stream(
+    fields: Mapping[str, Any],
+    files: Sequence[tuple[str, str, Path, int]],
+) -> tuple[str, _MultipartStreamBody]:
+    boundary = f"----tgbridge{secrets.token_hex(12)}"
+    prefix_chunks: list[bytes] = []
+    for name, value in fields.items():
+        if value is None:
+            continue
+        rendered = (
+            json.dumps(value, ensure_ascii=False) if isinstance(value, (dict, list)) else str(value)
+        )
+        part_hdr = f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n'
+        prefix_chunks.append(f"{part_hdr}{rendered}\r\n".encode())
+    file_parts: list[tuple[bytes, Path, int, bytes]] = []
+    for field_name, filename, fpath, fsize in files:
+        hdr = (
+            f'--{boundary}\r\nContent-Disposition: form-data; name="{field_name}"; '
+            f'filename="{filename}"\r\nContent-Type: application/octet-stream\r\n\r\n'
+        ).encode()
+        file_parts.append((hdr, fpath, int(fsize), b"\r\n"))
+    closing = f"--{boundary}--\r\n".encode()
+    return boundary, _MultipartStreamBody(boundary, b"".join(prefix_chunks), file_parts, closing)
 
 
 class _HTTPSConnectionPool:
@@ -313,6 +385,64 @@ class _HTTPSConnectionPool:
             return status, reason, resp_headers, raw_body
 
         raise TransportError("HTTPS request failed after stale-connection retry")
+
+    def request_stream(
+        self,
+        url: str,
+        *,
+        method: str,
+        body_stream: _MultipartStreamBody,
+        headers: Mapping[str, str],
+        timeout: float,
+        dedicated: bool = False,
+    ) -> tuple[int, str, dict[str, str], bytes]:
+        """Stream an HTTPS request body with exact Content-Length; strictly refuse 3xx redirects."""
+        parsed = urllib.parse.urlparse(url)
+        if parsed.scheme != "https" or not parsed.hostname:
+            raise SecurityError("only https Telegram Bot API URLs are permitted")
+        host = parsed.hostname
+        port = parsed.port or 443
+        target = parsed.path or "/"
+        if parsed.query:
+            target = f"{target}?{parsed.query}"
+
+        req_headers = {str(k): str(v) for k, v in headers.items()}
+        req_headers.setdefault("Connection", "keep-alive")
+        req_headers["Content-Length"] = str(body_stream.content_length)
+
+        for attempt in range(2):
+            conn, reused = self._borrow(host, port, timeout, dedicated=dedicated)
+            try:
+                conn.putrequest(method, target)
+                for hk, hv in req_headers.items():
+                    conn.putheader(hk, hv)
+                conn.endheaders()
+                for chunk in body_stream.iter_chunks():
+                    conn.send(chunk)
+                resp = conn.getresponse()
+                status = int(resp.status)
+                reason = str(resp.reason or "")
+                resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+                raw_body = resp.read()
+            except _REUSABLE_CONN_ERRORS:
+                self._close_quietly(conn)
+                if reused and attempt == 0:
+                    continue
+                raise
+            except Exception:
+                self._close_quietly(conn)
+                raise
+
+            if 300 <= status < 400:
+                self._close_quietly(conn)
+                raise SecurityError("HTTP redirect refused on authenticated Telegram request")
+
+            conn_hdr = resp_headers.get("connection", "").lower()
+            reusable = conn_hdr != "close" and 200 <= status < 500
+            self._release(host, port, conn, dedicated=dedicated, reusable=reusable)
+            return status, reason, resp_headers, raw_body
+
+        raise TransportError("HTTPS streaming request failed after stale-connection retry")
 
     def close(self) -> None:
         """Close all pooled and dedicated HTTPS connections."""
@@ -725,6 +855,14 @@ def _matches_field_type(value: Any, expected: str) -> bool:
     return False
 
 
+_NO_RETRY_METHODS: frozenset[str] = frozenset(
+    {"getUpdates", "sendMessageDraft", "sendRichMessageDraft"}
+)
+IDEMPOTENT_METHODS: frozenset[str] = (
+    frozenset(ALLOWED_API_METHODS.keys()) - SEND_METHODS - {"createForumTopic"} - _NO_RETRY_METHODS
+)
+
+
 def validate_api_method_payload(
     method: str,
     payload: Mapping[str, Any],
@@ -910,7 +1048,7 @@ class TelegramClient:
     def _record_error_outcome(self, method: str, res: ApiResponse) -> ApiResponse:
         if res.get("ok"):
             self._flush_recovered_errors(method)
-            if self.breaker.record_success():
+            if method != "getUpdates" and self.breaker.record_success():
                 log_event(_LOGGER, logging.INFO, "circuit_closed", method=method)
             return res
 
@@ -984,19 +1122,34 @@ class TelegramClient:
         return self._execute_json_request(req, timeout, method=method)
 
     def _execute_json_request(
-        self, req: urllib.request.Request, timeout: int, *, method: str = "request"
+        self,
+        req: urllib.request.Request,
+        timeout: int,
+        *,
+        method: str = "request",
+        body_stream: _MultipartStreamBody | None = None,
     ) -> ApiResponse:
         try:
-            body_bytes = req.data if isinstance(req.data, bytes) else None
             headers = dict(req.header_items())
-            status, reason, _resp_headers, raw_body = self._pool.request_raw(
-                req.full_url,
-                method=req.get_method(),
-                body=body_bytes,
-                headers=headers,
-                timeout=float(timeout),
-                dedicated=(method == "getUpdates"),
-            )
+            if body_stream is not None:
+                status, reason, _resp_headers, raw_body = self._pool.request_stream(
+                    req.full_url,
+                    method=req.get_method(),
+                    body_stream=body_stream,
+                    headers=headers,
+                    timeout=float(timeout),
+                    dedicated=(method == "getUpdates"),
+                )
+            else:
+                body_bytes = req.data if isinstance(req.data, bytes) else None
+                status, reason, _resp_headers, raw_body = self._pool.request_raw(
+                    req.full_url,
+                    method=req.get_method(),
+                    body=body_bytes,
+                    headers=headers,
+                    timeout=float(timeout),
+                    dedicated=(method == "getUpdates"),
+                )
             if 200 <= status < 300:
                 return self.credentials.read_json_response(io.BytesIO(raw_body))
             if status == 401:
@@ -1035,7 +1188,7 @@ class TelegramClient:
         res: ApiResponse,
         retry_call: Callable[[], ApiResponse],
     ) -> ApiResponse:
-        if not self.config.cli_mode or res.get("ok"):
+        if res.get("ok") or method in _NO_RETRY_METHODS:
             return res
         for attempt in range(self.config.timing.retry_429_max_attempts):
             err_class = classify_api_error(res)
@@ -1045,13 +1198,19 @@ class TelegramClient:
             params = res.get("parameters")
             retry_after_raw = params.get("retry_after") if isinstance(params, dict) else None
             retry_after: float | None = None
-            if retry_after_raw is not None:
+            if err_class == ErrorClass.RATE_LIMIT:
+                if retry_after_raw is None:
+                    break
                 try:
                     retry_after = float(retry_after_raw)
                 except (TypeError, ValueError):
-                    retry_after = None
-            elif err_class == ErrorClass.RATE_LIMIT:
-                break
+                    break
+                if retry_after < 0:
+                    break
+            else:
+                # Never retry non-idempotent sends or createForumTopic on timeout/5xx.
+                if not self.config.cli_mode or method not in IDEMPOTENT_METHODS:
+                    break
             delay = compute_backoff_s(
                 attempt,
                 policy.backoff_base_s,
@@ -1216,8 +1375,9 @@ class TelegramClient:
         if secret_error is not None:
             return secret_error
         try:
-            self._validate_upload_size(file_path)
-            raw_bytes = file_path.read_bytes()
+            file_size = self._validate_upload_size(file_path)
+            with open(file_path, "rb"):
+                pass
         except ValidationError as exc:
             return {
                 "ok": False,
@@ -1235,7 +1395,9 @@ class TelegramClient:
         all_fields["chat_id"] = chat_id
         self._apply_quiet_hours(method, all_fields)
 
-        boundary, body = _encode_multipart(all_fields, [(field_name, safe_name, raw_bytes)])
+        boundary, stream_body = _build_multipart_stream(
+            all_fields, [(field_name, safe_name, file_path, file_size)]
+        )
 
         def _send() -> ApiResponse:
             recheck_err = self._check_chat_guard(method, all_fields)
@@ -1261,12 +1423,15 @@ class TelegramClient:
                 }
             req = self._make_https_request(
                 url,
-                data=body,
+                data=None,
                 headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
                 method="POST",
             )
             return self._execute_json_request(
-                req, self.config.timing.upload_timeout_s, method=method
+                req,
+                self.config.timing.upload_timeout_s,
+                method=method,
+                body_stream=stream_body,
             )
 
         gate_error = self._check_breaker_gate(method)
@@ -1336,7 +1501,7 @@ class TelegramClient:
                 "description": f"album exceeds max {self.config.limits.album_max_items} items",
             }
 
-        files_payload: list[tuple[str, str, bytes]] = []
+        files_spec: list[tuple[str, str, Path, int]] = []
         total_bytes = 0
         for idx, fpath in enumerate(file_paths):
             try:
@@ -1348,8 +1513,10 @@ class TelegramClient:
                         "error_class": ErrorClass.USER_INPUT.value,
                         "description": "album total size exceeds 50 MB upload limit",
                     }
+                with open(fpath, "rb"):
+                    pass
                 safe = sanitize_upload_filename(fpath.name)
-                files_payload.append((f"f{idx}", safe, fpath.read_bytes()))
+                files_spec.append((f"f{idx}", safe, fpath, size))
             except ValidationError as exc:
                 return {
                     "ok": False,
@@ -1368,7 +1535,7 @@ class TelegramClient:
         all_fields["media"] = list(media)
         self._apply_quiet_hours("sendMediaGroup", all_fields)
 
-        boundary, body = _encode_multipart(all_fields, files_payload)
+        boundary, stream_body = _build_multipart_stream(all_fields, files_spec)
 
         def _send() -> ApiResponse:
             recheck_err = self._check_chat_guard("sendMediaGroup", all_fields)
@@ -1394,12 +1561,15 @@ class TelegramClient:
                 }
             req = self._make_https_request(
                 url,
-                data=body,
+                data=None,
                 headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
                 method="POST",
             )
             return self._execute_json_request(
-                req, self.config.timing.upload_timeout_s, method="sendMediaGroup"
+                req,
+                self.config.timing.upload_timeout_s,
+                method="sendMediaGroup",
+                body_stream=stream_body,
             )
 
         gate_error = self._check_breaker_gate("sendMediaGroup")

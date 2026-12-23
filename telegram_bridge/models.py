@@ -164,6 +164,12 @@ class ReminderRecord(TypedDict, total=False):
     done: bool
     delivered: float
     created_tz: str
+    delivering_token: str
+    delivering_since: float
+    claim_ts: float
+    attempts: int
+    failed: bool
+    failed_at: float
 
 
 class ApprovalRecord(TypedDict, total=False):
@@ -227,6 +233,9 @@ class UserSettings(TypedDict, total=False):
     auto_update: bool
     auto_apply: bool
     update_check_interval_hours: int
+    history_retention_days: int
+    archive_retention_days: int
+    dead_letter_retention_days: int
 
 
 class ApiResult(TypedDict, total=False):

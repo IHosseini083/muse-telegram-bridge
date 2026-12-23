@@ -107,6 +107,8 @@ EVENT_TAXONOMY: frozenset[str] = frozenset(
         "private_surface_blocked",
         "group_reply_unbound",
         "secret_blocked",
+        "update_dropped_summary",
+        "reminder_failed",
     }
 )
 

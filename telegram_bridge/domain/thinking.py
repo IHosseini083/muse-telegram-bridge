@@ -38,7 +38,7 @@ from telegram_bridge.errors import ErrorClass, SecurityError, classify_api_error
 from telegram_bridge.logging_utils import get_logger, log_event, scrub_secrets
 from telegram_bridge.presentation.i18n import bidi_ltr, t, thinking_phases
 from telegram_bridge.presentation.keyboards import build_keyboard
-from telegram_bridge.state.locking import file_lock
+from telegram_bridge.state.locking import evict_thread_lock, file_lock
 from telegram_bridge.state.store import StateStore
 from telegram_bridge.transport.protocol import ApiResponse, TelegramTransport
 
@@ -2099,8 +2099,16 @@ class ThinkingManager:
     ) -> None:
         """Advance active status bubbles/drafts honestly using real stages (zero dot spam)."""
         snapshot = self.store.read_dict(self.store.paths.thinking)
-        if not any(isinstance(rec, dict) and not rec.get("done") for rec in snapshot.values()):
+        active_keys = {
+            str(k) for k, rec in snapshot.items() if isinstance(rec, dict) and not rec.get("done")
+        }
+        if not active_keys:
+            if self._status_cache:
+                self._status_cache.clear()
             return
+        if self._status_cache:
+            for cache_k in [ck for ck in self._status_cache if ck[1] not in active_keys]:
+                self._status_cache.pop(cache_k, None)
         current_ts = float(now) if now is not None else self._clock()
         last_send = self.store.read_last_send()
         verbosity = self._effective_verbosity()
@@ -2406,6 +2414,9 @@ class ThinkingManager:
             }
 
         self.store.update_dict(self.store.paths.thinking, _apply)
+        for cache_k in [ck for ck in self._status_cache if ck[1] == target_key]:
+            self._status_cache.pop(cache_k, None)
+        evict_thread_lock(self._bubble_lock_path(target_key))
 
     def _disable_draft_for_task(self, target_key: str) -> None:
         def _apply(cur: dict[str, Any]) -> dict[str, Any]:

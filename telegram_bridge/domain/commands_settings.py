@@ -9,14 +9,18 @@ from collections.abc import Mapping
 from typing import Any
 
 from telegram_bridge.config import (
+    DEFAULT_ARCHIVE_RETENTION_DAYS,
+    DEFAULT_DEAD_LETTER_RETENTION_DAYS,
+    DEFAULT_HISTORY_RETENTION_DAYS,
     STATUS_VERBOSITY_LEVELS,
+    normalize_retention_days,
     normalize_status_verbosity,
 )
 from telegram_bridge.domain.commands_registry import CommandContext, CommandRegistry
 from telegram_bridge.domain.voice import check_voice_delivery_ready
 from telegram_bridge.errors import ValidationError
 from telegram_bridge.logging_utils import get_logger, log_event
-from telegram_bridge.models import InboxItem
+from telegram_bridge.models import ButtonRows, InboxItem
 from telegram_bridge.presentation.i18n import (
     LANGUAGE_MODES,
     bidi_ltr,
@@ -28,13 +32,116 @@ from telegram_bridge.presentation.keyboards import (
     build_settings_buttons,
     build_verbosity_buttons,
 )
+from telegram_bridge.state.store import StateStore
 from telegram_bridge.tz import format_local_time, resolve_owner_timezone, validate_timezone
 
 _LOGGER = get_logger("telegram_bridge.settings")
 
+_PRIVACY_RETENTION_PROFILES: tuple[tuple[int, int, int], ...] = (
+    (7, 7, 7),
+    (30, 14, 14),
+    (90, 30, 30),
+    (365, 90, 90),
+)
+
+
+def _format_bytes(size: int) -> str:
+    if size < 1024:
+        return f"{size} B"
+    if size < 1024 * 1024:
+        return f"{size / 1024:.1f} KB"
+    return f"{size / (1024 * 1024):.1f} MB"
+
+
+def render_privacy_view(
+    store: StateStore,
+    default_tz: str,
+    lang: str,
+    *,
+    now: float | None = None,
+) -> tuple[str, ButtonRows]:
+    """Render localized `/privacy` retention summary and confirmation-gated purge buttons."""
+    summary = store.privacy_summary(now=now)
+    ret = summary["retention"]
+    classes = summary["classes"]
+    zone, _tz_name, _ = resolve_owner_timezone(store.get_settings(), default_tz)
+    rows_text: list[str] = []
+    for cls_name in ("history", "archive", "dead_letter", "dropped"):
+        info = classes[cls_name]
+        oldest_raw = info.get("oldest_ts")
+        if isinstance(oldest_raw, (int, float)):
+            oldest_str = bidi_ltr(format_local_time(float(oldest_raw), zone, "%Y-%m-%d"))
+        else:
+            oldest_str = t("privacy.oldest_none", lang)
+        rows_text.append(
+            t(
+                "privacy.row",
+                lang,
+                label=t(f"privacy.class.{cls_name}", lang),
+                count=bidi_ltr(str(info.get("count", 0))),
+                size=bidi_ltr(_format_bytes(int(info.get("bytes", 0)))),
+                oldest=oldest_str,
+            )
+        )
+    text = t(
+        "privacy.header",
+        lang,
+        retention=t(
+            "privacy.retention_line",
+            lang,
+            history_days=ret["history_days"],
+            archive_days=ret["archive_days"],
+            dlq_days=ret["dead_letter_days"],
+        ),
+        rows="\n".join(rows_text),
+    )
+    buttons: ButtonRows = [
+        [
+            {"text": t("privacy.btn.purge_history", lang), "data": "priv:ask:history"},
+            {"text": t("privacy.btn.purge_archive", lang), "data": "priv:ask:archive"},
+        ],
+        [
+            {"text": t("privacy.btn.purge_dlq", lang), "data": "priv:ask:dead_letter"},
+            {"text": t("privacy.btn.purge_dropped", lang), "data": "priv:ask:dropped"},
+        ],
+        [
+            {"text": t("privacy.btn.purge_all", lang), "data": "priv:ask:all"},
+            {"text": t("privacy.btn.cycle_ret", lang), "data": "priv:cycle"},
+        ],
+    ]
+    return text, buttons
+
+
+def next_retention_profile(settings: Mapping[str, Any]) -> dict[str, int]:
+    """Advance retention days to the next preset `(history, archive, dead_letter)` profile."""
+    cur_h = normalize_retention_days(
+        settings.get("history_retention_days"), DEFAULT_HISTORY_RETENTION_DAYS
+    )
+    cur_a = normalize_retention_days(
+        settings.get("archive_retention_days"), DEFAULT_ARCHIVE_RETENTION_DAYS
+    )
+    cur_d = normalize_retention_days(
+        settings.get("dead_letter_retention_days"), DEFAULT_DEAD_LETTER_RETENTION_DAYS
+    )
+    cur_tuple = (cur_h, cur_a, cur_d)
+    if cur_tuple in _PRIVACY_RETENTION_PROFILES:
+        idx = (_PRIVACY_RETENTION_PROFILES.index(cur_tuple) + 1) % len(_PRIVACY_RETENTION_PROFILES)
+    else:
+        idx = 0
+        for i, prof in enumerate(_PRIVACY_RETENTION_PROFILES):
+            if prof[0] > cur_h:
+                idx = i
+                break
+    nh, na, nd = _PRIVACY_RETENTION_PROFILES[idx]
+    return {
+        "history_retention_days": nh,
+        "archive_retention_days": na,
+        "dead_letter_retention_days": nd,
+    }
+
 
 class SettingsCommands:
-    """Handles `/settings`, `/language`, and `/timezone`."""
+    """Handles `/settings`, `/language`, `/timezone`, `/verbose`, `/voice`, and `/privacy`."""
 
     def __init__(self, ctx: CommandContext) -> None:
         self.ctx = ctx
@@ -45,6 +152,14 @@ class SettingsCommands:
         registry.register(("/timezone",), group="settings", handler=self._cmd_timezone)
         registry.register(("/verbose",), group="settings", handler=self._cmd_verbose)
         registry.register(("/voice",), group="settings", handler=self._cmd_voice)
+        registry.register(("/privacy",), group="settings", handler=self._cmd_privacy)
+
+    def _cmd_privacy(
+        self, _msg: Mapping[str, Any], chat_id: int | str, _args: str, lang: str
+    ) -> list[InboxItem]:
+        text, buttons = render_privacy_view(self.ctx.store, self.ctx.config.timezone, lang)
+        self.ctx.send_local(chat_id, text, buttons=buttons)
+        return []
 
     def _cmd_settings(
         self, _msg: Mapping[str, Any], chat_id: int | str, _args: str, lang: str

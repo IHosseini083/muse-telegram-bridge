@@ -292,11 +292,18 @@ def test_stranger_firewall_zero_calls_all_update_types(bridge_env: BridgeEnv) ->
         assert items == [], f"stranger update queued items: {upd}"
         assert transport.calls == [], f"stranger update made API calls: {transport.calls}"
 
+    router.flush_drop_summaries(force=True)
     dropped = bridge_env.store.read_jsonl(bridge_env.store.paths.dropped)
-    assert len(dropped) == len(stranger_updates)
+    total_accounted = sum(
+        int(entry["suppressed_count"]) if "suppressed_count" in entry else 1 for entry in dropped
+    )
+    assert total_accounted == len(stranger_updates)
     allowed_keys = {"ts", "update_id", "reason", "from_id", "chat_id"}
     for entry in dropped:
-        assert set(entry.keys()) == allowed_keys
+        if "suppressed_count" in entry:
+            assert set(entry.keys()) == allowed_keys | {"suppressed_count"}
+        else:
+            assert set(entry.keys()) == allowed_keys
     raw_log = bridge_env.store.paths.dropped.read_text(encoding="utf-8")
     assert "AAEabcdefghijklmnopqrstuvwxyz" not in raw_log
     assert "channel broadcast" not in raw_log
