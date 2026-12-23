@@ -233,6 +233,7 @@ class ApiResult(TypedDict, total=False):
     thread_fallback: bool
     cancelled: bool
     deduplicated: bool
+    in_flight: bool
     rate_limited: bool
     rate_limit_429: bool
     skipped: bool

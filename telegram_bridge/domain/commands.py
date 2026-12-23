@@ -139,6 +139,7 @@ class CommandHandler:
         thread_id: int | None = None,
         silent: bool = False,
         disable_notification: bool | None = None,
+        timeout: int | None = None,
     ) -> ApiResponse:
         """Send an internal listener HTML message with plain-text and thread fallbacks."""
         payload: dict[str, Any] = {
@@ -165,11 +166,11 @@ class CommandHandler:
         elif silent:
             payload["disable_notification"] = True
 
-        res = self.transport.call("sendMessage", payload, no_log=True)
+        res = self.transport.call("sendMessage", payload, timeout=timeout, no_log=True)
         if not res.get("ok") and "can't parse entities" in str(res.get("description") or ""):
             payload.pop("parse_mode", None)
             payload["text"] = strip_html(text)
-            res = self.transport.call("sendMessage", payload, no_log=True)
+            res = self.transport.call("sendMessage", payload, timeout=timeout, no_log=True)
             res["fallback_plain"] = True
         if (
             not res.get("ok")
@@ -177,7 +178,7 @@ class CommandHandler:
             and "message thread not found" in str(res.get("description") or "").lower()
         ):
             payload.pop("message_thread_id", None)
-            res = self.transport.call("sendMessage", payload, no_log=True)
+            res = self.transport.call("sendMessage", payload, timeout=timeout, no_log=True)
             res["thread_fallback"] = True
         return res
 

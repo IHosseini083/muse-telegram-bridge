@@ -206,26 +206,31 @@ def test_schema_v0_migration_future_quarantine_and_backpressure(tmp_path: Path) 
     assert store.get_settings()["length"] == "normal"
     assert any("settings.json.corrupt." in name for name in store.list_quarantined_files())
 
-    # Bounded inbox backpressure spills excess oldest items to inbox.overflow.jsonl (zero loss!)
+    # Bounded inbox backpressure spills excess newest items to inbox.overflow.jsonl in strict FIFO!
     big_batch = [{"id": i, "text": f"msg-{i}"} for i in range(cfg.limits.inbox_max_items + 25)]
     written, spilled = store.append_inbox_locked(big_batch)
     assert spilled == 25
     assert written == cfg.limits.inbox_max_items
     rows = store.read_jsonl(store.paths.inbox)
     assert len(rows) == cfg.limits.inbox_max_items
-    assert rows[0]["id"] == 25
+    assert rows[0]["id"] == 0
+    assert rows[-1]["id"] == cfg.limits.inbox_max_items - 1
     overflow_rows = store.read_jsonl(store.paths.inbox_overflow)
-    assert [r["id"] for r in overflow_rows] == list(range(25))
+    assert [r["id"] for r in overflow_rows] == list(
+        range(cfg.limits.inbox_max_items, cfg.limits.inbox_max_items + 25)
+    )
     assert store.overflow_count() == 25
 
-    # Draining primary promotes overflow cleanly with zero dropped messages
+    # Draining primary promotes overflow cleanly in strict FIFO order with zero dropped messages
     status1, drained1 = store.drain_inbox_locked()
     assert status1 == "drained"
-    assert len(drained1) == cfg.limits.inbox_max_items
+    assert [r["id"] for r in drained1] == list(range(cfg.limits.inbox_max_items))
     assert store.overflow_count() == 0
     status2, drained2 = store.drain_inbox_locked()
     assert status2 == "drained"
-    assert [r["id"] for r in drained2] == list(range(25))
+    assert [r["id"] for r in drained2] == list(
+        range(cfg.limits.inbox_max_items, cfg.limits.inbox_max_items + 25)
+    )
 
     # Bounded pending cap evicts oldest keys cleanly
     for i in range(cfg.limits.pending_max_items + 15):

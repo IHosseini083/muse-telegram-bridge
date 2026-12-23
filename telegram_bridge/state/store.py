@@ -18,9 +18,10 @@ import os
 import tempfile
 import threading
 import time
+import uuid
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any, NamedTuple, TypeVar
 
 from telegram_bridge.config import (
     GZIP_ARCHIVE_LOGS,
@@ -46,6 +47,18 @@ STATE_SCHEMA_VERSION: int = 1
 _SCHEMA_KEY = "_schema_version"
 _DATA_KEY = "data"
 _IDEMPOTENCY_TTL_S: float = 86400.0
+_DRAINED_BATCHES_MAX: int = 500
+_DRAINED_KEYS_MAX: int = 2000
+
+
+class InboxAppendResult(NamedTuple):
+    """Detailed outcome of appending items to the FIFO inbox/overflow queues."""
+
+    written: int
+    spilled: int
+    dropped: int
+    deduped: int
+    overflow_total: int
 
 
 def migrate_state_payload(filename: str, from_version: int, data: Any) -> Any:
@@ -365,81 +378,247 @@ class StateStore:
         )
         return len(take)
 
-    def append_inbox_locked(self, records: Sequence[Mapping[str, Any]]) -> tuple[int, int]:
-        """Append inbox items under `inbox.lock`, spilling excess oldest items to overflow.
+    @staticmethod
+    def _extract_item_idem_key(item: Mapping[str, Any]) -> str | None:
+        raw = item.get("idempotency_key")
+        if isinstance(raw, str):
+            norm = raw.strip()
+            if norm:
+                return norm
+        return None
 
-        Returns `(primary_written_count, spilled_to_overflow_count)`.
+    @classmethod
+    def _extract_jsonl_idem_keys(cls, lines: Sequence[str]) -> set[str]:
+        keys: set[str] = set()
+        for line in lines:
+            try:
+                parsed = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(parsed, Mapping):
+                idem = cls._extract_item_idem_key(parsed)
+                if idem is not None:
+                    keys.add(idem)
+        return keys
+
+    def _read_jsonl_lines_unlocked(self, path: Path) -> list[str]:
+        if not path.exists():
+            return []
+        try:
+            return [
+                line
+                for line in path.read_text(encoding="utf-8", errors="replace").splitlines()
+                if line.strip()
+            ]
+        except OSError:
+            return []
+
+    def _prune_drained_manifest(self, cur: Mapping[str, Any], now: float) -> dict[str, Any]:
+        raw_batches = cur.get("batches")
+        batches: dict[str, float] = {}
+        if isinstance(raw_batches, Mapping):
+            for k, v in raw_batches.items():
+                if isinstance(v, (int, float)) and (now - float(v)) < _IDEMPOTENCY_TTL_S:
+                    batches[str(k)] = float(v)
+        if len(batches) > _DRAINED_BATCHES_MAX:
+            ordered_b = sorted(batches.items(), key=lambda pair: pair[1])
+            batches = dict(ordered_b[-_DRAINED_BATCHES_MAX:])
+
+        raw_keys = cur.get("keys")
+        keys: dict[str, float] = {}
+        if isinstance(raw_keys, Mapping):
+            for k, v in raw_keys.items():
+                if isinstance(v, (int, float)) and (now - float(v)) < _IDEMPOTENCY_TTL_S:
+                    keys[str(k)] = float(v)
+        if len(keys) > _DRAINED_KEYS_MAX:
+            ordered_k = sorted(keys.items(), key=lambda pair: pair[1])
+            keys = dict(ordered_k[-_DRAINED_KEYS_MAX:])
+
+        return {"batches": batches, "keys": keys}
+
+    def _read_drained_manifest(self, now: float | None = None) -> tuple[set[str], set[str]]:
+        current_ts = now if now is not None else time.time()
+        raw = self.read_dict(self.paths.inbox_drained)
+        pruned = self._prune_drained_manifest(raw, current_ts)
+        return set(pruned["batches"].keys()), set(pruned["keys"].keys())
+
+    def _record_drained_manifest(
+        self, batch_id: str, new_keys: Sequence[str], now: float | None = None
+    ) -> None:
+        current_ts = now if now is not None else time.time()
+
+        def _apply(cur: dict[str, Any]) -> dict[str, Any]:
+            pruned = self._prune_drained_manifest(cur, current_ts)
+            batches: dict[str, float] = pruned["batches"]
+            keys: dict[str, float] = pruned["keys"]
+            batches[batch_id] = current_ts
+            for idem in new_keys:
+                keys[idem] = current_ts
+            return self._prune_drained_manifest({"batches": batches, "keys": keys}, current_ts)
+
+        self.update_dict(self.paths.inbox_drained, _apply)
+
+    def _unlink_staged_batch(self, work: Path) -> None:
+        """Remove staged `inbox.processing.<batch_id>` after archive + manifest ack."""
+        work.unlink(missing_ok=True)
+
+    def append_inbox_detailed(self, records: Sequence[Mapping[str, Any]]) -> InboxAppendResult:
+        """Append inbox items under `inbox.lock` in strict FIFO order with overflow cap & dedupe.
+
+        When total queued items exceed `inbox_max_items + inbox_overflow_max_items`, the newest
+        tail items beyond the cap are dropped (FIFO preserved for oldest owner instructions).
         """
         if not records:
-            return 0, 0
+            return InboxAppendResult(0, 0, 0, 0, self.overflow_count())
         self.ensure_dir()
-        cap = max(1, self.config.limits.inbox_max_items)
-        new_lines = [json.dumps(dict(rec), ensure_ascii=False) for rec in records]
+        inbox_cap = max(1, self.config.limits.inbox_max_items)
+        overflow_cap = max(0, self.config.limits.inbox_overflow_max_items)
+        max_total = inbox_cap + overflow_cap
+
         with file_lock(self._lock_for(self.paths.inbox, self.paths.inbox_lock)):
-            existing: list[str] = []
-            if self.paths.inbox.exists():
-                with contextlib.suppress(OSError):
-                    existing = [
-                        line
-                        for line in self.paths.inbox.read_text(
-                            encoding="utf-8", errors="replace"
-                        ).splitlines()
-                        if line.strip()
-                    ]
-            total = len(existing) + len(new_lines)
-            if total <= cap:
+            existing_inbox = self._read_jsonl_lines_unlocked(self.paths.inbox)
+            existing_overflow = self._read_jsonl_lines_unlocked(self.paths.inbox_overflow)
+            _drained_batches, drained_keys = self._read_drained_manifest()
+            seen_keys = (
+                drained_keys
+                | self._extract_jsonl_idem_keys(existing_inbox)
+                | self._extract_jsonl_idem_keys(existing_overflow)
+            )
+
+            new_lines: list[str] = []
+            deduped = 0
+            for rec in records:
+                idem = self._extract_item_idem_key(rec)
+                if idem is not None:
+                    if idem in seen_keys:
+                        deduped += 1
+                        log_event(
+                            _LOGGER,
+                            logging.INFO,
+                            "inbox_item_deduplicated",
+                            stage="append",
+                            idempotency_key=idem,
+                        )
+                        continue
+                    seen_keys.add(idem)
+                new_lines.append(json.dumps(dict(rec), ensure_ascii=False))
+
+            if not new_lines:
+                return InboxAppendResult(0, 0, 0, deduped, len(existing_overflow))
+
+            # Fast-path append when overflow is empty and new lines fit within primary cap.
+            if not existing_overflow and len(existing_inbox) + len(new_lines) <= inbox_cap:
                 with open(self.paths.inbox, "a", encoding="utf-8", newline="\n") as handle:
                     for line in new_lines:
                         handle.write(line + "\n")
                     handle.flush()
                     os.fsync(handle.fileno())
                 set_private_mode(self.paths.inbox, 0o600)
-                return len(new_lines), 0
+                return InboxAppendResult(len(new_lines), 0, 0, deduped, 0)
 
-            combined = existing + new_lines
-            spilled_lines = combined[:-cap]
-            kept = combined[-cap:]
-            with open(self.paths.inbox_overflow, "a", encoding="utf-8", newline="\n") as ov_handle:
-                for line in spilled_lines:
-                    ov_handle.write(line + "\n")
-                ov_handle.flush()
-                os.fsync(ov_handle.fileno())
-            set_private_mode(self.paths.inbox_overflow, 0o600)
-            self.atomic_write_text(self.paths.inbox, "\n".join(kept) + "\n")
-            log_event(
-                _LOGGER,
-                logging.WARNING,
-                "inbox_overflow_spilled",
-                spilled=len(spilled_lines),
-                cap=cap,
-                overflow_total=self.overflow_count(),
-            )
-            return min(len(new_lines), cap), len(spilled_lines)
+            combined = existing_inbox + existing_overflow + new_lines
+            dropped = 0
+            if len(combined) > max_total:
+                dropped = len(combined) - max_total
+                combined = combined[:max_total]
+                log_event(
+                    _LOGGER,
+                    logging.ERROR,
+                    "inbox_backpressure_drop",
+                    dropped=dropped,
+                    inbox_cap=inbox_cap,
+                    overflow_cap=overflow_cap,
+                    max_total=max_total,
+                )
+
+            primary = combined[:inbox_cap]
+            overflow = combined[inbox_cap:]
+            self.atomic_write_text(self.paths.inbox, "\n".join(primary) + "\n")
+            if overflow:
+                self.atomic_write_text(self.paths.inbox_overflow, "\n".join(overflow) + "\n")
+            else:
+                with contextlib.suppress(OSError):
+                    self.paths.inbox_overflow.unlink()
+
+            total_before = len(existing_inbox) + len(existing_overflow)
+            accepted = len(new_lines) - dropped
+            written = max(0, min(inbox_cap, total_before + accepted) - len(existing_inbox))
+            spilled = max(0, accepted - written)
+            if spilled > 0:
+                log_event(
+                    _LOGGER,
+                    logging.WARNING,
+                    "inbox_overflow_spilled",
+                    spilled=spilled,
+                    cap=inbox_cap,
+                    overflow_total=len(overflow),
+                )
+            return InboxAppendResult(written, spilled, dropped, deduped, len(overflow))
+
+    def append_inbox_locked(self, records: Sequence[Mapping[str, Any]]) -> tuple[int, int]:
+        """Append inbox items under `inbox.lock` in strict FIFO order.
+
+        Returns `(primary_written_count, spilled_to_overflow_count)`.
+        """
+        res = self.append_inbox_detailed(records)
+        return res.written, res.spilled
 
     def _drain_inbox_under_drain_lock(self) -> tuple[str, list[dict[str, Any]]]:
         """Atomically drain `inbox.jsonl` into `inbox.archive.jsonl` while holding `drain.lock`."""
         self.ensure_dir()
+        now = time.time()
         cap = max(1, self.config.limits.inbox_max_items)
-        work = self.paths.state_dir / f"inbox.processing.{os.getpid()}"
+        batch_id = f"{int(now * 1000)}_{os.getpid()}_{uuid.uuid4().hex[:8]}"
+        work = self.paths.state_dir / f"inbox.processing.{batch_id}"
 
         with file_lock(self._lock_for(self.paths.inbox, self.paths.inbox_lock)):
-            for orphan in sorted(self.paths.state_dir.glob("inbox.processing.*")):
+            drained_batches, _drained_keys = self._read_drained_manifest(now)
+            orphan_candidates: list[tuple[int, str, Path]] = []
+            for orphan in self.paths.state_dir.glob("inbox.processing.*"):
                 if not orphan.is_file():
                     continue
                 try:
-                    orphan_text = orphan.read_text(encoding="utf-8", errors="replace")
+                    mtime_ns = orphan.stat().st_mtime_ns
                 except OSError:
                     continue
-                if orphan_text:
-                    with open(self.paths.inbox, "a", encoding="utf-8", newline="\n") as handle:
-                        handle.write(orphan_text)
-                        if not orphan_text.endswith("\n"):
-                            handle.write("\n")
-                        handle.flush()
-                        os.fsync(handle.fileno())
-                    set_private_mode(self.paths.inbox, 0o600)
-                with contextlib.suppress(OSError):
-                    orphan.unlink()
+                orphan_candidates.append((mtime_ns, orphan.name, orphan))
+            orphan_candidates.sort(key=lambda item: (item[0], item[1]))
+
+            requeue_lines: list[str] = []
+            requeued_orphans: list[Path] = []
+            for _mtime_ns, orphan_name, orphan in orphan_candidates:
+                orphan_batch_id = orphan_name.removeprefix("inbox.processing.")
+                if orphan_batch_id in drained_batches:
+                    with contextlib.suppress(OSError):
+                        orphan.unlink(missing_ok=True)
+                    log_event(
+                        _LOGGER,
+                        logging.INFO,
+                        "inbox_orphan_already_drained",
+                        batch_id=orphan_batch_id,
+                    )
+                    continue
+                try:
+                    orphan_lines = [
+                        line
+                        for line in orphan.read_text(
+                            encoding="utf-8", errors="replace"
+                        ).splitlines()
+                        if line.strip()
+                    ]
+                except OSError:
+                    continue
+                requeue_lines.extend(orphan_lines)
+                requeued_orphans.append(orphan)
+
+            if requeued_orphans:
+                if requeue_lines:
+                    existing_inbox = self._read_jsonl_lines_unlocked(self.paths.inbox)
+                    merged = requeue_lines + existing_inbox
+                    self.atomic_write_text(self.paths.inbox, "\n".join(merged) + "\n")
+                for orphan in requeued_orphans:
+                    with contextlib.suppress(OSError):
+                        orphan.unlink(missing_ok=True)
 
             has_primary = self.paths.inbox.exists() and self.paths.inbox.stat().st_size > 0
             if not has_primary:
@@ -458,53 +637,109 @@ class StateStore:
             ]
         except OSError:
             with contextlib.suppress(OSError):
-                work.unlink()
+                self._unlink_staged_batch(work)
+            with file_lock(self._lock_for(self.paths.inbox, self.paths.inbox_lock)):
+                self._promote_overflow_unlocked(cap)
             return "empty", []
 
         if not raw_lines:
             with contextlib.suppress(OSError):
-                work.unlink()
+                self._unlink_staged_batch(work)
+            with file_lock(self._lock_for(self.paths.inbox, self.paths.inbox_lock)):
+                self._promote_overflow_unlocked(cap)
             return "empty", []
 
+        _batches, drained_keys = self._read_drained_manifest(now)
+        seen_batch_keys: set[str] = set()
+        new_keys: list[str] = []
+        valid_lines: list[str] = []
+        corrupt_lines: list[str] = []
         messages: list[dict[str, Any]] = []
+
         for raw_line in raw_lines:
             try:
                 parsed = json.loads(raw_line)
             except json.JSONDecodeError:
                 parsed = None
             if not isinstance(parsed, dict):
-                corrupt = self.paths.state_dir / f"inbox.corrupt.{int(time.time())}.{os.getpid()}"
-                os.replace(work, corrupt)
-                log_event(
-                    _LOGGER,
-                    logging.WARNING,
-                    "state_quarantined",
-                    path=work.name,
-                    reason="corrupt_jsonl",
-                    error_class=ErrorClass.STATE_CORRUPTION.value,
-                )
-                with file_lock(self._lock_for(self.paths.inbox, self.paths.inbox_lock)):
-                    self._promote_overflow_unlocked(cap)
-                return "corrupt", []
+                corrupt_lines.append(raw_line)
+                continue
+            idem = self._extract_item_idem_key(parsed)
+            if idem is not None:
+                if idem in drained_keys or idem in seen_batch_keys:
+                    log_event(
+                        _LOGGER,
+                        logging.INFO,
+                        "inbox_item_deduplicated",
+                        stage="drain",
+                        idempotency_key=idem,
+                    )
+                    continue
+                seen_batch_keys.add(idem)
+                new_keys.append(idem)
+            valid_lines.append(raw_line)
             messages.append(parsed)
+
+        if corrupt_lines:
+            corrupt_name = f"inbox.corrupt.{int(now)}.{os.getpid()}"
+            corrupt_path = self.paths.state_dir / corrupt_name
+            if corrupt_path.exists():
+                corrupt_name = f"inbox.corrupt.{int(now)}.{os.getpid()}.{uuid.uuid4().hex[:6]}"
+                corrupt_path = self.paths.state_dir / corrupt_name
+            self.atomic_write_text(corrupt_path, "\n".join(corrupt_lines) + "\n")
+            log_event(
+                _LOGGER,
+                logging.WARNING,
+                "state_quarantined",
+                path=corrupt_name,
+                reason="corrupt_jsonl",
+                corrupt_lines=len(corrupt_lines),
+                valid_lines=len(messages),
+                error_class=ErrorClass.STATE_CORRUPTION.value,
+            )
+            log_event(
+                _LOGGER,
+                logging.WARNING,
+                "inbox_corrupt_quarantined",
+                file=corrupt_name,
+                corrupt_lines=len(corrupt_lines),
+                valid_lines=len(messages),
+            )
+
+        if not messages:
+            self._record_drained_manifest(batch_id, new_keys, now)
+            with contextlib.suppress(OSError):
+                self._unlink_staged_batch(work)
+            with file_lock(self._lock_for(self.paths.inbox, self.paths.inbox_lock)):
+                self._promote_overflow_unlocked(cap)
+            return ("corrupt", []) if corrupt_lines else ("empty", [])
 
         with file_lock(self._lock_for(self.paths.inbox_archive)):
             with open(self.paths.inbox_archive, "a", encoding="utf-8", newline="\n") as arch:
-                for line in raw_lines:
+                for line in valid_lines:
                     arch.write(line + "\n")
                 arch.flush()
                 os.fsync(arch.fileno())
             set_private_mode(self.paths.inbox_archive, 0o600)
+
+        self._record_drained_manifest(batch_id, new_keys, now)
         with contextlib.suppress(OSError):
-            work.unlink()
+            self._unlink_staged_batch(work)
 
         with file_lock(self._lock_for(self.paths.inbox, self.paths.inbox_lock)):
             self._promote_overflow_unlocked(cap)
         return "drained", messages
 
-    def drain_inbox_locked(self, *, non_blocking: bool = True) -> tuple[str, list[dict[str, Any]]]:
-        """Coordinate with `hooks/telegram-inbox.sh` via `drain.lock` and drain inbox once."""
+    def drain_inbox_locked(
+        self,
+        *,
+        non_blocking: bool = True,
+        lock_already_held: bool = False,
+    ) -> tuple[str, list[dict[str, Any]]]:
+        """Single inbox drain implementation coordinated via `drain.lock`."""
         self.ensure_dir()
+        if lock_already_held:
+            return self._drain_inbox_under_drain_lock()
         if non_blocking:
             with try_file_lock(self.paths.drain_lock) as acquired:
                 if not acquired:
@@ -850,11 +1085,72 @@ class StateStore:
             )
         return sorted(items, key=lambda r: float(r.get("dead_lettered_at") or 0.0))
 
-    def claim_dead_letter_replay(self, update_id: int) -> tuple[str, dict[str, Any] | None]:
-        """Atomically claim a dead-letter entry for single replay to prevent double processing."""
+    def _is_dlq_claim_stale(
+        self, rec: Mapping[str, Any], *, now: float, lease_s: float, force_all: bool = False
+    ) -> bool:
+        if not rec.get("replaying"):
+            return False
+        if force_all:
+            return True
+        since = rec.get("replaying_since")
+        if not isinstance(since, (int, float)):
+            # Legacy v1.5.0 claim without lease timestamp: treat as stale so recovery isn't stuck.
+            return True
+        if (now - float(since)) >= lease_s:
+            return True
+        pid = rec.get("replaying_pid")
+        return isinstance(pid, int) and pid > 0 and pid != os.getpid() and self._pid_is_dead(pid)
+
+    def reclaim_stale_dead_letter_claims(
+        self,
+        *,
+        now: float | None = None,
+        lease_s: float | None = None,
+        force_all: bool = False,
+    ) -> int:
+        """Reclaim stuck `replaying=True` dead-letter claims after crashes or lease expiry."""
+        current_ts = now if now is not None else time.time()
+        eff_lease = lease_s if lease_s is not None else self.config.timing.dlq_replay_lease_s
+        reclaimed_ids: list[str] = []
+
+        def _apply(cur: dict[str, Any]) -> dict[str, Any]:
+            changed = False
+            out = dict(cur)
+            for k, rec in cur.items():
+                if not isinstance(rec, dict) or rec.get("replayed"):
+                    continue
+                if self._is_dlq_claim_stale(
+                    rec, now=current_ts, lease_s=eff_lease, force_all=force_all
+                ):
+                    updated = {**rec, "replaying": False}
+                    updated.pop("replaying_since", None)
+                    updated.pop("replaying_pid", None)
+                    out[k] = updated
+                    reclaimed_ids.append(str(k))
+                    changed = True
+            return out if changed else cur
+
+        if not self.paths.dead_letter.exists():
+            return 0
+        self.update_dict(self.paths.dead_letter, _apply)
+        for uid_key in reclaimed_ids:
+            log_event(_LOGGER, logging.WARNING, "dlq_claim_reclaimed", update_id=uid_key)
+        return len(reclaimed_ids)
+
+    def claim_dead_letter_replay(
+        self,
+        update_id: int,
+        *,
+        now: float | None = None,
+        lease_s: float | None = None,
+    ) -> tuple[str, dict[str, Any] | None]:
+        """Atomically claim a dead-letter entry for replay, reclaiming stale/dead claims."""
+        current_ts = now if now is not None else time.time()
+        eff_lease = lease_s if lease_s is not None else self.config.timing.dlq_replay_lease_s
         key = str(int(update_id))
         status: list[str] = ["missing"]
         claimed: list[dict[str, Any] | None] = [None]
+        reclaimed = [False]
 
         def _apply(cur: dict[str, Any]) -> dict[str, Any]:
             rec = cur.get(key)
@@ -865,14 +1161,23 @@ class StateStore:
                 status[0] = "replayed"
                 return cur
             if rec.get("replaying"):
-                status[0] = "in_progress"
-                return cur
+                if not self._is_dlq_claim_stale(rec, now=current_ts, lease_s=eff_lease):
+                    status[0] = "in_progress"
+                    return cur
+                reclaimed[0] = True
             status[0] = "claimed"
-            updated = {**rec, "replaying": True}
+            updated = {
+                **rec,
+                "replaying": True,
+                "replaying_since": current_ts,
+                "replaying_pid": os.getpid(),
+            }
             claimed[0] = dict(updated)
             return {**cur, key: updated}
 
         self.update_dict(self.paths.dead_letter, _apply)
+        if reclaimed[0]:
+            log_event(_LOGGER, logging.WARNING, "dlq_claim_reclaimed", update_id=update_id)
         return status[0], claimed[0]
 
     def finish_dead_letter_replay(
@@ -893,6 +1198,8 @@ class StateStore:
             if not isinstance(rec, dict):
                 return cur
             updated = {**rec, "replaying": False}
+            updated.pop("replaying_since", None)
+            updated.pop("replaying_pid", None)
             if ok:
                 updated["replayed"] = True
                 updated["replayed_at"] = current_ts
@@ -905,34 +1212,22 @@ class StateStore:
 
         self.update_dict(self.paths.dead_letter, _apply)
 
-    def get_sent_idempotency(self, key: str, now: float | None = None) -> dict[str, Any] | None:
-        """Return recorded send idempotency state for `key` if unexpired."""
-        if not key:
-            return None
-        current_ts = now if now is not None else time.time()
-        data = self.read_dict(self.paths.sent_idempotency)
-        rec = data.get(key)
-        if not isinstance(rec, dict):
-            return None
-        ts = rec.get("ts")
-        if not isinstance(ts, (int, float)) or (current_ts - float(ts)) >= _IDEMPOTENCY_TTL_S:
-            return None
-        return dict(rec)
-
-    def record_sent_idempotency(
+    def claim_sent_idempotency(
         self,
         key: str,
         *,
-        chunks_sent: int,
-        total_chunks: int,
-        last_result: Mapping[str, Any],
+        text_hash: str,
         now: float | None = None,
-    ) -> None:
-        """Atomically record progress/completion of a send keyed by `idempotency_key`."""
+        lease_s: float | None = None,
+    ) -> tuple[str, dict[str, Any] | None]:
+        """Atomically claim `idempotency_key` before sending to prevent duplicate delivery."""
         if not key:
-            return
+            return "claimed", None
         current_ts = now if now is not None else time.time()
+        eff_lease = lease_s if lease_s is not None else self.config.timing.send_claim_lease_s
         cap = max(10, self.config.limits.sent_idempotency_max)
+        status: list[str] = ["claimed"]
+        prior: list[dict[str, Any] | None] = [None]
 
         def _apply(cur: dict[str, Any]) -> dict[str, Any]:
             live: dict[str, dict[str, Any]] = {
@@ -942,19 +1237,269 @@ class StateStore:
                 and isinstance(v.get("ts"), (int, float))
                 and (current_ts - float(v["ts"])) < _IDEMPOTENCY_TTL_S
             }
-            live[key] = {
+            existing = live.get(key)
+            if isinstance(existing, dict):
+                if existing.get("completed"):
+                    status[0] = "completed"
+                    prior[0] = dict(existing)
+                    return dict(live)
+                if existing.get("in_flight"):
+                    since = existing.get("in_flight_since")
+                    if isinstance(since, (int, float)) and (current_ts - float(since)) < eff_lease:
+                        status[0] = "in_flight"
+                        prior[0] = dict(existing)
+                        return dict(live)
+                # Preserve resumable chunk progress only when text_hash matches (or legacy unset).
+                prev_hash = existing.get("text_hash")
+                if prev_hash in (None, text_hash):
+                    prior[0] = dict(existing)
+                    prev_sent = int(existing.get("chunks_sent") or 0)
+                    prev_total = int(existing.get("total_chunks") or 0)
+                    prev_result = existing.get("last_result")
+                else:
+                    prior[0] = None
+                    prev_sent = 0
+                    prev_total = 0
+                    prev_result = None
+            else:
+                prev_sent = 0
+                prev_total = 0
+                prev_result = None
+
+            status[0] = "claimed"
+            entry: dict[str, Any] = {
                 "ts": current_ts,
-                "chunks_sent": int(chunks_sent),
-                "total_chunks": int(total_chunks),
-                "completed": chunks_sent >= total_chunks,
-                "last_result": dict(last_result),
+                "chunks_sent": prev_sent,
+                "total_chunks": prev_total,
+                "completed": False,
+                "in_flight": True,
+                "in_flight_since": current_ts,
+                "in_flight_pid": os.getpid(),
+                "text_hash": text_hash,
             }
+            if isinstance(prev_result, Mapping):
+                entry["last_result"] = dict(prev_result)
+            live[key] = entry
             if len(live) > cap:
                 ordered = sorted(live.items(), key=lambda pair: float(pair[1].get("ts", 0.0)))
                 live = dict(ordered[-cap:])
             return dict(live)
 
         self.update_dict(self.paths.sent_idempotency, _apply)
+        return status[0], prior[0]
+
+    def release_sent_idempotency(self, key: str) -> None:
+        """Release an in-flight claim after an explicit non-delivered error or cancel."""
+        if not key:
+            return
+
+        def _apply(cur: dict[str, Any]) -> dict[str, Any]:
+            rec = cur.get(key)
+            if not isinstance(rec, dict) or rec.get("completed"):
+                return cur
+            out = dict(cur)
+            if int(rec.get("chunks_sent") or 0) > 0:
+                updated = {**rec, "in_flight": False}
+                updated.pop("in_flight_since", None)
+                updated.pop("in_flight_pid", None)
+                out[key] = updated
+            else:
+                out.pop(key, None)
+            return out
+
+        self.update_dict(self.paths.sent_idempotency, _apply)
+
+    def record_sent_idempotency(
+        self,
+        key: str,
+        *,
+        chunks_sent: int,
+        total_chunks: int,
+        last_result: Mapping[str, Any],
+        text_hash: str | None = None,
+        in_flight: bool = False,
+        now: float | None = None,
+    ) -> None:
+        """Atomically record progress/completion of a send keyed by `idempotency_key`."""
+        if not key:
+            return
+        current_ts = now if now is not None else time.time()
+        cap = max(10, self.config.limits.sent_idempotency_max)
+        completed = chunks_sent >= total_chunks
+
+        def _apply(cur: dict[str, Any]) -> dict[str, Any]:
+            live: dict[str, dict[str, Any]] = {
+                str(k): dict(v)
+                for k, v in cur.items()
+                if isinstance(v, dict)
+                and isinstance(v.get("ts"), (int, float))
+                and (current_ts - float(v["ts"])) < _IDEMPOTENCY_TTL_S
+            }
+            existing: dict[str, Any] = live.get(key) or {}
+            entry: dict[str, Any] = {
+                "ts": current_ts,
+                "chunks_sent": int(chunks_sent),
+                "total_chunks": int(total_chunks),
+                "completed": completed,
+                "in_flight": False if completed else bool(in_flight),
+                "last_result": dict(last_result),
+            }
+            resolved_hash = text_hash if text_hash is not None else existing.get("text_hash")
+            if isinstance(resolved_hash, str) and resolved_hash:
+                entry["text_hash"] = resolved_hash
+            if entry["in_flight"]:
+                entry["in_flight_since"] = current_ts
+                entry["in_flight_pid"] = os.getpid()
+            live[key] = entry
+            if len(live) > cap:
+                ordered = sorted(live.items(), key=lambda pair: float(pair[1].get("ts", 0.0)))
+                live = dict(ordered[-cap:])
+            return dict(live)
+
+        self.update_dict(self.paths.sent_idempotency, _apply)
+
+    def get_dispatch_journal_entry(
+        self, update_id: int, now: float | None = None
+    ) -> list[dict[str, Any]] | None:
+        """Return journaled dispatched inbox items for `update_id` if unexpired."""
+        current_ts = now if now is not None else time.time()
+        data = self.read_dict(self.paths.dispatch_journal)
+        rec = data.get(str(int(update_id)))
+        if not isinstance(rec, dict):
+            return None
+        ts = rec.get("ts")
+        if not isinstance(ts, (int, float)) or (current_ts - float(ts)) >= _IDEMPOTENCY_TTL_S:
+            return None
+        raw_items = rec.get("items")
+        if not isinstance(raw_items, list):
+            return None
+        return [dict(item) for item in raw_items if isinstance(item, dict)]
+
+    def record_dispatch_journal(
+        self,
+        update_id: int,
+        items: Sequence[Mapping[str, Any]],
+        now: float | None = None,
+    ) -> None:
+        """Durably persist dispatched items for `update_id` before queueing."""
+        current_ts = now if now is not None else time.time()
+        key = str(int(update_id))
+        serialized_items = [dict(item) for item in items]
+
+        def _apply(cur: dict[str, Any]) -> dict[str, Any]:
+            live: dict[str, Any] = {
+                str(k): dict(v)
+                for k, v in cur.items()
+                if isinstance(v, dict)
+                and isinstance(v.get("ts"), (int, float))
+                and (current_ts - float(v["ts"])) < _IDEMPOTENCY_TTL_S
+            }
+            live[key] = {"ts": current_ts, "items": serialized_items}
+            return live
+
+        self.update_dict(self.paths.dispatch_journal, _apply)
+
+    def clear_dispatch_journal(self, update_ids: Sequence[int]) -> None:
+        """Remove journal entries for updates that have been queued and marked processed."""
+        if not update_ids:
+            return
+        targets = {str(int(uid)) for uid in update_ids}
+
+        def _apply(cur: dict[str, Any]) -> dict[str, Any]:
+            if not targets.intersection(cur.keys()):
+                return cur
+            return {k: v for k, v in cur.items() if k not in targets}
+
+        self.update_dict(self.paths.dispatch_journal, _apply)
+
+    def spool_pending_updates(
+        self, updates: Sequence[Mapping[str, Any]], now: float | None = None
+    ) -> None:
+        """Durably spool fetched Telegram updates before advancing getUpdates offset."""
+        if not updates:
+            return
+        current_ts = now if now is not None else time.time()
+
+        def _apply(cur: dict[str, Any]) -> dict[str, Any]:
+            out = dict(cur)
+            for upd in updates:
+                if not isinstance(upd, Mapping):
+                    continue
+                raw_uid = upd.get("update_id")
+                if isinstance(raw_uid, int) and not isinstance(raw_uid, bool):
+                    out[str(raw_uid)] = {"ts": current_ts, "update": dict(upd)}
+            return out
+
+        self.update_dict(self.paths.pending_updates, _apply)
+
+    def load_pending_updates(self) -> list[dict[str, Any]]:
+        """Return spooled un-dispatched Telegram updates sorted ascending by update_id."""
+        data = self.read_dict(self.paths.pending_updates)
+        rows: list[tuple[int, dict[str, Any]]] = []
+        for k, rec in data.items():
+            if not isinstance(rec, dict):
+                continue
+            upd = rec.get("update")
+            if not isinstance(upd, dict):
+                continue
+            raw_uid = upd.get("update_id")
+            if isinstance(raw_uid, int) and not isinstance(raw_uid, bool):
+                uid = raw_uid
+            elif str(k).isdigit():
+                uid = int(k)
+            else:
+                continue
+            rows.append((uid, dict(upd)))
+        rows.sort(key=lambda pair: pair[0])
+        return [upd for _uid, upd in rows]
+
+    def remove_pending_updates(self, update_ids: Sequence[int]) -> None:
+        """Remove finished update IDs from the durable dispatch spool."""
+        if not update_ids:
+            return
+        targets = {str(int(uid)) for uid in update_ids}
+
+        def _apply(cur: dict[str, Any]) -> dict[str, Any]:
+            if not targets.intersection(cur.keys()):
+                return cur
+            return {k: v for k, v in cur.items() if k not in targets}
+
+        self.update_dict(self.paths.pending_updates, _apply)
+
+    def record_pending_voice(
+        self, job_key: str, job: Mapping[str, Any], now: float | None = None
+    ) -> bool:
+        """Idempotently persist a pending async voice download job. Returns True if newly added."""
+        if not job_key:
+            return False
+        current_ts = now if now is not None else time.time()
+        inserted = [False]
+
+        def _apply(cur: dict[str, Any]) -> dict[str, Any]:
+            if job_key in cur and isinstance(cur[job_key], dict):
+                return cur
+            inserted[0] = True
+            return {**cur, job_key: {**dict(job), "ts": current_ts}}
+
+        self.update_dict(self.paths.voice_pending, _apply)
+        return inserted[0]
+
+    def list_pending_voices(self) -> dict[str, dict[str, Any]]:
+        """Load persisted pending async voice download jobs."""
+        raw = self.read_dict(self.paths.voice_pending)
+        return {str(k): dict(v) for k, v in raw.items() if isinstance(v, dict)}
+
+    def remove_pending_voice(self, job_key: str) -> None:
+        """Remove a completed async voice download job from disk."""
+        if not job_key:
+            return
+
+        def _apply(cur: dict[str, Any]) -> dict[str, Any]:
+            if job_key not in cur:
+                return cur
+            return {k: v for k, v in cur.items() if k != job_key}
+
+        self.update_dict(self.paths.voice_pending, _apply)
 
     def save_pending_albums(self, groups: Mapping[str, Any]) -> None:
         """Persist buffered incomplete albums for crash recovery."""
@@ -1157,6 +1702,13 @@ class StateStore:
 
         self._prune_ttl_map(self.paths.cancel, self.config.timing.cancel_ttl_s, current_ts)
         self._prune_ttl_map(self.paths.processed_updates, _IDEMPOTENCY_TTL_S, current_ts)
+        self._prune_ts_records(self.paths.dispatch_journal, _IDEMPOTENCY_TTL_S, current_ts)
+        if self.paths.inbox_drained.exists():
+            with contextlib.suppress(OSError):
+                self.update_dict(
+                    self.paths.inbox_drained,
+                    lambda cur: self._prune_drained_manifest(cur, current_ts),
+                )
         self._prune_ts_records_by_key(
             self.paths.dispatch_attempts, "last_ts", _IDEMPOTENCY_TTL_S, current_ts
         )
@@ -1321,19 +1873,22 @@ class StateStore:
             pass
         return tmp_count, lock_count
 
-    def is_task_in_inbox(self, chat_id: int | str, message_id: int | str) -> bool:
-        """Return True if `chat_id:message_id` is still waiting in inbox or overflow queue."""
-        target_chat = str(chat_id)
-        target_msg = str(message_id)
+    def inbox_key_set(self) -> set[str]:
+        """Return set of `chat_id:message_id` keys waiting in inbox or overflow queue."""
+        keys: set[str] = set()
         for path in (self.paths.inbox, self.paths.inbox_overflow):
             if not path.exists():
                 continue
             for row in self.read_jsonl(path):
-                if str(row.get("chat_id")) == target_chat and (
-                    str(row.get("message_id")) == target_msg
-                ):
-                    return True
-        return False
+                cid = row.get("chat_id")
+                mid = row.get("message_id")
+                if cid is not None and mid is not None:
+                    keys.add(task_key(cid, mid))
+        return keys
+
+    def is_task_in_inbox(self, chat_id: int | str, message_id: int | str) -> bool:
+        """Return True if `chat_id:message_id` is still waiting in inbox or overflow queue."""
+        return task_key(chat_id, message_id) in self.inbox_key_set()
 
     def read_muse_presence(self) -> dict[str, Any]:
         """Read verified Muse-side presence metadata from `muse_presence.json`."""

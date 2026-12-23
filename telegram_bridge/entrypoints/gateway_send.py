@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import html
 import logging
 import os
@@ -147,15 +148,31 @@ class GatewaySender:
             if self.store.is_cancelled(chat_id, task_id):
                 return {"ok": False, "cancelled": True}
 
-            idem_state = (
-                self.store.get_sent_idempotency(idempotency_key, now=self._clock())
-                if idempotency_key
-                else None
-            )
-            if idem_state is not None and idem_state.get("completed"):
-                cached = dict(idem_state.get("last_result") or {"ok": True})
-                cached["deduplicated"] = True
-                return cached
+            text_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+            idem_state: dict[str, Any] | None = None
+            if idempotency_key:
+                claim_status, idem_state = self.store.claim_sent_idempotency(
+                    idempotency_key,
+                    text_hash=text_hash,
+                    now=self._clock(),
+                )
+                if claim_status == "completed":
+                    cached = dict((idem_state or {}).get("last_result") or {"ok": True})
+                    cached["deduplicated"] = True
+                    return cached
+                if claim_status == "in_flight":
+                    log_event(
+                        _LOGGER,
+                        logging.WARNING,
+                        "send_in_flight_deduplicated",
+                        idempotency_key=idempotency_key,
+                    )
+                    return {
+                        "ok": False,
+                        "deduplicated": True,
+                        "in_flight": True,
+                        "description": "send already in flight for idempotency_key",
+                    }
 
             user_settings = self.store.get_settings()
             raw_body = text
@@ -181,6 +198,8 @@ class GatewaySender:
                     ):
                         self.thinking.update_phase(chat_id, task_id, strip_html(raw_body))
                         self.store.record_pending([tk])
+                        if idempotency_key:
+                            self.store.release_sent_idempotency(idempotency_key)
                         return {"ok": True, "phase_updated": True}
                 th_state = self.thinking.consume_state(chat_id, task_id)
                 had_bubble = th_state.bubble_id is not None
@@ -270,14 +289,19 @@ class GatewaySender:
                 if rich_res is not None:
                     if keep_typing and task_id is not None:
                         self.store.record_pending([task_key(chat_id, task_id)])
-                    if idempotency_key and rich_res.get("ok"):
-                        self.store.record_sent_idempotency(
-                            idempotency_key,
-                            chunks_sent=1,
-                            total_chunks=1,
-                            last_result=rich_res,
-                            now=self._clock(),
-                        )
+                    if idempotency_key:
+                        if rich_res.get("ok"):
+                            self.store.record_sent_idempotency(
+                                idempotency_key,
+                                chunks_sent=1,
+                                total_chunks=1,
+                                last_result=rich_res,
+                                text_hash=text_hash,
+                                in_flight=False,
+                                now=self._clock(),
+                            )
+                        else:
+                            self.store.release_sent_idempotency(idempotency_key)
                     self._record_final_sent("rich", 1, rich_res, start_ts)
                     return rich_res
 
@@ -299,14 +323,19 @@ class GatewaySender:
                     thread=resolved_thread,
                     no_log=no_log,
                 )
-                if idempotency_key and file_res.get("ok"):
-                    self.store.record_sent_idempotency(
-                        idempotency_key,
-                        chunks_sent=1,
-                        total_chunks=1,
-                        last_result=file_res,
-                        now=self._clock(),
-                    )
+                if idempotency_key:
+                    if file_res.get("ok"):
+                        self.store.record_sent_idempotency(
+                            idempotency_key,
+                            chunks_sent=1,
+                            total_chunks=1,
+                            last_result=file_res,
+                            text_hash=text_hash,
+                            in_flight=False,
+                            now=self._clock(),
+                        )
+                    else:
+                        self.store.release_sent_idempotency(idempotency_key)
                 self._record_final_sent("file", 1, file_res, start_ts)
                 return file_res
 
@@ -316,7 +345,7 @@ class GatewaySender:
                 bubble_id = None
 
             skip_chunks = 0
-            if idem_state is not None:
+            if idem_state is not None and idem_state.get("text_hash") in (None, text_hash):
                 prev_sent = int(idem_state.get("chunks_sent") or 0)
                 if 0 < prev_sent < len(chunks):
                     skip_chunks = prev_sent
@@ -334,6 +363,8 @@ class GatewaySender:
                     start_ts=start_ts,
                 )
                 if cancelled:
+                    if idempotency_key:
+                        self.store.release_sent_idempotency(idempotency_key)
                     return {"ok": False, "cancelled": True}
 
             last: ApiResponse | None = None
@@ -392,6 +423,8 @@ class GatewaySender:
                                 chunks_sent=idx + 1,
                                 total_chunks=len(chunks),
                                 last_result=last,
+                                text_hash=text_hash,
+                                in_flight=(idx + 1 < len(chunks)),
                                 now=self._clock(),
                             )
                         continue
@@ -432,6 +465,8 @@ class GatewaySender:
                         chunks_sent=idx + 1,
                         total_chunks=len(chunks),
                         last_result=res,
+                        text_hash=text_hash,
+                        in_flight=(idx + 1 < len(chunks)),
                         now=self._clock(),
                     )
 
@@ -439,6 +474,8 @@ class GatewaySender:
                 self.store.record_pending([task_key(chat_id, task_id)])
 
             final = last or {"ok": False, "description": "no chunks"}
+            if idempotency_key and not final.get("ok"):
+                self.store.release_sent_idempotency(idempotency_key)
             self._record_final_sent("text", len(chunks), final, start_ts)
             return final
 

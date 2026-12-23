@@ -114,6 +114,8 @@ class TelegramLimits:
     rich_max_media: int = 50
     rich_max_table_cols: int = 20
     inbox_max_items: int = 200
+    inbox_overflow_max_items: int = 500  # Max backlog in inbox.overflow.jsonl (700 total w/ inbox)
+    voice_max_duration_s: int = 1800  # 30 min pre-check cap before queuing async voice download
     pending_max_items: int = 100
     processed_updates_max: int = 2000
     sent_idempotency_max: int = 500
@@ -124,12 +126,22 @@ class TelegramLimits:
 
 @dataclass(frozen=True, slots=True)
 class BridgeTiming:
-    """Timeouts, intervals, TTLs, and hysteresis thresholds."""
+    """Timeouts, intervals, TTLs, and hysteresis thresholds.
+
+    Watchdog budget (single aligned hierarchy):
+    - getUpdates long-poll: poll_timeout_s=50s < poll_http_timeout_s=65s (+15s transport slack)
+    - Poll thread freshness: loop_hb_stale_s=90s (+25s above poll_http_timeout_s)
+    - Internal poll-wedge exit(75): poll_wedge_threshold_s=95s, probe every 30s, 3 strikes (~155s)
+    - Systemd liveness: dedicated trivial watchdog thread pings sd_notify every 10s
+      (1/3 of systemd WatchdogSec=30s; ensure-listener.sh treats listener.heartbeat < 45s as alive)
+    - Non-critical health API calls: bounded to health_api_timeout_s=8s
+    """
 
     poll_timeout_s: int = 50
     poll_album_timeout_s: int = 1
     http_timeout_s: int = 40
     poll_http_timeout_s: int = 65
+    health_api_timeout_s: int = 8
     upload_timeout_s: int = 120
     download_timeout_s: int = 60
     retry_429_max_attempts: int = 2
@@ -139,6 +151,7 @@ class BridgeTiming:
     auth_error_sleep_s: float = 30.0
     conflict_error_sleep_s: float = 5.0
     album_buffer_s: float = 1.2
+    album_max_wait_s: float = 10.0
     thinking_edit_interval_s: float = 3.5
     thinking_draft_interval_s: float = 1.6
     draft_min_interval_s: float = 0.5  # Hard ceiling: max 2 draft calls/sec per chat
@@ -150,6 +163,7 @@ class BridgeTiming:
     thinking_timeout_s: float = 600.0
     thinking_done_retention_s: float = 3600.0
     health_tick_s: float = 3.0
+    watchdog_notify_interval_s: float = 10.0
     loop_hb_stale_s: float = 90.0
     wake_sleep_gap_s: float = 600.0
     wake_resume_window_s: float = 900.0
@@ -180,6 +194,8 @@ class BridgeTiming:
     poll_wedge_threshold_s: float = 95.0
     watchdog_probe_interval_s: float = 30.0
     watchdog_max_strikes: int = 3
+    dlq_replay_lease_s: float = 120.0
+    send_claim_lease_s: float = 120.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -207,8 +223,24 @@ class BridgePaths:
         return self.state_dir / "inbox.overflow.jsonl"
 
     @property
+    def inbox_drained(self) -> Path:
+        return self.state_dir / "inbox_drained.json"
+
+    @property
     def inbox_archive(self) -> Path:
         return self.state_dir / "inbox.archive.jsonl"
+
+    @property
+    def dispatch_journal(self) -> Path:
+        return self.state_dir / "dispatch_journal.json"
+
+    @property
+    def pending_updates(self) -> Path:
+        return self.state_dir / "pending_updates.json"
+
+    @property
+    def voice_pending(self) -> Path:
+        return self.state_dir / "voice_pending.json"
 
     @property
     def history(self) -> Path:

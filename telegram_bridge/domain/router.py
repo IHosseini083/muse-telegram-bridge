@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import contextvars
 import logging
+import queue
 import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from telegram_bridge.config import (
@@ -24,7 +25,11 @@ from telegram_bridge.domain.language import LanguageService
 from telegram_bridge.domain.reminders import ReminderService, parse_when
 from telegram_bridge.domain.security import OwnerFirewall, SecretGuard
 from telegram_bridge.domain.thinking import ThinkingManager
-from telegram_bridge.domain.voice import download_voice_media, extract_voice_media
+from telegram_bridge.domain.voice import (
+    download_voice_media,
+    extract_voice_media,
+    precheck_voice_media,
+)
 from telegram_bridge.logging_utils import (
     correlation_id,
     correlation_scope,
@@ -32,7 +37,7 @@ from telegram_bridge.logging_utils import (
     get_logger,
     log_event,
 )
-from telegram_bridge.models import InboxItem, WorkerPrefs
+from telegram_bridge.models import InboxItem, VoiceMeta, WorkerPrefs
 from telegram_bridge.presentation.i18n import bidi_ltr, t
 from telegram_bridge.presentation.keyboards import build_keyboard
 from telegram_bridge.state.metrics import MetricsStore
@@ -48,53 +53,142 @@ def _as_map(value: Any) -> Mapping[str, Any]:
 
 
 class AlbumCollector:
-    """Buffers media_group_id items briefly and emits a single combined album item."""
+    """Buffers media_group_id items with sliding window, dedupe, cap, and two-phase commit."""
 
-    def __init__(self, buffer_seconds: float = 1.2, store: StateStore | None = None) -> None:
+    def __init__(
+        self,
+        buffer_seconds: float = 1.2,
+        store: StateStore | None = None,
+        *,
+        max_items: int = 10,
+        max_wait_s: float = 10.0,
+    ) -> None:
         self._buffer_seconds = buffer_seconds
+        self._max_items = max(1, int(max_items))
+        self._max_wait_s = max(float(buffer_seconds), float(max_wait_s))
         self._store = store
+        self._lock = threading.Lock()
+        self._seal_seq = 0
         self._groups: dict[str, dict[str, Any]] = (
             store.load_pending_albums() if store is not None else {}
         )
 
     @property
     def has_pending(self) -> bool:
-        return bool(self._groups)
+        with self._lock:
+            return bool(self._groups)
 
     def clear(self) -> None:
-        self._groups.clear()
-        if self._store is not None:
-            self._store.save_pending_albums(self._groups)
+        with self._lock:
+            self._groups.clear()
+            if self._store is not None:
+                self._store.save_pending_albums(self._groups)
 
-    def collect(self, items: Sequence[InboxItem], now: float) -> list[InboxItem]:
-        """Buffer album items and release any groups whose buffer window elapsed."""
+    @staticmethod
+    def _item_dedupe_key(item: Mapping[str, Any]) -> tuple[str, Any] | None:
+        mid = item.get("message_id")
+        if mid is not None:
+            return ("msg", (str(item.get("chat_id")), str(mid)))
+        uid = item.get("update_id")
+        if isinstance(uid, int) and not isinstance(uid, bool):
+            return ("upd", uid)
+        return None
+
+    def collect_pending(
+        self, items: Sequence[InboxItem], now: float
+    ) -> tuple[list[InboxItem], list[str]]:
+        """Buffer album items and return `(items_to_queue, ready_group_keys)` without deleting.
+
+        Call `commit_groups(ready_group_keys)` ONLY after `queue_items()` succeeds.
+        """
         passthrough: list[InboxItem] = []
         changed = False
-        for item in items:
-            gid = item.get("media_group_id")
-            if isinstance(gid, str) and gid:
-                entry = self._groups.setdefault(gid, {"items": [], "ts": now})
-                entry["items"].append(dict(item))
-                changed = True
-            else:
-                passthrough.append(item)
+        with self._lock:
+            for item in items:
+                gid = item.get("media_group_id")
+                if isinstance(gid, str) and gid:
+                    entry = self._groups.get(gid)
+                    if entry is None:
+                        entry = {"items": [], "first_ts": now, "ts": now}
+                        self._groups[gid] = entry
+                    group_items: list[dict[str, Any]] = entry["items"]
+                    new_key = self._item_dedupe_key(item)
+                    if new_key is not None and any(
+                        self._item_dedupe_key(existing) == new_key for existing in group_items
+                    ):
+                        continue
+                    group_items.append(dict(item))
+                    entry.setdefault("first_ts", entry.get("ts", now))
+                    entry["ts"] = now
+                    changed = True
+                    if len(group_items) >= self._max_items:
+                        self._seal_seq += 1
+                        sealed_key = f"{gid}#sealed#{self._seal_seq}"
+                        self._groups[sealed_key] = {
+                            "items": group_items,
+                            "first_ts": entry["first_ts"],
+                            "ts": now,
+                            "ready": True,
+                        }
+                        self._groups.pop(gid, None)
+                else:
+                    passthrough.append(item)
 
-        ready: list[InboxItem] = []
-        for gid in list(self._groups):
-            if now - float(self._groups[gid]["ts"]) >= self._buffer_seconds:
-                ready.append(self._combine(self._groups.pop(gid)["items"]))
-                changed = True
-        if changed and self._store is not None:
-            self._store.save_pending_albums(self._groups)
-        return passthrough + ready
+            if changed and self._store is not None:
+                self._store.save_pending_albums(self._groups)
 
-    def flush_all(self) -> list[InboxItem]:
-        """Immediately emit all buffered albums (used on graceful shutdown)."""
-        ready: list[InboxItem] = []
-        for gid in list(self._groups):
-            ready.append(self._combine(self._groups.pop(gid)["items"]))
-        if self._store is not None:
-            self._store.save_pending_albums(self._groups)
+            ready: list[InboxItem] = []
+            ready_keys: list[str] = []
+            for key, entry in list(self._groups.items()):
+                last_ts = float(entry.get("ts", now))
+                first_ts = float(entry.get("first_ts", last_ts))
+                if (
+                    bool(entry.get("ready"))
+                    or (now - last_ts) >= self._buffer_seconds
+                    or (now - first_ts) >= self._max_wait_s
+                ):
+                    group_list = entry.get("items")
+                    if isinstance(group_list, list) and group_list:
+                        ready.append(self._combine(group_list))
+                    ready_keys.append(key)
+        return passthrough + ready, ready_keys
+
+    def commit_groups(self, group_keys: Sequence[str]) -> None:
+        """Remove flushed album groups after successful queueing."""
+        if not group_keys:
+            return
+        with self._lock:
+            changed = False
+            for key in group_keys:
+                if key in self._groups:
+                    self._groups.pop(key, None)
+                    changed = True
+            if changed and self._store is not None:
+                self._store.save_pending_albums(self._groups)
+
+    def collect(self, items: Sequence[InboxItem], now: float) -> list[InboxItem]:
+        """Buffer album items and release ready groups (single-step convenience wrapper)."""
+        out, ready_keys = self.collect_pending(items, now)
+        self.commit_groups(ready_keys)
+        return out
+
+    def flush_all(
+        self, *, queue_fn: Callable[[list[InboxItem]], None] | None = None
+    ) -> list[InboxItem]:
+        """Emit all buffered albums; when `queue_fn` is given, clear state only on success."""
+        with self._lock:
+            keys = list(self._groups.keys())
+            ready = [
+                self._combine(self._groups[k]["items"])
+                for k in keys
+                if isinstance(self._groups[k].get("items"), list) and self._groups[k]["items"]
+            ]
+        if queue_fn is not None:
+            if ready:
+                queue_fn(ready)
+            self.commit_groups(keys)
+            return ready
+        self.commit_groups(keys)
         return ready
 
     @staticmethod
@@ -104,6 +198,15 @@ class AlbumCollector:
         base["documents"] = [g["document"] for g in group if g.get("document")]
         base["videos"] = [g["video"] for g in group if g.get("video")]
         base["text"] = next((str(g["text"]) for g in group if g.get("text")), "")
+        gid = base.get("media_group_id")
+        if isinstance(gid, str) and gid and "idempotency_key" not in base:
+            cid = base.get("chat_id")
+            first_mid = base.get("message_id")
+            first_uid = base.get("update_id")
+            if first_mid is not None:
+                base["idempotency_key"] = f"album:{cid}:{gid}:{first_mid}"
+            elif isinstance(first_uid, int) and not isinstance(first_uid, bool):
+                base["idempotency_key"] = f"album:{cid}:{gid}:upd:{first_uid}"
         return base
 
 
@@ -139,12 +242,21 @@ class UpdateRouter:
         self.thinking = thinking
         self.commands = commands
         self.callbacks = callbacks
-        self.albums = albums or AlbumCollector(config.timing.album_buffer_s, store=store)
+        self.albums = albums or AlbumCollector(
+            config.timing.album_buffer_s,
+            store=store,
+            max_items=config.limits.album_max_items,
+            max_wait_s=config.timing.album_max_wait_s,
+        )
         self.language = language or LanguageService(store)
         self.metrics = metrics
         self.heartbeat = heartbeat
         self.updater = updater
         self._last_overflow_alert_ts = 0.0
+        self._last_drop_alert_ts = 0.0
+        self._voice_queue: queue.Queue[str | None] = queue.Queue()
+        self._voice_thread: threading.Thread | None = None
+        self._voice_lock = threading.Lock()
 
     def _record_owner_interaction(self) -> None:
         if self.heartbeat is not None:
@@ -175,6 +287,7 @@ class UpdateRouter:
         """Process one Telegram Update behind the HARD owner-only firewall."""
         sid, kind, drop_chat_id = self.firewall.extract_sender(update)
         uid = update.get("update_id")
+        valid_uid = uid if isinstance(uid, int) and not isinstance(uid, bool) else None
         if not self.firewall.is_owner(sid):
             # HARD INVARIANT: non-owners get ZERO API calls, ZERO queued items, IDs-only log.
             reason = "not_owner" if sid is not None else "unsupported"
@@ -207,7 +320,11 @@ class UpdateRouter:
             out: list[InboxItem] = []
             if kind == "message":
                 msg = update.get("message")
-                out = self._handle_message(msg) if isinstance(msg, Mapping) else []
+                out = (
+                    self._handle_message(msg, update_id=valid_uid)
+                    if isinstance(msg, Mapping)
+                    else []
+                )
             elif kind == "edited_message":
                 msg = update.get("edited_message")
                 out = self._handle_edited_message(msg) if isinstance(msg, Mapping) else []
@@ -297,7 +414,125 @@ class UpdateRouter:
         self.language.observe_owner_text(body)
         return [message_to_item(message, "edit")]
 
-    def _handle_message(self, message: Mapping[str, Any]) -> list[InboxItem]:
+    def _ensure_voice_worker(self) -> None:
+        with self._voice_lock:
+            if self._voice_thread is not None and self._voice_thread.is_alive():
+                return
+            thread = threading.Thread(target=self._voice_worker_loop, name="tg-voice", daemon=True)
+            self._voice_thread = thread
+            thread.start()
+
+    def stop_voice_worker(self, timeout: float = 5.0) -> None:
+        """Stop the background async voice download worker gracefully."""
+        with self._voice_lock:
+            thread = self._voice_thread
+        if thread is None or not thread.is_alive():
+            return
+        self._voice_queue.put(None)
+        thread.join(timeout=timeout)
+
+    def _voice_worker_loop(self) -> None:
+        while True:
+            job_key = self._voice_queue.get()
+            if job_key is None:
+                return
+            try:
+                self._process_voice_job(job_key)
+            except Exception as exc:
+                log_event(
+                    _LOGGER,
+                    logging.ERROR,
+                    "voice_download_failed",
+                    job_key=job_key,
+                    error=str(exc)[:120],
+                    exc_info=True,
+                )
+
+    def _attach_voice_meta(self, item: InboxItem, voice_kind: str, meta: VoiceMeta) -> None:
+        if voice_kind == "voice":
+            item["voice"] = meta
+        elif voice_kind == "audio":
+            item["audio"] = meta
+        elif voice_kind == "video_note":
+            item["video_note"] = meta
+        item["voice_media"] = dict(meta)  # type: ignore[typeddict-item]
+
+    def _notify_voice_error(
+        self,
+        chat_id: int | str,
+        message_id: int | str | None,
+        lang: str,
+        err: str,
+        *,
+        forwarded: bool,
+    ) -> None:
+        reason = bidi_ltr(str(err)[:80])
+        err_key = "voice.forwarded_unavailable" if forwarded else "voice.download_failed"
+        self.commands.send_local(
+            chat_id,
+            t(err_key, lang, reason=reason),
+            reply_to=message_id,
+        )
+
+    def _process_voice_job(self, job_key: str) -> None:
+        job = self.store.list_pending_voices().get(job_key)
+        if not isinstance(job, dict):
+            return
+        raw_item = job.get("item")
+        raw_meta = job.get("voice_meta")
+        voice_kind = str(job.get("voice_kind") or "voice")
+        voice_forwarded = bool(job.get("voice_forwarded"))
+        lang = str(job.get("lang") or self.language.resolve())
+        combined_text = str(job.get("combined_text") or "")
+        if not isinstance(raw_item, dict) or not isinstance(raw_meta, dict):
+            self.store.remove_pending_voice(job_key)
+            return
+
+        item: InboxItem = dict(raw_item)  # type: ignore[assignment]
+        chat_id = item.get("chat_id", self.config.owner_id)
+        mid = item.get("message_id")
+        downloaded = download_voice_media(
+            self.config,
+            self.store,
+            self.transport,
+            chat_id,
+            mid,
+            raw_meta,  # type: ignore[arg-type]
+            forwarded=voice_forwarded,
+        )
+        self._attach_voice_meta(item, voice_kind, downloaded)
+        if downloaded.get("download_error"):
+            self._notify_voice_error(
+                chat_id,
+                mid,
+                lang,
+                str(downloaded["download_error"]),
+                forwarded=voice_forwarded,
+            )
+            if not combined_text.strip():
+                self.store.remove_pending_voice(job_key)
+                return
+        self.queue_items([item])
+        self.store.remove_pending_voice(job_key)
+
+    def recover_pending_voices(self) -> int:
+        """Resume any durable pending async voice downloads after daemon restart."""
+        pending = self.store.list_pending_voices()
+        if not pending:
+            return 0
+        count = 0
+        for job_key in sorted(pending.keys()):
+            if self.config.sync_bg:
+                self._process_voice_job(job_key)
+            else:
+                self._ensure_voice_worker()
+                self._voice_queue.put(job_key)
+            count += 1
+        return count
+
+    def _handle_message(
+        self, message: Mapping[str, Any], *, update_id: int | None = None
+    ) -> list[InboxItem]:
         chat = _as_map(message.get("chat"))
         chat_id = chat.get("id", self.config.owner_id)
         text = str(message.get("text") or "")
@@ -350,7 +585,7 @@ class UpdateRouter:
         # Auto language detection (no-op in manual mode, or for commands/short/code text).
         lang = self.language.observe_owner_text(combined_text)
 
-        # Voice / audio / video_note handling (lock check + end-to-end download when unlocked)
+        # Voice / audio / video_note handling (lock check + pre-checks + sync/async download)
         voice_kind, voice_meta, voice_forwarded = extract_voice_media(message)
         if voice_kind is not None and voice_meta is not None:
             if self.store.get_settings().get("voice_lock", True) or is_voice_env_disabled():
@@ -361,31 +596,65 @@ class UpdateRouter:
                 )
                 return []
             item = message_to_item(message)
+            mid = message.get("message_id")
+            if update_id is not None:
+                item["update_id"] = update_id
+                item["idempotency_key"] = f"upd:{update_id}"
+            elif mid is not None:
+                item["idempotency_key"] = f"msg:{chat_id}:{mid}"
+
+            pre_err = precheck_voice_media(self.config, voice_meta)
+            if pre_err is not None:
+                failed_meta: VoiceMeta = dict(voice_meta)  # type: ignore[assignment]
+                failed_meta["download_error"] = pre_err
+                self._attach_voice_meta(item, voice_kind, failed_meta)
+                self._notify_voice_error(chat_id, mid, lang, pre_err, forwarded=voice_forwarded)
+                if not combined_text.strip():
+                    return []
+                return [item]
+
+            if not self.config.sync_bg:
+                job_key = (
+                    item.get("idempotency_key") or f"voice:{chat_id}:{int(time.time() * 1000)}"
+                )
+                job = {
+                    "item": dict(item),
+                    "voice_kind": voice_kind,
+                    "voice_meta": dict(voice_meta),
+                    "voice_forwarded": voice_forwarded,
+                    "lang": lang,
+                    "combined_text": combined_text,
+                }
+                if self.store.record_pending_voice(str(job_key), job):
+                    log_event(
+                        _LOGGER,
+                        logging.INFO,
+                        "voice_download_queued",
+                        job_key=str(job_key),
+                        kind=voice_kind,
+                        forwarded=voice_forwarded,
+                    )
+                    self._ensure_voice_worker()
+                    self._voice_queue.put(str(job_key))
+                return []
+
             downloaded = download_voice_media(
                 self.config,
                 self.store,
                 self.transport,
                 chat_id,
-                message.get("message_id"),
+                mid,
                 voice_meta,
                 forwarded=voice_forwarded,
             )
-            if voice_kind == "voice":
-                item["voice"] = downloaded
-            elif voice_kind == "audio":
-                item["audio"] = downloaded
-            elif voice_kind == "video_note":
-                item["video_note"] = downloaded
-            item["voice_media"] = dict(downloaded)  # type: ignore[typeddict-item]
+            self._attach_voice_meta(item, voice_kind, downloaded)
             if downloaded.get("download_error"):
-                reason = bidi_ltr(str(downloaded["download_error"])[:80])
-                err_key = (
-                    "voice.forwarded_unavailable" if voice_forwarded else "voice.download_failed"
-                )
-                self.commands.send_local(
+                self._notify_voice_error(
                     chat_id,
-                    t(err_key, lang, reason=reason),
-                    reply_to=message.get("message_id"),
+                    mid,
+                    lang,
+                    str(downloaded["download_error"]),
+                    forwarded=voice_forwarded,
                 )
                 if not combined_text.strip():
                     return []
@@ -653,26 +922,56 @@ class UpdateRouter:
             uid = item.get("update_id")
             item.setdefault("correlation_id", correlation_id(cid, mid))
             if "idempotency_key" not in item:
-                item["idempotency_key"] = f"upd:{uid}" if uid is not None else f"msg:{cid}:{mid}"
+                if uid is not None:
+                    item["idempotency_key"] = f"upd:{uid}"
+                elif mid is not None:
+                    item["idempotency_key"] = f"msg:{cid}:{mid}"
 
         # 1. QUEUE FIRST under inbox.lock so the hook wakes a worker in < 0.3 s.
-        written, spilled = self.store.append_inbox_locked(tagged)
-        if self.metrics is not None and written:
-            self.metrics.inc("queued_items", written)
-            if spilled:
-                self.metrics.inc("inbox_overflow_spilled", spilled)
-        log_event(_LOGGER, logging.INFO, "queued", count=len(tagged), spilled=spilled)
-        if spilled > 0 and (now - self._last_overflow_alert_ts) >= 60.0:
+        append_res = self.store.append_inbox_detailed(tagged)
+        accepted = append_res.written + append_res.spilled
+        if self.metrics is not None and accepted:
+            self.metrics.inc("queued_items", accepted)
+            if append_res.spilled:
+                self.metrics.inc("inbox_overflow_spilled", append_res.spilled)
+        log_event(
+            _LOGGER,
+            logging.INFO,
+            "queued",
+            count=len(tagged),
+            accepted=accepted,
+            spilled=append_res.spilled,
+            dropped=append_res.dropped,
+            deduped=append_res.deduped,
+        )
+        ui_lang = str(prefs.get("language") or self.language.resolve())
+        if append_res.spilled > 0 and (now - self._last_overflow_alert_ts) >= 60.0:
             self._last_overflow_alert_ts = now
             self.commands.send_local(
                 self.config.owner_id,
                 t(
                     "inbox.overflow_alert",
-                    str(prefs.get("language") or self.language.resolve()),
-                    count=spilled,
-                    total=self.store.overflow_count(),
+                    ui_lang,
+                    count=append_res.spilled,
+                    total=append_res.overflow_total,
                 ),
             )
+        if append_res.dropped > 0 and (now - self._last_drop_alert_ts) >= 60.0:
+            self._last_drop_alert_ts = now
+            backlog_cap = (
+                self.config.limits.inbox_max_items + self.config.limits.inbox_overflow_max_items
+            )
+            self.commands.send_local(
+                self.config.owner_id,
+                t(
+                    "inbox.overflow_dropped_alert",
+                    ui_lang,
+                    dropped=append_res.dropped,
+                    cap=backlog_cap,
+                ),
+            )
+        if accepted == 0:
+            return
 
         # 2. Record per-task pending entries.
         pending_keys = [
@@ -702,7 +1001,6 @@ class UpdateRouter:
             self.store.append_jsonl_locked(self.store.paths.history, hist_rows)
 
         # 4. Feedback off the wake path (sync in tests when sync_bg=True).
-        ui_lang = str(prefs.get("language") or self.language.resolve())
 
         def _feedback() -> None:
             inherited_cid = current_correlation_id()

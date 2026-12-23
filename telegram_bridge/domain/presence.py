@@ -130,6 +130,7 @@ class PresenceService:
         *,
         now: float | None = None,
         force_offline: bool = False,
+        timeout: int | None = None,
     ) -> bool:
         """Update global bot short description ONLY on verified presence transitions.
 
@@ -164,6 +165,7 @@ class PresenceService:
             res = transport.call(
                 "setMyShortDescription",
                 {"short_description": text, "language_code": locale},
+                timeout=timeout,
                 no_log=True,
             )
             if not res.get("ok"):
@@ -172,6 +174,7 @@ class PresenceService:
         res_def = transport.call(
             "setMyShortDescription",
             {"short_description": default_text},
+            timeout=timeout,
             no_log=True,
         )
         if not res_def.get("ok"):

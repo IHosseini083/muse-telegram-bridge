@@ -244,6 +244,10 @@ def build_arg_parser(default_owner_id: int) -> argparse.ArgumentParser:
     dll.add_argument("--include-replayed", action="store_true")
     dlr = sub.add_parser("dead-letter-replay")
     dlr.add_argument("--update-id", type=int, required=True)
+    di = sub.add_parser("drain-inbox")
+    di.add_argument("--non-blocking", action="store_true")
+    di.add_argument("--drain-lock-held", action="store_true")
+    di.add_argument("--touch-muse-heartbeat", action="store_true")
     return parser
 
 
@@ -760,6 +764,15 @@ def dispatch_cli(gateway: TelegramGateway, args: argparse.Namespace) -> ApiRespo
         )
         return daemon.replay_dead_letter(int(args.update_id))
 
+    if cmd == "drain-inbox":
+        status, msgs = gateway.store.drain_inbox_locked(
+            non_blocking=bool(getattr(args, "non_blocking", False)),
+            lock_already_held=bool(getattr(args, "drain_lock_held", False)),
+        )
+        if bool(getattr(args, "touch_muse_heartbeat", False)) and status == "drained" and msgs:
+            gateway.store.touch_heartbeat(gateway.store.paths.muse_heartbeat)
+        return {"ok": True, "status": status, "count": len(msgs), "messages": msgs}
+
     return {"ok": False, "description": "unknown command"}
 
 
@@ -776,12 +789,34 @@ def cli_main(
     parser = build_arg_parser(cfg.owner_id)
     parsed = parser.parse_args(list(argv) if argv is not None else None)
     try:
-        cfg.validate_runtime()
-        store = StateStore(cfg)
-        store.validate_state_schemas()
-        client = transport or TelegramClient(cfg, store)
-        gateway = TelegramGateway(cfg, store, client)
-        out = dispatch_cli(gateway, parsed)
+        if str(parsed.cmd) == "drain-inbox":
+            # Pure local state op invoked by hooks/telegram-inbox.sh in minimal envs
+            # (zero Telegram API calls; never requires TG_OWNER_ID/TG_BOT_USERNAME/TG_TIMEZONE).
+            store = StateStore(cfg)
+            store.validate_state_schemas()
+            status, msgs = store.drain_inbox_locked(
+                non_blocking=bool(getattr(parsed, "non_blocking", False)),
+                lock_already_held=bool(getattr(parsed, "drain_lock_held", False)),
+            )
+            if (
+                bool(getattr(parsed, "touch_muse_heartbeat", False))
+                and status == "drained"
+                and msgs
+            ):
+                store.touch_heartbeat(store.paths.muse_heartbeat)
+            out: ApiResponse = {
+                "ok": True,
+                "status": status,
+                "count": len(msgs),
+                "messages": msgs,
+            }
+        else:
+            cfg.validate_runtime()
+            store = StateStore(cfg)
+            store.validate_state_schemas()
+            client = transport or TelegramClient(cfg, store)
+            gateway = TelegramGateway(cfg, store, client)
+            out = dispatch_cli(gateway, parsed)
     except (ValidationError, SecurityError, StateError, json.JSONDecodeError, ValueError) as exc:
         out = {"ok": False, "description": str(exc)}
     print(json.dumps(out, ensure_ascii=False))

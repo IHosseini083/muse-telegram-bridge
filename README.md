@@ -14,7 +14,7 @@ Private, owner-only Telegram bridge for Muse. Relays owner Telegram messages int
 - **App-only approvals & 2-hour session grants:** Muse's native permission, payment, and login cards can **only** be approved inside the Muse app — never from Telegram. Bridge session approval grants are capped at **2 hours** (`7200` s) and are listed and revocable in `/panel` or via `/new`.
 - **Security model & risk:** Owner-only and fail-closed by design — until configured locally, the bridge refuses to run; once configured, only your numeric Telegram user ID is served (strangers and channel posts receive zero API calls and zero replies, with IDs-only records in `dropped.log`). Your bot token lives exclusively in Muse's secure credential store (`custom.telegram-bot` via `dynamic_credentials`) and must **never** be pasted in chat; if a token ever leaks, revoke it immediately in `@BotFather` (`/revoke`). You run this code on your own machine at your own risk — review the code before installing.
 - **Feature limits:**
-  - **Voice locked by default (with end-to-end download when unlocked):** Voice notes, audio, and video notes are blocked locally (`voice_lock: true`) until you explicitly unlock them via `/voice on` or `/settings`. Before unlocking, the bridge verifies delivery readiness (`TG_NO_VOICE=1`, writable `state/voice/`, transport `download_file` support) and refuses to unlock if unavailable. When unlocked, `voice`, `audio`, and `video_note` (including forwarded messages) record `file_id`, `mime_type`, `duration`, and `file_size`, download up to 20 MB into `state/voice/`, and pass `local_path` to the worker for transcription. Protected/unfetchable forwarded files report clearly to the owner instead of queuing empty items. Live transcription on the Muse VM is **not yet verified live**.
+  - **Voice locked by default (with async download when unlocked):** Voice notes, audio, and video notes are blocked locally (`voice_lock: true`) until you explicitly unlock them via `/voice on` or `/settings`. Before unlocking, the bridge verifies delivery readiness (`TG_NO_VOICE=1`, writable `state/voice/`, transport `download_file` support) and refuses to unlock if unavailable. When unlocked, `voice`, `audio`, and `video_note` (including forwarded messages) run fast synchronous pre-checks (`file_id`, protected status, 20 MB size cap, 30 min duration cap), persist jobs to `voice_pending.json`, download in a background `tg-voice` worker without blocking polling, and pass `local_path` to the worker for transcription. Protected/unfetchable/oversized files report clearly to the owner instead of queuing empty items. Live transcription on the Muse VM is **not yet verified live**.
   - **Telegram file limits:** Bot downloads are capped at **20 MB** and bot uploads at **50 MB** (enforced in code, alongside Telegram's 4096 UTF-16 text limit / 3900 safe cap, 1024 caption limit, and 10-item album cap).
   - **Bot API 10.5 Rich Messages, Single Status Bubble & Opt-In Draft Streaming:**
     - **Single silent status bubble (default):** Status updates edit **one** silent (`disable_notification=True`) bubble in place using real stages (`queued`, `muse_asleep_queued`, `worker_running`, `running_tool`, `waiting_approval`) — `"Allow"` wording appears **only** when an unexpired approval exists in `approvals.json`, and raw tool args/commands are stripped. Verbosity tiers: `/verbose quiet|normal|verbose|log` (unrecognized values fail quiet; `log` writes scrubbed entries to `tool_progress.jsonl` with zero chat bubbles).
@@ -92,8 +92,8 @@ Telegram Bot API
   │        │  4. Queue-first: atomic append to inbox.jsonl under inbox.lock
   │        │  5. Async UX feedback (👀 reaction, private-chat draft or thinking bubble, typing)
   │        ▼
-  │   ~/hooks/state/telegram/inbox.jsonl
-  │        │  atomic move under inbox.lock + orphan recovery + poison-pill quarantine
+  │   ~/hooks/state/telegram/inbox.jsonl (+ inbox.overflow.jsonl, FIFO)
+  │        │  tg.py drain-inbox (single Python drain: batch-ack, FIFO orphan recovery, per-line quarantine)
   │        ▼
   │   hooks/telegram-inbox.sh (5 s hook poll, 0.2 s watch, drain.lock)
   │        │  wake(messages)
@@ -113,13 +113,13 @@ Dependencies point strictly inward with zero circular imports:
 
 | Layer | Modules | Responsibility |
 | --- | --- | --- |
-| **Core** | `config.py`, `errors.py`, `logging_utils.py` | Frozen typed configuration (`BridgeConfig`, `BridgePaths`, `TelegramLimits`, `BridgeTiming`), typed exception hierarchy, secret-scrubbing structured JSON logger |
-| **State** | `state/locking.py`, `state/store.py` | Cross-platform exclusive locking (`fcntl.flock` + per-path `RLock` on POSIX; `msvcrt` + `RLock` on Windows), atomic `tmp.<pid>.<tid>` + `fsync` + `os.replace`, `0700`/`0600` permissions, corruption quarantine, locked JSONL log rotation |
+| **Core** | `config.py`, `errors.py`, `logging_utils.py` | Frozen typed configuration (`BridgeConfig`, `BridgePaths`, `TelegramLimits`, `BridgeTiming` with single aligned watchdog budget), typed exception hierarchy, secret-scrubbing structured JSON logger |
+| **State** | `state/locking.py`, `state/store.py` | Cross-platform exclusive locking (`fcntl.flock` + per-path `RLock` on POSIX; `msvcrt` + `RLock` on Windows), atomic `tmp.<pid>.<tid>` + `fsync` + `os.replace`, `0700`/`0600` permissions, FIFO inbox/overflow drain + batch-ack manifest, per-line corruption quarantine, locked JSONL log rotation |
 | **Presentation** | `presentation/i18n.py`, `presentation/html_render.py`, `presentation/rich_render.py`, `presentation/keyboards.py` | Typed `fa`/`en` localization catalogs with fallback & BiDi isolates (`LRI`/`PDI`), UTF-16 `html_split`, Bot API 10.5 `InputRichMessage` validation/chunking/RTL/frames, `DisabledButton`/`CopyTextButton`/64-byte callback validation |
 | **Transport** | `transport/protocol.py`, `transport/client.py` | `TelegramTransport` & `CredentialProvider` Protocols, unescaped surrogate URL builder, no-redirect opener, hard `chat_ok` guard, quiet hours, 429 `retry_after` retry, 50 MB upload / 20 MB streaming download caps, error scrubbing |
-| **Domain** | `domain/security.py`, `language.py`, `streaming.py`, `ephemeral.py`, `bot_settings.py`, `probe105.py`, `reminders.py`, `approvals.py`, `thinking.py`, `commands.py`, `callbacks.py`, `router.py` | Owner firewall, secret guard, stdlib language detection, `sendMessageDraft`/`sendRichMessageDraft` streamer & `<= 2`/s limiter, callback/group ephemeral helper, `BotFullInfo`/dry-run `setMySettings` sync, outbound `probe-105`, reminders, approvals, thinking lifecycle, commands/callbacks, album & queue-first routing |
-| **Entrypoints** | `entrypoints/gateway.py`, `entrypoints/daemon.py` | High-level `TelegramGateway` + CLI parser and `ListenerDaemon` (`getUpdates`, `wake_check`, `_health`, `_thinker`, `sd_notify`, graceful `SIGTERM` album flush) |
-| **Bin / Hooks** | `bin/tg.py`, `bin/listener.py`, `bin/ensure-listener.sh`, `hooks/telegram-inbox.sh` | Thin backward-compatible CLI/daemon facades, systemd watchdog starter, and atomic inbox-drain platform hook |
+| **Domain** | `domain/security.py`, `language.py`, `streaming.py`, `ephemeral.py`, `bot_settings.py`, `probe105.py`, `reminders.py`, `approvals.py`, `thinking.py`, `commands.py`, `callbacks.py`, `router.py`, `voice.py` | Owner firewall, secret guard, stdlib language detection, `sendMessageDraft`/`sendRichMessageDraft` streamer & `<= 2`/s limiter, callback/group ephemeral helper, `BotFullInfo`/dry-run `setMySettings` sync, outbound `probe-105`, reminders, approvals, lock-free-network thinking lifecycle, commands/callbacks, hardened album collector, async `tg-voice` worker, queue-first routing |
+| **Entrypoints** | `entrypoints/gateway.py`, `entrypoints/daemon.py` | High-level `TelegramGateway` + CLI parser (incl. local `drain-inbox`) and `ListenerDaemon` (guarded `getUpdates`, decoupled ordered `tg-dispatch`, dedicated `10 s` `tg-watchdog`, bounded `8 s` health API calls, `_thinker`, `sd_notify`, crash-safe `SIGTERM` album flush) |
+| **Bin / Hooks** | `bin/tg.py`, `bin/listener.py`, `bin/ensure-listener.sh`, `hooks/telegram-inbox.sh` | Thin backward-compatible CLI/daemon facades, systemd watchdog starter, and thin platform hook delegating inbox draining to `bin/tg.py drain-inbox` |
 
 ---
 
@@ -277,23 +277,25 @@ Implemented in [telegram_bridge/domain/language.py](telegram_bridge/domain/langu
 
 | State File | Lock File | Writers |
 | --- | --- | --- |
-| `inbox.jsonl`, `inbox.overflow.jsonl` | `inbox.lock` | `listener.py` (append + overflow spill beyond `inbox_max_items`), `telegram-inbox.sh` / `heartbeat-probe --drain` (atomic drain + overflow promotion) |
-| `inbox.archive.jsonl` | `inbox.archive.jsonl.lock` | `telegram-inbox.sh` (append), `listener.py` (locked rotation + `.old.gz`) |
+| `inbox.jsonl`, `inbox.overflow.jsonl` | `inbox.lock` | `listener.py` (strict FIFO append, overflow spill beyond `inbox_max_items=200`, tail-drop cap at `inbox_overflow_max_items=500` + owner alert), `tg.py drain-inbox` (single Python drain called by `telegram-inbox.sh` & `heartbeat-probe --drain`) |
+| `inbox.archive.jsonl` | `inbox.archive.jsonl.lock` | `tg.py drain-inbox` (append valid drained lines), `listener.py` (locked rotation + `.old.gz`) |
+| `inbox_drained.json` | `inbox_drained.json.lock` | Schema-versioned (`v1`) drained batch-ID manifest & `idempotency_key` dedupe set (pruned after 24 h) |
+| `dispatch_journal.json`, `pending_updates.json`, `voice_pending.json` | `<file>.lock` | Schema-versioned (`v1`) crash-recovery journals: per-update dispatched items, durable spool before Telegram offset ack, and pending async `tg-voice` downloads |
 | `history.jsonl` | `history.jsonl.lock` | `listener.py` (user/markers/reactions), `tg.py` CLI (assistant), `listener.py` (rotation + `.old.gz`) |
-| `thinking.json` | `thinking.json.lock` + `bubble_<chat>_<msg>.lock` | `listener.py` (`_thinker`), `tg.py` (`consume_state`, `phase`) |
+| `thinking.json` | `thinking.json.lock` + `bubble_<chat>_<msg>.lock` | `listener.py` (`_thinker`, lock never held across network I/O), `tg.py` (`consume_state`, `phase`) |
 | `draft_rate.json` | `draft_rate.json.lock` | `listener.py` & `tg.py` (shared per-chat `<= 2`/s draft rate limiter & `429` cooldown) |
 | `pending.json`, `cancel.json`, `approvals.json`, `grants.json`, `reminders.json`, `settings.json`, `language.json`, `saved.json`, `prompts.json`, `modes.json`, `photo_menu.json`, `suggestions.json`, `allowed_chats.json`, `nudged.json` | `<file>.lock` | Atomic `locked_json_update` (`tmp.<pid>.<tid>` + `fsync` + `os.replace`) |
 | `offset` | `offset.lock` | `listener.py` only |
-| `loop.heartbeat`, `listener.heartbeat` | atomic replace | `listener.py`, `ensure-listener.sh` |
-| `muse.heartbeat`, `probe.heartbeat`, `probe.cron.heartbeat` | atomic replace | `telegram-inbox.sh` (`muse.heartbeat` on worker wake), `tg.py heartbeat-probe` (`probe.cron.heartbeat` on every cron check including skipped runs; `probe.heartbeat` only on real executed probes and verified provisioning) |
+| `loop.heartbeat`, `listener.heartbeat` | atomic replace | `listener.py` (`loop.heartbeat` from poll thread; `listener.heartbeat` + `sd_notify` from dedicated `10 s` `tg-watchdog` inside `WatchdogSec=30s` / `ensure-listener.sh < 45s` budget; `50 s` poll < `65 s` HTTP < `90 s` stale < `95 s × 3` wedge) |
+| `muse.heartbeat`, `probe.heartbeat`, `probe.cron.heartbeat` | atomic replace | `tg.py drain-inbox --touch-muse-heartbeat` via `telegram-inbox.sh` (`muse.heartbeat` on worker wake), `tg.py heartbeat-probe` (`probe.cron.heartbeat` on every cron check including skipped runs; `probe.heartbeat` only on real executed probes and verified provisioning) |
 | `muse_presence.json` | `muse_presence.json.lock` | Verified Muse-side timestamps, global short-description sync state, one-time busy-ack tip latch |
 | `tool_progress.jsonl` | `tool_progress.jsonl.lock` | Scrubbed tool/phase progress audit log (used by `log` verbosity mode; locked rotation) |
 | `voice/` | private dir (`0700`) | Downloaded owner voice/audio/video_note files (auto-pruned after `tmp_file_retention_s`) |
 | `last_send` | atomic replace | `tg.py` CLI only |
-| `heartbeat.json`, `metrics.json`, `processed_updates.json`, `dispatch_attempts.json`, `dead_letter.json`, `sent_idempotency.json`, `albums_pending.json` | `<file>.lock` | Schema-versioned (`v1`) heartbeat state, local metrics, update/send idempotency, poison-update retry tracking & dead-letter storage (scrubbed), and crash-safe album buffer |
+| `heartbeat.json`, `metrics.json`, `processed_updates.json`, `dispatch_attempts.json`, `dead_letter.json`, `sent_idempotency.json`, `albums_pending.json` | `<file>.lock` | Schema-versioned (`v1`) heartbeat state, local metrics, update/send idempotency (with atomic `in_flight` claim + `text_hash`), poison-update retry tracking & dead-letter storage (scrubbed, leased replay claims), and two-phase crash-safe album buffer |
 | `topics.jsonl` | `topics.jsonl.lock` | Private-chat topic metadata recorded from service messages, `/topic`, and `auto_topic` `/new` (locked append + rotation) |
 | `bridge.log` | `RotatingFileHandler` | Scrubbed structured JSON logs with correlation IDs (`0600`, bounded size) |
-| `drain.lock` | `flock -n` / `msvcrt` | `telegram-inbox.sh` & `tg.py heartbeat-probe --drain` mutual-exclusion drain lock |
+| `drain.lock` | `flock -n` / `msvcrt` | `telegram-inbox.sh` (`--drain-lock-held`) & `tg.py heartbeat-probe --drain` mutual-exclusion drain lock |
 
 ---
 

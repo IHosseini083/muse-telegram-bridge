@@ -178,6 +178,25 @@ def check_voice_delivery_ready(
     return True, "ready"
 
 
+def precheck_voice_media(config: BridgeConfig, media: VoiceMeta) -> str | None:
+    """Run fast synchronous pre-checks before queueing or downloading voice media."""
+    existing_err = media.get("download_error")
+    if existing_err:
+        return str(existing_err)
+    file_id = media.get("file_id")
+    if not isinstance(file_id, str) or not file_id:
+        return "missing_file_id"
+    file_size = media.get("file_size")
+    if isinstance(file_size, int) and (
+        file_size < 0 or file_size > config.limits.download_max_bytes
+    ):
+        return "file_too_large"
+    duration = media.get("duration")
+    if isinstance(duration, int) and duration > config.limits.voice_max_duration_s:
+        return "duration_too_long"
+    return None
+
+
 def download_voice_media(
     config: BridgeConfig,
     store: StateStore,
@@ -191,43 +210,20 @@ def download_voice_media(
     """Download an owner voice/audio/video_note file into `state/voice/` for transcription."""
     updated: VoiceMeta = dict(media)  # type: ignore[assignment]
     kind = str(updated.get("kind") or "voice")
-    if updated.get("download_error"):
+    pre_err = precheck_voice_media(config, updated)
+    if pre_err is not None:
+        updated["download_error"] = pre_err
         log_event(
             _LOGGER,
             logging.WARNING,
             "voice_download_failed",
             kind=kind,
             forwarded=forwarded,
-            reason=str(updated["download_error"]),
+            reason=pre_err,
         )
         return updated
 
-    file_id = updated.get("file_id")
-    if not isinstance(file_id, str) or not file_id:
-        updated["download_error"] = "missing_file_id"
-        log_event(
-            _LOGGER,
-            logging.WARNING,
-            "voice_download_failed",
-            kind=kind,
-            forwarded=forwarded,
-            reason="missing_file_id",
-        )
-        return updated
-
-    file_size = updated.get("file_size")
-    if isinstance(file_size, int) and file_size > config.limits.download_max_bytes:
-        updated["download_error"] = "file_too_large"
-        log_event(
-            _LOGGER,
-            logging.WARNING,
-            "voice_download_failed",
-            kind=kind,
-            forwarded=forwarded,
-            reason="file_too_large",
-        )
-        return updated
-
+    file_id = str(updated["file_id"])
     ext = choose_voice_extension(updated)
     safe_chat = str(chat_id).replace(":", "_").replace("/", "_")
     safe_mid = str(message_id if message_id is not None else int(time.time()))
