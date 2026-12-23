@@ -22,6 +22,10 @@ if "${SYSTEMCTL[@]}" is-active --quiet "$UNIT"; then
   now=$(date +%s)
   hb=$(cat "$HB" 2>/dev/null || echo 0)
   [[ "$hb" =~ ^[0-9]+$ ]] || hb=0
+  # Aligned watchdog budget (see telegram_bridge/config.py:BridgeTiming):
+  #   poll_timeout=50s < poll_http=65s < loop_hb_stale=90s;
+  #   dedicated tg-watchdog pings sd_notify + listener.heartbeat every 10s
+  #   (1/3 of systemd WatchdogSec=30s; <45s check avoids false restarts).
   if [ $((now - hb)) -lt 45 ]; then
     exit 0
   fi

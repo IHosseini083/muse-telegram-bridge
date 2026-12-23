@@ -351,8 +351,12 @@ FA_CATALOG: dict[str, str] = {
     "hb.reason.interval_backoff": "در انتظار رسیدن فاصله بررسی بعدی",
     "hb.tz_warning": "⚠️ <b>هشدار منطقه زمانی:</b> {err}",
     "inbox.overflow_alert": (
-        "⚠️ <b>ظرفیت صف ورودی پر شد:</b> {count} پیام قدیمی‌تر به صف سرریز منتقل شد "
-        "(کل سرریز در انتظار: {total}). با پنل یا عیب‌یابی بررسی کن."
+        "⚠️ <b>ظرفیت صف ورودی پر شد:</b> {count} پیام اضافی با حفظ ترتیب به صف سرریز رفت "
+        "(کل سرریز در انتظار: {total}). با عیب‌یابی بررسی کن."
+    ),
+    "inbox.overflow_dropped_alert": (
+        "🚨 <b>سقف صف سرریز پر شد:</b> پس از رسیدن به حد {cap} پیام در صف، "
+        "{dropped} پیام جدیدتر کنار گذاشته شد. وضعیت را با عیب‌یابی بررسی کن."
     ),
     "hb.awake.disabled": (
         f"🛑 ضربان غیرفعال است — ابتدا از {LRI}/heartbeat{PDI} روشنش کن تا اجاره بیداری فعال شود."
@@ -974,8 +978,12 @@ EN_CATALOG: dict[str, str] = {
     "hb.reason.interval_backoff": "Waiting for next adaptive probe interval",
     "hb.tz_warning": "⚠️ <b>Timezone warning:</b> {err}",
     "inbox.overflow_alert": (
-        "⚠️ <b>Inbox capacity reached:</b> {count} older message(s) moved to overflow queue "
-        "(total pending overflow: {total}). Check /diag."
+        "⚠️ <b>Inbox capacity reached:</b> {count} excess message(s) queued in overflow "
+        "in FIFO order (total pending overflow: {total}). Check /diag."
+    ),
+    "inbox.overflow_dropped_alert": (
+        "🚨 <b>Inbox overflow cap reached:</b> {dropped} newest message(s) dropped after "
+        "reaching the {cap}-item backlog limit. Drain or check /diag."
     ),
     "hb.awake.disabled": (
         "🛑 Heartbeat is disabled — enable it via /heartbeat first before setting an /awake lease."

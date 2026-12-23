@@ -1122,9 +1122,14 @@ class ThinkingManager:
             send_fn=send_fn,
         )
 
+        stale_done = [False]
+
         def _store_bubble(cur: dict[str, Any]) -> dict[str, Any]:
             existing_raw = cur.get(key)
             existing: dict[str, Any] = existing_raw if isinstance(existing_raw, dict) else {}
+            if existing.get("done"):
+                stale_done[0] = True
+                return cur
             raw_existing_phases = existing.get("phases")
             existing_phases = (
                 list(raw_existing_phases)
@@ -1159,6 +1164,10 @@ class ThinkingManager:
             }
 
         self.store.update_dict(self.store.paths.thinking, _store_bubble)
+        if stale_done[0]:
+            if bubble_id is not None:
+                self.cleanup_bubble(chat_id, bubble_id)
+            return None
         return bubble_id
 
     def update_phase(
@@ -1659,9 +1668,14 @@ class ThinkingManager:
         )
         next_retry = current_ts + retry_after if retry_after > 0 else 0.0
 
+        stale_done = [False]
+
         def _record(cur: dict[str, Any]) -> dict[str, Any]:
             existing = cur.get(key)
             if not isinstance(existing, dict):
+                return cur
+            if existing.get("done"):
+                stale_done[0] = True
                 return cur
             updated: dict[str, Any] = {
                 **existing,
@@ -1676,6 +1690,9 @@ class ThinkingManager:
             return {**cur, key: updated}
 
         self.store.update_dict(self.store.paths.thinking, _record)
+        if stale_done[0] and new_bid is not None and new_bid != cached_bid:
+            self.cleanup_bubble(chat_id, new_bid)
+            return
         log_event(_LOGGER, logging.DEBUG, "status_updated", task_key=key, stage=stage)
 
     def reconcile_on_startup(self, now: float | None = None) -> int:
@@ -2108,6 +2125,18 @@ class ThinkingManager:
         *,
         verbosity: StatusVerbosity,
     ) -> None:
+        # Phase 1: snapshot state and decide action under short bubble lock (no network I/O).
+        action = "noop"
+        chat_id: int | str = self.config.owner_id
+        draft_id = 0
+        thread_id: int | None = None
+        ui_lang = ""
+        text_payload = ""
+        sem_sig = ""
+        phases: list[dict[str, Any]] = []
+        src_mid = key.split(":")[-1]
+        reply_mid = int(src_mid) if src_mid.isdigit() else None
+
         with file_lock(self._bubble_lock_path(key)):
             latest = self.store.read_dict(self.store.paths.thinking).get(key)
             if not isinstance(latest, dict) or latest.get("done") or latest.get("mode") != "draft":
@@ -2117,102 +2146,96 @@ class ThinkingManager:
             start = float(latest.get("start", current_ts))
             elapsed = current_ts - start
             ui_lang = str(latest.get("lang") or self.store.resolve_language())
-            draft_id = latest.get("draft_id")
+            raw_draft_id = latest.get("draft_id")
             raw_thread = latest.get("thread_id")
             thread_id = int(raw_thread) if isinstance(raw_thread, int) else None
 
-            if not isinstance(draft_id, int) or draft_id <= 0:
+            if not isinstance(raw_draft_id, int) or raw_draft_id <= 0:
                 self._mark_key_done(key)
                 return
+            draft_id = raw_draft_id
 
             if elapsed > self.config.timing.thinking_timeout_s:
-                payload: dict[str, Any] = {
-                    "chat_id": chat_id,
-                    "text": self._render_timeout_text(key, latest, current_ts),
-                    "parse_mode": "HTML",
-                    "disable_notification": True,
-                }
-                if thread_id is not None and thread_id > 0:
-                    payload["message_thread_id"] = thread_id
-                self.transport.call("sendMessage", payload, no_log=True)
-                self._mark_key_done(key)
-                return
-
-            if not self.streamer.is_enabled():
-                src_mid = key.split(":")[-1]
-                phases, _stage, approval_info, has_specific, changed = self._sync_phases_for_tick(
+                action = "timeout_send"
+                text_payload = self._render_timeout_text(key, latest, current_ts)
+            else:
+                phases, stage, approval_info, has_specific, changed = self._sync_phases_for_tick(
                     key, latest, ui_lang, current_ts
                 )
                 if changed:
                     self._persist_phases(key, phases, has_specific)
-                rendered = self.render_sequence(
+                text_payload = self.render_sequence(
                     phases,
                     ui_lang,
                     verbosity=verbosity,
                     elapsed_s=max(0.0, elapsed),
                     approval_info=approval_info,
                 )
-                self._start_bubble(
-                    key=key,
-                    chat_id=chat_id,
-                    message_id=int(src_mid) if src_mid.isdigit() else None,
-                    send_fn=fallback_send_fn,
-                    ui_lang=ui_lang,
-                    thread_id=thread_id,
-                    now=current_ts,
-                    phase_text=rendered,
-                    verbosity=verbosity,
-                    initial_phases=phases,
-                )
-                return
+                if not self.streamer.is_enabled():
+                    action = "start_bubble"
+                else:
+                    sem_sig = self._semantic_signature(stage, phases, approval_info)
+                    last_edit = float(latest.get("last_edit", 0.0))
+                    last_sem_sig = str(latest.get("last_semantic_sig") or "")
+                    phase_changed = sem_sig != last_sem_sig
+                    keepalive_due = (
+                        current_ts - last_edit
+                    ) >= self.config.timing.draft_keepalive_interval_s
+                    if phase_changed or keepalive_due:
+                        action = "send_draft"
 
-            phases, stage, approval_info, has_specific, changed = self._sync_phases_for_tick(
-                key, latest, ui_lang, current_ts
-            )
-            if changed:
-                self._persist_phases(key, phases, has_specific)
-            label = self.render_sequence(
-                phases,
-                ui_lang,
+        # Phase 2: lock-free network I/O + Phase 3: guarded commit.
+        if action == "timeout_send":
+            payload: dict[str, Any] = {
+                "chat_id": chat_id,
+                "text": text_payload,
+                "parse_mode": "HTML",
+                "disable_notification": True,
+            }
+            if thread_id is not None and thread_id > 0:
+                payload["message_thread_id"] = thread_id
+            self.transport.call("sendMessage", payload, no_log=True)
+            self._mark_key_done(key)
+            return
+
+        if action == "start_bubble":
+            self._start_bubble(
+                key=key,
+                chat_id=chat_id,
+                message_id=reply_mid,
+                send_fn=fallback_send_fn,
+                ui_lang=ui_lang,
+                thread_id=thread_id,
+                now=current_ts,
+                phase_text=text_payload,
                 verbosity=verbosity,
-                elapsed_s=max(0.0, elapsed),
-                approval_info=approval_info,
+                initial_phases=phases,
             )
-            sem_sig = self._semantic_signature(stage, phases, approval_info)
-            last_edit = float(latest.get("last_edit", 0.0))
-            last_sem_sig = str(latest.get("last_semantic_sig") or "")
+            return
 
-            phase_changed = sem_sig != last_sem_sig
-            keepalive_due = (
-                current_ts - last_edit
-            ) >= self.config.timing.draft_keepalive_interval_s
-            if not phase_changed and not keepalive_due:
-                return
-
+        if action == "send_draft":
             ok, res = self.streamer.send_draft(
                 chat_id,
                 draft_id,
-                label,
+                text_payload,
                 thread_id=thread_id,
                 can_stop=True,
                 now=current_ts,
             )
             if ok:
-                self._record_draft_edit(key, current_ts, label, sem_sig)
+                self._record_draft_edit(key, current_ts, text_payload, sem_sig)
                 return
             if res.get("rate_limited"):
                 return
-
-            src_mid = key.split(":")[-1]
             self._start_bubble(
                 key=key,
                 chat_id=chat_id,
-                message_id=int(src_mid) if src_mid.isdigit() else None,
+                message_id=reply_mid,
                 send_fn=fallback_send_fn,
                 ui_lang=ui_lang,
                 thread_id=thread_id,
                 now=current_ts,
-                phase_text=label,
+                phase_text=text_payload,
                 verbosity=verbosity,
                 initial_phases=phases,
             )
@@ -2236,6 +2259,13 @@ class ThinkingManager:
         start = float(rec.get("start", current_ts))
         elapsed = current_ts - start
 
+        # Phase 1: snapshot state and decide action under short bubble lock (no network I/O).
+        action = "noop"
+        rendered = ""
+        stage = ""
+        sem_sig = ""
+        latest_snap: dict[str, Any] = {}
+
         with file_lock(self._bubble_lock_path(key)):
             latest = self.store.read_dict(self.store.paths.thinking).get(key)
             if not isinstance(latest, dict) or latest.get("done"):
@@ -2247,7 +2277,7 @@ class ThinkingManager:
                     key, latest, ui_lang, current_ts
                 )
                 if approval_info is not None:
-                    timeout_text = self.render_sequence(
+                    rendered = self.render_sequence(
                         phases,
                         ui_lang,
                         verbosity=verbosity,
@@ -2256,7 +2286,7 @@ class ThinkingManager:
                         approval_info=approval_info,
                     )
                 else:
-                    timeout_text = self.render_sequence(
+                    rendered = self.render_sequence(
                         phases,
                         ui_lang,
                         verbosity=verbosity,
@@ -2264,51 +2294,60 @@ class ThinkingManager:
                         outcome="failed",
                         reason=t("status.reason.timeout", ui_lang),
                     )
-                self.transport.call(
-                    "editMessageText",
-                    {
-                        "chat_id": chat_id,
-                        "message_id": bubble_id,
-                        "text": timeout_text,
-                        "parse_mode": "HTML",
-                        "reply_markup": build_keyboard([]),
-                    },
-                    no_log=True,
+                action = "timeout_edit"
+            else:
+                last_edit = float(latest.get("last_edit", 0))
+                if current_ts - last_edit < self.config.timing.thinking_edit_interval_s:
+                    return
+                phases, stage, approval_info, has_specific, changed = self._sync_phases_for_tick(
+                    key, latest, ui_lang, current_ts
                 )
-                self._mark_key_done(key)
-                self._status_cache.pop((str(chat_id), key), None)
-                return
+                if changed:
+                    self._persist_phases(key, phases, has_specific)
+                    latest = {**latest, "phases": phases, "has_specific_phase": has_specific}
+                rendered = self.render_sequence(
+                    phases,
+                    ui_lang,
+                    verbosity=verbosity,
+                    elapsed_s=max(0.0, elapsed),
+                    approval_info=approval_info,
+                    busy_tip=bool(latest.get("busy_tip_shown", False)),
+                )
+                last_phase = str(latest.get("last_phase") or "")
+                if rendered == last_phase:
+                    return
+                sem_sig = self._semantic_signature(stage, phases, approval_info)
+                latest_snap = dict(latest)
+                action = "push_bubble"
 
-            last_edit = float(latest.get("last_edit", 0))
-            if current_ts - last_edit < self.config.timing.thinking_edit_interval_s:
-                return
+        # Phase 2: lock-free network I/O + Phase 3: guarded commit.
+        if action == "timeout_edit":
+            self.transport.call(
+                "editMessageText",
+                {
+                    "chat_id": chat_id,
+                    "message_id": bubble_id,
+                    "text": rendered,
+                    "parse_mode": "HTML",
+                    "reply_markup": build_keyboard([]),
+                },
+                no_log=True,
+            )
+            self._mark_key_done(key)
+            self._status_cache.pop((str(chat_id), key), None)
+            return
 
-            phases, stage, approval_info, has_specific, changed = self._sync_phases_for_tick(
-                key, latest, ui_lang, current_ts
+        if action == "push_bubble":
+            self._push_bubble_update(
+                key, latest_snap, rendered, current_ts, stage, semantic_sig=sem_sig
             )
-            if changed:
-                self._persist_phases(key, phases, has_specific)
-                latest = {**latest, "phases": phases, "has_specific_phase": has_specific}
-            rendered = self.render_sequence(
-                phases,
-                ui_lang,
-                verbosity=verbosity,
-                elapsed_s=max(0.0, elapsed),
-                approval_info=approval_info,
-                busy_tip=bool(latest.get("busy_tip_shown", False)),
-            )
-            last_phase = str(latest.get("last_phase") or "")
-            if rendered == last_phase:
-                return
-            sem_sig = self._semantic_signature(stage, phases, approval_info)
-            self._push_bubble_update(key, latest, rendered, current_ts, stage, semantic_sig=sem_sig)
 
     def _persist_phases(
         self, target_key: str, phases: list[dict[str, Any]], has_specific: bool
     ) -> None:
         def _apply(cur: dict[str, Any]) -> dict[str, Any]:
             existing = cur.get(target_key)
-            if not isinstance(existing, dict):
+            if not isinstance(existing, dict) or existing.get("done"):
                 return cur
             return {
                 **cur,
@@ -2353,7 +2392,7 @@ class ThinkingManager:
         def _apply(cur: dict[str, Any]) -> dict[str, Any]:
             out = dict(cur)
             existing = out.get(target_key)
-            if isinstance(existing, dict):
+            if isinstance(existing, dict) and not existing.get("done"):
                 updated = {**existing, "last_edit": edit_ts, "last_phase": phase_label}
                 if semantic_sig is not None:
                     updated["last_semantic_sig"] = semantic_sig

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import queue
 import re
 import signal
 import socket
@@ -11,7 +12,7 @@ import sys
 import threading
 import time
 import traceback
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from typing import Any
 
@@ -42,7 +43,12 @@ from telegram_bridge.domain.updater import (
     UpdateService,
 )
 from telegram_bridge.entrypoints.gateway import TelegramGateway
-from telegram_bridge.errors import ErrorClass, classify_exception
+from telegram_bridge.errors import (
+    ErrorClass,
+    FutureSchemaError,
+    classify_exception,
+    compute_backoff_s,
+)
 from telegram_bridge.logging_utils import (
     PollSuppressionTracker,
     configure_logging,
@@ -117,7 +123,12 @@ class ListenerDaemon:
         self._poll_in_flight = False
         self._watchdog_last_probe_mono = float(self._mono())
         self._watchdog_strikes = 0
+        self._watchdog_lock = threading.Lock()
         self._stop_event = threading.Event()
+        self._dispatch_queue: queue.Queue[list[dict[str, Any]] | None] = queue.Queue()
+        self._dispatch_thread: threading.Thread | None = None
+        self._watchdog_thread: threading.Thread | None = None
+        self._poll_cursor = 0
         self._last_rotate_ts = 0.0
         self._last_typing_by_chat: dict[str, float] = {}
         self._poll_tracker = PollSuppressionTracker()
@@ -185,7 +196,12 @@ class ListenerDaemon:
             self.approvals,
             self.language,
         )
-        self.albums = AlbumCollector(config.timing.album_buffer_s, store=self.store)
+        self.albums = AlbumCollector(
+            config.timing.album_buffer_s,
+            store=self.store,
+            max_items=config.limits.album_max_items,
+            max_wait_s=config.timing.album_max_wait_s,
+        )
         self.router = UpdateRouter(
             config,
             self.store,
@@ -341,19 +357,21 @@ class ListenerDaemon:
         return False
 
     def _check_poll_watchdog(self, now_utc: float) -> None:
-        now_mono = float(self._mono())
-        if (
-            now_mono - self._watchdog_last_probe_mono
-        ) < self.config.timing.watchdog_probe_interval_s:
-            return
-        self._watchdog_last_probe_mono = now_mono
-        stalled_s = now_mono - self._poll_loop_mono
-        if stalled_s <= self.config.timing.poll_wedge_threshold_s:
-            self._watchdog_strikes = 0
-            return
-        self._watchdog_strikes += 1
-        if self._watchdog_strikes < self.config.timing.watchdog_max_strikes:
-            return
+        with self._watchdog_lock:
+            now_mono = float(self._mono())
+            if (
+                now_mono - self._watchdog_last_probe_mono
+            ) < self.config.timing.watchdog_probe_interval_s:
+                return
+            self._watchdog_last_probe_mono = now_mono
+            stalled_s = now_mono - self._poll_loop_mono
+            if stalled_s <= self.config.timing.poll_wedge_threshold_s:
+                self._watchdog_strikes = 0
+                return
+            self._watchdog_strikes += 1
+            if self._watchdog_strikes < self.config.timing.watchdog_max_strikes:
+                return
+            strikes = self._watchdog_strikes
 
         stack_parts: list[str] = []
         frames = sys._current_frames()
@@ -373,21 +391,47 @@ class ListenerDaemon:
             logging.ERROR,
             "poll_loop_wedged",
             stalled_s=round(stalled_s, 1),
-            strikes=self._watchdog_strikes,
+            strikes=strikes,
             stacks=scrubbed_stacks,
         )
         self.request_stop()
         self._exit_fn(75)
 
-    def health_tick(self, now: float | None = None) -> None:
-        """Run one maintenance cycle: watchdog, approvals, modes, reminders, typing, rotation."""
+    def watchdog_tick(self, now: float | None = None) -> None:
+        """Pure local liveness tick (zero API calls, zero rotation, zero heavy I/O)."""
         current_ts = now if now is not None else time.time()
         hb_age = self.store.file_age(self.store.paths.loop_heartbeat, current_ts)
         if hb_age is not None and hb_age < self.config.timing.loop_hb_stale_s:
             sd_notify("WATCHDOG=1")
             self.store.touch_heartbeat(self.store.paths.listener_heartbeat, current_ts)
-
         self._check_poll_watchdog(current_ts)
+
+    def _watchdog_loop(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                self.watchdog_tick()
+            except Exception as exc:
+                err_class = classify_exception(exc).value
+                self.set_last_error(f"watchdog: {exc}", error_class=err_class)
+                log_event(
+                    _LOGGER,
+                    logging.ERROR,
+                    "watchdog_tick_error",
+                    error_class=err_class,
+                    error=str(exc),
+                    exc_info=True,
+                )
+            self._stop_event.wait(self.config.timing.watchdog_notify_interval_s)
+
+    def health_tick(self, now: float | None = None) -> None:
+        """Run one maintenance cycle with short bounded timeouts on non-critical API calls."""
+        current_ts = now if now is not None else time.time()
+        if self._watchdog_thread is None or not self._watchdog_thread.is_alive():
+            self.watchdog_tick(current_ts)
+        else:
+            self._check_poll_watchdog(current_ts)
+
+        api_timeout = self.config.timing.health_api_timeout_s
 
         # Auto-expire approval cards cleanly (strip buttons and refresh active task bubbles).
         expired_approvals = self.approvals.expire_and_list(current_ts)
@@ -406,6 +450,7 @@ class ListenerDaemon:
                             "parse_mode": "HTML",
                             "reply_markup": build_keyboard([]),
                         },
+                        timeout=api_timeout,
                         no_log=True,
                     )
                 self.thinking.refresh_task_status(cid, rec.get("reply_to"), now=current_ts)
@@ -413,20 +458,28 @@ class ListenerDaemon:
 
         self.thinking.expire_worker_approvals(current_ts)
         self.commands.expire_mode_prompts(current_ts)
-        self.reminders.tick(current_ts, self.commands.send_local)
+
+        def _send_reminder_bounded(cid: int | str, text: str, **kw: Any) -> Any:
+            return self.commands.send_local(cid, text, timeout=api_timeout, **kw)
+
+        self.reminders.tick(current_ts, _send_reminder_bounded)
 
         # Sync global bot short description ONLY on verified Muse presence transitions.
-        self.presence.sync_short_description(self.transport, now=current_ts)
+        self.presence.sync_short_description(self.transport, now=current_ts, timeout=api_timeout)
 
         # Detect stale scheduled wake probe while heartbeat is on (single alert + re-provision).
         if self.heartbeat.check_probe_health(current_ts):
             self.commands.send_local(
                 self.config.owner_id,
                 t("hb.probe.stale_alert", self.language.resolve()),
+                timeout=api_timeout,
             )
 
+        # Compute presence snapshot once per tick.
+        presence_snap = self.presence.snapshot(current_ts)
+
         # Opt-in auto-update check on verified wake (off by default, interval-gated, quiet errors).
-        if self.presence.snapshot(current_ts).muse_verified_online:
+        if presence_snap.muse_verified_online:
             self._maybe_auto_update(current_ts)
 
         if current_ts - self._last_rotate_ts > self.config.timing.rotate_interval_s:
@@ -437,7 +490,8 @@ class ListenerDaemon:
         # Show typing indicator per active processing chat (stop when done, waiting on approval,
         # or sitting asleep in the queue past wake grace).
         pending = self.store.read_pending()
-        thinking_snap = self.store.read_dict(self.store.paths.thinking)
+        thinking_snap = self.store.read_dict(self.store.paths.thinking) if pending else {}
+        inbox_keys = self.store.inbox_key_set() if pending else set()
         for key, start_ts in pending.items():
             if (current_ts - start_ts) >= self.config.timing.pending_fresh_s:
                 continue
@@ -454,8 +508,8 @@ class ListenerDaemon:
                 continue
             th_rec = thinking_snap.get(key) if isinstance(thinking_snap.get(key), dict) else {}
             if (
-                self.store.is_task_in_inbox(chat_target, src)
-                and not self.presence.snapshot(current_ts).muse_verified_online
+                key in inbox_keys
+                and not presence_snap.muse_verified_online
                 and (current_ts - start_ts) >= self.config.timing.wake_grace_s
             ):
                 continue
@@ -467,7 +521,7 @@ class ListenerDaemon:
             raw_tid = th_rec.get("thread_id") if isinstance(th_rec, dict) else None
             if isinstance(raw_tid, int) and raw_tid > 0:
                 typing_payload["message_thread_id"] = raw_tid
-            self.transport.call("sendChatAction", typing_payload, no_log=True)
+            self.transport.call("sendChatAction", typing_payload, timeout=api_timeout, no_log=True)
 
     def _health_loop(self) -> None:
         while not self._stop_event.is_set():
@@ -503,6 +557,300 @@ class ListenerDaemon:
                 )
             self._stop_event.wait(self.config.timing.thinking_tick_s)
 
+    def start_dispatch_worker(self) -> threading.Thread:
+        """Start the single ordered background dispatch worker thread."""
+        if self._dispatch_thread is not None and self._dispatch_thread.is_alive():
+            return self._dispatch_thread
+        thread = threading.Thread(target=self._dispatch_loop, name="tg-dispatch", daemon=True)
+        self._dispatch_thread = thread
+        thread.start()
+        return thread
+
+    def stop_dispatch_worker(self, timeout: float = 5.0) -> None:
+        """Stop the background dispatch worker gracefully after draining queued batches."""
+        thread = self._dispatch_thread
+        if thread is None or not thread.is_alive():
+            return
+        self._dispatch_queue.put(None)
+        thread.join(timeout=timeout)
+
+    def _dispatch_loop(self) -> None:
+        while True:
+            batch = self._dispatch_queue.get()
+            if batch is None:
+                return
+            pending_batch = batch
+            attempt = 0
+            while not self._stop_event.is_set():
+                try:
+                    _notice, _delay, retry_updates = self._process_updates(pending_batch)
+                except FutureSchemaError as exc:
+                    self.set_last_error(
+                        f"dispatch: {exc}", error_class=classify_exception(exc).value
+                    )
+                    log_event(
+                        _LOGGER,
+                        logging.ERROR,
+                        "dispatch_error",
+                        error_class=ErrorClass.STATE_CORRUPTION.value,
+                        error=str(exc),
+                        exc_info=True,
+                    )
+                    self.request_stop()
+                    raise
+                except Exception as exc:
+                    err_class = classify_exception(exc).value
+                    self.set_last_error(f"dispatch: {exc}", error_class=err_class)
+                    log_event(
+                        _LOGGER,
+                        logging.ERROR,
+                        "dispatch_error",
+                        error_class=err_class,
+                        error=str(exc),
+                        exc_info=True,
+                    )
+                    break
+                if not retry_updates:
+                    break
+                pending_batch = retry_updates
+                delay = compute_backoff_s(
+                    attempt,
+                    self.config.timing.backoff_initial_s,
+                    self.config.timing.backoff_max_s,
+                )
+                attempt += 1
+                self._stop_event.wait(delay)
+
+    @staticmethod
+    def _ensure_item_idempotency(items: list[InboxItem], valid_uid: int) -> None:
+        total = len(items)
+        for idx, item in enumerate(items):
+            item.setdefault("update_id", valid_uid)
+            if "idempotency_key" not in item:
+                item["idempotency_key"] = (
+                    f"upd:{valid_uid}" if total == 1 else f"upd:{valid_uid}:{idx}"
+                )
+
+    def _process_updates(
+        self,
+        updates: list[dict[str, Any]],
+        *,
+        current_offset: int | None = None,
+    ) -> tuple[bool, float | None, list[dict[str, Any]]]:
+        """Process a batch of Telegram updates with dispatch journal and two-phase album commit."""
+        eff_offset = self.store.read_offset() if current_offset is None else current_offset
+        next_notice_due = False
+
+        items: list[InboxItem] = []
+        queued_uids: list[int] = []
+        local_done_uids: list[int] = []
+        deduped_uids: list[int] = []
+        dead_lettered_uids: list[int] = []
+        pending_dead_letter_alerts: list[tuple[int, int]] = []
+        retry_updates: list[dict[str, Any]] = []
+        contiguous_ok_uid: int | None = None
+        hit_failure = False
+        attempts_snapshot = self.store.read_dispatch_attempts() if updates else {}
+        max_attempts = resolve_max_dispatch_attempts(self.store.get_settings()) if updates else 0
+
+        for upd in updates:
+            if not isinstance(upd, dict):
+                continue
+            raw_uid = upd.get("update_id")
+            valid_uid: int | None = (
+                raw_uid if isinstance(raw_uid, int) and not isinstance(raw_uid, bool) else None
+            )
+            if valid_uid is not None and eff_offset > 0 and valid_uid < eff_offset:
+                deduped_uids.append(valid_uid)
+                continue
+            if valid_uid is not None and self.store.is_update_dead_lettered(valid_uid):
+                log_event(_LOGGER, logging.INFO, "update_deduplicated", update_id=valid_uid)
+                deduped_uids.append(valid_uid)
+                if not hit_failure:
+                    contiguous_ok_uid = (
+                        valid_uid
+                        if contiguous_ok_uid is None
+                        else max(contiguous_ok_uid, valid_uid)
+                    )
+                continue
+            if valid_uid is not None and self.store.is_update_processed(valid_uid):
+                log_event(_LOGGER, logging.INFO, "update_deduplicated", update_id=valid_uid)
+                deduped_uids.append(valid_uid)
+                if not hit_failure:
+                    contiguous_ok_uid = (
+                        valid_uid
+                        if contiguous_ok_uid is None
+                        else max(contiguous_ok_uid, valid_uid)
+                    )
+                continue
+
+            journal_items = (
+                self.store.get_dispatch_journal_entry(valid_uid) if valid_uid is not None else None
+            )
+            if journal_items is not None:
+                dispatched: list[InboxItem] = [
+                    dict(entry)  # type: ignore[misc]
+                    for entry in journal_items
+                ]
+            else:
+                try:
+                    dispatched = self.router.dispatch(upd)
+                except Exception as exc:
+                    err_class = classify_exception(exc).value
+                    self.set_last_error(f"dispatch: {exc}", error_class=err_class)
+                    is_owner_update = False
+                    with suppress(Exception):
+                        sid, _kind, _cid = self.firewall.extract_sender(upd)
+                        is_owner_update = self.firewall.is_owner(sid)
+                    if valid_uid is not None and is_owner_update:
+                        attempt_count = self.store.record_dispatch_failure(valid_uid, err_class)
+                        log_event(
+                            _LOGGER,
+                            logging.ERROR,
+                            "dispatch_error",
+                            update_id=valid_uid,
+                            attempts=attempt_count,
+                            error_class=err_class,
+                            error=str(exc),
+                            exc_info=True,
+                        )
+                        if attempt_count >= max_attempts:
+                            newly_dead = self.store.record_dead_letter(
+                                valid_uid,
+                                upd,
+                                attempts=attempt_count,
+                                error_class=err_class,
+                                error=str(exc),
+                            )
+                            self.store.clear_dispatch_attempts(valid_uid)
+                            dead_lettered_uids.append(valid_uid)
+                            log_event(
+                                _LOGGER,
+                                logging.ERROR,
+                                "update_dead_lettered",
+                                update_id=valid_uid,
+                                attempts=attempt_count,
+                                error_class=err_class,
+                                newly=newly_dead,
+                            )
+                            if newly_dead:
+                                pending_dead_letter_alerts.append((valid_uid, attempt_count))
+                            if not hit_failure:
+                                contiguous_ok_uid = (
+                                    valid_uid
+                                    if contiguous_ok_uid is None
+                                    else max(contiguous_ok_uid, valid_uid)
+                                )
+                            continue
+                    else:
+                        log_event(
+                            _LOGGER,
+                            logging.ERROR,
+                            "dispatch_error",
+                            update_id=raw_uid,
+                            error_class=err_class,
+                            error=str(exc),
+                            exc_info=True,
+                        )
+                    hit_failure = True
+                    retry_updates.append(upd)
+                    continue
+
+            if not dispatched:
+                # Pure local update (command/callback/reaction/async-voice-queued): mark processed
+                # immediately so a later failure in the batch never re-executes side effects.
+                if valid_uid is not None:
+                    self.store.mark_update_processed(valid_uid)
+                    if str(valid_uid) in attempts_snapshot:
+                        self.store.clear_dispatch_attempts(valid_uid)
+                    self.store.remove_pending_updates([valid_uid])
+                    local_done_uids.append(valid_uid)
+                    if not hit_failure:
+                        contiguous_ok_uid = (
+                            valid_uid
+                            if contiguous_ok_uid is None
+                            else max(contiguous_ok_uid, valid_uid)
+                        )
+                continue
+
+            if valid_uid is not None:
+                self._ensure_item_idempotency(dispatched, valid_uid)
+                if journal_items is None:
+                    self.store.record_dispatch_journal(valid_uid, dispatched)
+                queued_uids.append(valid_uid)
+                if not hit_failure:
+                    contiguous_ok_uid = (
+                        valid_uid
+                        if contiguous_ok_uid is None
+                        else max(contiguous_ok_uid, valid_uid)
+                    )
+            items.extend(dispatched)
+
+        try:
+            collected, flushed_gids = self.albums.collect_pending(items, time.time())
+            self.router.queue_items(collected)
+            self.albums.commit_groups(flushed_gids)
+        except Exception as exc:
+            err_class = classify_exception(exc).value
+            self.set_last_error(f"queue: {exc}", error_class=err_class)
+            log_event(
+                _LOGGER,
+                logging.ERROR,
+                "dispatch_error",
+                error_class=err_class,
+                error=str(exc),
+                exc_info=True,
+            )
+            queued_set = set(queued_uids)
+            queue_retry = [
+                u for u in updates if isinstance(u, dict) and u.get("update_id") in queued_set
+            ]
+            return next_notice_due, None, queue_retry + retry_updates
+
+        for uid in queued_uids:
+            self.store.mark_update_processed(uid)
+            if str(uid) in attempts_snapshot:
+                self.store.clear_dispatch_attempts(uid)
+        self.store.clear_dispatch_journal(queued_uids)
+        for uid in dead_lettered_uids:
+            self.store.mark_update_processed(uid)
+
+        finished_spool = queued_uids + local_done_uids + dead_lettered_uids + deduped_uids
+        if finished_spool:
+            self.store.remove_pending_updates(finished_spool)
+
+        if contiguous_ok_uid is not None:
+            self.store.write_offset(contiguous_ok_uid + 1)
+
+        if pending_dead_letter_alerts:
+            ui_lang = self.language.resolve()
+            dl_path = bidi_ltr(str(self.store.paths.dead_letter.name))
+            for dl_uid, dl_attempts in pending_dead_letter_alerts:
+                try:
+                    self.commands.send_local(
+                        self.config.owner_id,
+                        t(
+                            "dead_letter.alert",
+                            ui_lang,
+                            update_id=bidi_ltr(str(dl_uid)),
+                            attempts=bidi_ltr(str(dl_attempts)),
+                            path=dl_path,
+                            cmd=bidi_ltr(f"bin/tg.py dead-letter-replay --update-id {dl_uid}"),
+                        ),
+                    )
+                except Exception as exc:
+                    log_event(
+                        _LOGGER,
+                        logging.WARNING,
+                        "api_error",
+                        method="dead_letter_alert",
+                        update_id=dl_uid,
+                        error_class=classify_exception(exc).value,
+                        error=str(exc),
+                    )
+
+        return next_notice_due, None if hit_failure else 0.0, retry_updates
+
     def poll_once(self, *, notice_due: bool = False) -> tuple[bool, float | None]:
         """Execute a single getUpdates cycle. Returns `(new_notice_due, suggested_error_sleep)`."""
         _ = notice_due
@@ -514,7 +862,18 @@ class ListenerDaemon:
             if self.albums.has_pending
             else self.config.timing.poll_timeout_s
         )
-        current_offset = self.store.read_offset()
+        async_dispatch = (
+            (not self.config.sync_bg)
+            and self._dispatch_thread is not None
+            and self._dispatch_thread.is_alive()
+        )
+        persisted_offset = self.store.read_offset()
+        if async_dispatch:
+            self._poll_cursor = max(self._poll_cursor, persisted_offset)
+            current_offset = self._poll_cursor
+        else:
+            current_offset = persisted_offset
+
         try:
             resp = self.transport.call(
                 "getUpdates",
@@ -553,7 +912,8 @@ class ListenerDaemon:
             return False, None
 
         self._consecutive_poll_timeouts = 0
-        self._watchdog_strikes = 0
+        with self._watchdog_lock:
+            self._watchdog_strikes = 0
         if self._last_error_class in (
             ErrorClass.NETWORK_TIMEOUT.value,
             ErrorClass.TELEGRAM_5XX.value,
@@ -569,168 +929,27 @@ class ListenerDaemon:
             if suppressed is not None:
                 log_event(_LOGGER, logging.DEBUG, "poll_suppressed", empty_polls=suppressed)
 
-        next_notice_due = False
+        if async_dispatch:
+            if updates:
+                # Durable spool BEFORE advancing in-memory cursor so Telegram ack never loses data.
+                self.store.spool_pending_updates(updates)
+                max_uid: int | None = None
+                for upd in updates:
+                    if isinstance(upd, Mapping):
+                        raw_uid = upd.get("update_id")
+                        if isinstance(raw_uid, int) and not isinstance(raw_uid, bool):
+                            max_uid = raw_uid if max_uid is None else max(max_uid, raw_uid)
+                if max_uid is not None:
+                    self._poll_cursor = max(self._poll_cursor, max_uid + 1)
+                self._dispatch_queue.put(updates)
+            elif self.albums.has_pending:
+                self._dispatch_queue.put([])
+            return False, 0.0
 
-        items: list[InboxItem] = []
-        succeeded_uids: list[int] = []
-        dead_lettered_uids: list[int] = []
-        pending_dead_letter_alerts: list[tuple[int, int]] = []
-        contiguous_ok_uid: int | None = None
-        hit_failure = False
-        attempts_snapshot = self.store.read_dispatch_attempts() if updates else {}
-        max_attempts = resolve_max_dispatch_attempts(self.store.get_settings()) if updates else 0
-        for upd in updates:
-            if not isinstance(upd, dict):
-                continue
-            raw_uid = upd.get("update_id")
-            valid_uid: int | None = (
-                raw_uid if isinstance(raw_uid, int) and not isinstance(raw_uid, bool) else None
-            )
-            if valid_uid is not None and current_offset > 0 and valid_uid < current_offset:
-                continue
-            if valid_uid is not None and self.store.is_update_dead_lettered(valid_uid):
-                log_event(_LOGGER, logging.INFO, "update_deduplicated", update_id=valid_uid)
-                if not hit_failure:
-                    contiguous_ok_uid = (
-                        valid_uid
-                        if contiguous_ok_uid is None
-                        else max(contiguous_ok_uid, valid_uid)
-                    )
-                continue
-            if valid_uid is not None and self.store.is_update_processed(valid_uid):
-                log_event(_LOGGER, logging.INFO, "update_deduplicated", update_id=valid_uid)
-                if not hit_failure:
-                    contiguous_ok_uid = (
-                        valid_uid
-                        if contiguous_ok_uid is None
-                        else max(contiguous_ok_uid, valid_uid)
-                    )
-                continue
-            try:
-                dispatched = self.router.dispatch(upd)
-            except Exception as exc:
-                err_class = classify_exception(exc).value
-                self.set_last_error(f"dispatch: {exc}", error_class=err_class)
-                is_owner_update = False
-                with suppress(Exception):
-                    sid, _kind, _cid = self.firewall.extract_sender(upd)
-                    is_owner_update = self.firewall.is_owner(sid)
-                if valid_uid is not None and is_owner_update:
-                    attempt_count = self.store.record_dispatch_failure(valid_uid, err_class)
-                    log_event(
-                        _LOGGER,
-                        logging.ERROR,
-                        "dispatch_error",
-                        update_id=valid_uid,
-                        attempts=attempt_count,
-                        error_class=err_class,
-                        error=str(exc),
-                        exc_info=True,
-                    )
-                    if attempt_count >= max_attempts:
-                        newly_dead = self.store.record_dead_letter(
-                            valid_uid,
-                            upd,
-                            attempts=attempt_count,
-                            error_class=err_class,
-                            error=str(exc),
-                        )
-                        self.store.clear_dispatch_attempts(valid_uid)
-                        dead_lettered_uids.append(valid_uid)
-                        log_event(
-                            _LOGGER,
-                            logging.ERROR,
-                            "update_dead_lettered",
-                            update_id=valid_uid,
-                            attempts=attempt_count,
-                            error_class=err_class,
-                            newly=newly_dead,
-                        )
-                        if newly_dead:
-                            pending_dead_letter_alerts.append((valid_uid, attempt_count))
-                        if not hit_failure:
-                            contiguous_ok_uid = (
-                                valid_uid
-                                if contiguous_ok_uid is None
-                                else max(contiguous_ok_uid, valid_uid)
-                            )
-                        continue
-                else:
-                    log_event(
-                        _LOGGER,
-                        logging.ERROR,
-                        "dispatch_error",
-                        update_id=raw_uid,
-                        error_class=err_class,
-                        error=str(exc),
-                        exc_info=True,
-                    )
-                hit_failure = True
-                continue
-            items.extend(dispatched)
-            if valid_uid is not None:
-                succeeded_uids.append(valid_uid)
-                if not hit_failure:
-                    contiguous_ok_uid = (
-                        valid_uid
-                        if contiguous_ok_uid is None
-                        else max(contiguous_ok_uid, valid_uid)
-                    )
-
-        try:
-            collected = self.albums.collect(items, time.time())
-            self.router.queue_items(collected)
-        except Exception as exc:
-            err_class = classify_exception(exc).value
-            self.set_last_error(f"queue: {exc}", error_class=err_class)
-            log_event(
-                _LOGGER,
-                logging.ERROR,
-                "dispatch_error",
-                error_class=err_class,
-                error=str(exc),
-                exc_info=True,
-            )
-            return next_notice_due, None
-
-        for uid in succeeded_uids:
-            self.store.mark_update_processed(uid)
-            if str(uid) in attempts_snapshot:
-                self.store.clear_dispatch_attempts(uid)
-        for uid in dead_lettered_uids:
-            self.store.mark_update_processed(uid)
-
-        if contiguous_ok_uid is not None:
-            self.store.write_offset(contiguous_ok_uid + 1)
-
-        if pending_dead_letter_alerts:
-            ui_lang = self.language.resolve()
-            dl_path = bidi_ltr(str(self.store.paths.dead_letter.name))
-            for dl_uid, dl_attempts in pending_dead_letter_alerts:
-                try:
-                    self.commands.send_local(
-                        self.config.owner_id,
-                        t(
-                            "dead_letter.alert",
-                            ui_lang,
-                            update_id=bidi_ltr(str(dl_uid)),
-                            attempts=bidi_ltr(str(dl_attempts)),
-                            path=dl_path,
-                            cmd=bidi_ltr(f"bin/tg.py dead-letter-replay --update-id {dl_uid}"),
-                        ),
-                    )
-                except Exception as exc:
-                    log_event(
-                        _LOGGER,
-                        logging.WARNING,
-                        "api_error",
-                        method="dead_letter_alert",
-                        update_id=dl_uid,
-                        error_class=classify_exception(exc).value,
-                        error=str(exc),
-                    )
-
-        return next_notice_due, None if hit_failure else 0.0
+        next_notice_due, err_delay, _retry = self._process_updates(
+            updates, current_offset=current_offset
+        )
+        return next_notice_due, err_delay
 
     def replay_dead_letter(self, update_id: int) -> dict[str, Any]:
         """Safely replay one dead-lettered update through the standard dispatch pipeline."""
@@ -761,6 +980,7 @@ class ListenerDaemon:
 
         try:
             dispatched = self.router.dispatch(saved_update)
+            self._ensure_item_idempotency(dispatched, update_id)
             collected: list[InboxItem] = []
             for item in dispatched:
                 gid = item.get("media_group_id")
@@ -846,6 +1066,9 @@ class ListenerDaemon:
             backup_count=self.config.limits.log_backup_count,
         )
         self.store.cleanup_stale_state_files(startup=True)
+        self.store.reclaim_stale_dead_letter_claims()
+        self.router.recover_pending_voices()
+        recovered_updates = self.store.load_pending_updates()
         self.thinking.reconcile_on_startup()
         notice_due = self.wake_check()
         self.store.touch_heartbeat(self.store.paths.loop_heartbeat)
@@ -857,32 +1080,97 @@ class ListenerDaemon:
             with suppress(ValueError, OSError):
                 signal.signal(sig, _handle_sig)
 
+        self._watchdog_thread = threading.Thread(
+            target=self._watchdog_loop, name="tg-watchdog", daemon=True
+        )
+        self._watchdog_thread.start()
         threading.Thread(target=self._health_loop, name="tg-health", daemon=True).start()
         threading.Thread(target=self._thinker_loop, name="tg-thinker", daemon=True).start()
+        if not self.config.sync_bg:
+            self.start_dispatch_worker()
+
+        if recovered_updates:
+            max_rec_uid = max(
+                (
+                    int(u["update_id"])
+                    for u in recovered_updates
+                    if isinstance(u.get("update_id"), int)
+                    and not isinstance(u.get("update_id"), bool)
+                ),
+                default=0,
+            )
+            self._poll_cursor = max(
+                self.store.read_offset(), max_rec_uid + 1 if max_rec_uid > 0 else 0
+            )
+            if not self.config.sync_bg:
+                self._dispatch_queue.put(recovered_updates)
+            else:
+                self._process_updates(recovered_updates)
+
         sd_notify("READY=1")
         self.transport.call("deleteWebhook", {"drop_pending_updates": False}, no_log=True)
         self.sync_profile_on_startup()
 
-        backoff = self.config.timing.backoff_initial_s
+        err_attempt = 0
         try:
             while not self._stop_event.is_set():
-                notice_due, err_delay = self.poll_once(notice_due=notice_due)
+                try:
+                    notice_due, err_delay = self.poll_once(notice_due=notice_due)
+                except FutureSchemaError:
+                    raise
+                except Exception as exc:
+                    err_cls = classify_exception(exc)
+                    self.set_last_error(f"poll_loop: {exc}", error_class=err_cls.value)
+                    log_event(
+                        _LOGGER,
+                        logging.ERROR,
+                        "poll_loop_error",
+                        error_class=err_cls.value,
+                        attempt=err_attempt,
+                        error=str(exc),
+                        exc_info=True,
+                    )
+                    if err_cls == ErrorClass.AUTH:
+                        delay = self.config.timing.auth_error_sleep_s
+                    elif err_cls == ErrorClass.CONFLICT:
+                        delay = self.config.timing.conflict_error_sleep_s
+                    else:
+                        delay = compute_backoff_s(
+                            err_attempt,
+                            self.config.timing.backoff_initial_s,
+                            self.config.timing.backoff_max_s,
+                        )
+                    err_attempt += 1
+                    self._sleep(delay)
+                    continue
+
                 if err_delay == 0.0:
-                    backoff = self.config.timing.backoff_initial_s
+                    err_attempt = 0
                 elif err_delay is not None:
+                    err_attempt += 1
                     self._sleep(err_delay)
-                    backoff = min(backoff * 2, self.config.timing.backoff_max_s)
                 else:
-                    self._sleep(backoff)
-                    backoff = min(backoff * 2, self.config.timing.backoff_max_s)
+                    delay = compute_backoff_s(
+                        err_attempt,
+                        self.config.timing.backoff_initial_s,
+                        self.config.timing.backoff_max_s,
+                    )
+                    err_attempt += 1
+                    self._sleep(delay)
         finally:
-            # Flush any buffered album items and metrics on graceful shutdown so nothing is lost.
-            flushed = self.albums.flush_all()
-            if flushed:
-                self.router.queue_items(flushed)
+            self.request_stop()
+            self.stop_dispatch_worker(timeout=5.0)
+            self.router.stop_voice_worker(timeout=5.0)
+            # Flush any buffered album items and metrics on graceful shutdown without losing data.
+            with suppress(Exception):
+                self.albums.flush_all(queue_fn=self.router.queue_items)
             self.metrics.flush()
             with suppress(Exception):
-                self.presence.sync_short_description(self.transport, force_offline=True)
+                self.presence.sync_short_description(
+                    self.transport,
+                    force_offline=True,
+                    timeout=self.config.timing.health_api_timeout_s,
+                )
 
 
 def run_daemon(config: BridgeConfig | None = None) -> None:
