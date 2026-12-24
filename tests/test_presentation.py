@@ -210,6 +210,7 @@ def test_mobile_readable_keyboard_layouts(
     # send_text actions wrap to 2 per row; each suggestion gets its own row with shortened label.
     long_q1 = "How does the dead-letter replay handle duplicate concurrent invocations safely?"
     long_q2 = "Can you explain the private topic fallback behavior on rate limits?"
+    bridge_env.store.update_settings({"suggest": True})
     bridge_env.transport.clear()
     bridge_env.gateway.send_text(
         owner,
@@ -227,7 +228,7 @@ def test_mobile_readable_keyboard_layouts(
     assert len(sug_rows) == 2
     assert all(len(r) == 1 for r in sug_rows)
     for row in sug_rows:
-        assert len(row[0]["text"]) <= 32
+        assert len(row[0]["text"]) <= 48
         assert row[0]["text"].endswith("…")
     stored = bridge_env.store.read_dict(bridge_env.store.paths.suggestions)
     stored_qs = {v["q"] for v in stored.values()}

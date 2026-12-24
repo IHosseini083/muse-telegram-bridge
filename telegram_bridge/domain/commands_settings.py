@@ -30,7 +30,9 @@ from telegram_bridge.presentation.i18n import (
 from telegram_bridge.presentation.keyboards import (
     build_language_buttons,
     build_settings_buttons,
+    build_timezone_buttons,
     build_verbosity_buttons,
+    build_voice_buttons,
     render_settings_text,
 )
 from telegram_bridge.state.store import StateStore
@@ -211,13 +213,12 @@ class SettingsCommands:
             self.ctx.send_local(
                 chat_id,
                 t(
-                    "tz.current",
+                    "tz.picker_title",
                     lang,
                     tz=bidi_ltr(html.escape(cur_tz)),
                     local_time=bidi_ltr(format_local_time(now, zone, "%Y-%m-%d %H:%M")),
-                )
-                + "\n\n"
-                + t("tz.usage", lang),
+                ),
+                buttons=build_timezone_buttons(cur_tz, lang),
             )
             return []
         try:
@@ -280,7 +281,11 @@ class SettingsCommands:
         )
         if arg in ("off", "lock"):
             self.ctx.store.update_settings({"voice_lock": True})
-            self.ctx.send_local(chat_id, t("voice.locked_set", lang))
+            self.ctx.send_local(
+                chat_id,
+                t("voice.locked_set", lang),
+                buttons=build_voice_buttons(True, lang),
+            )
             return []
         if arg in ("on", "unlock"):
             if not ready:
@@ -291,7 +296,11 @@ class SettingsCommands:
                 )
                 return []
             self.ctx.store.update_settings({"voice_lock": False})
-            self.ctx.send_local(chat_id, t("voice.unlocked", lang))
+            self.ctx.send_local(
+                chat_id,
+                t("voice.unlocked", lang),
+                buttons=build_voice_buttons(False, lang),
+            )
             return []
         if arg and arg != "status":
             self.ctx.send_local(chat_id, t("voice.usage", lang))
@@ -306,5 +315,6 @@ class SettingsCommands:
                 state=t(state_key, lang),
                 ready=t(ready_key, lang, reason=bidi_ltr(html.escape(reason))),
             ),
+            buttons=build_voice_buttons(locked, lang),
         )
         return []

@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import html
+import time
 from collections.abc import Mapping
 from typing import Any
 
 from telegram_bridge.domain.commands_registry import CommandContext, CommandRegistry, format_clock
-from telegram_bridge.domain.reminders import parse_when
+from telegram_bridge.domain.reminders import format_reminder_when, parse_when
 from telegram_bridge.errors import ValidationError
 from telegram_bridge.models import InboxItem
 from telegram_bridge.presentation.i18n import bidi_ltr, t
@@ -28,16 +29,31 @@ class ReminderCommands:
         self, msg: Mapping[str, Any], chat_id: int | str, args: str, lang: str
     ) -> list[InboxItem]:
         settings = self.ctx.store.get_settings()
-        _, tz_name, tz_err = resolve_owner_timezone(settings, self.ctx.config.timezone)
+        zone, tz_name, tz_err = resolve_owner_timezone(settings, self.ctx.config.timezone)
         if tz_err is not None and tz_name == "UNSET":
             raise ValidationError(tz_err)
-        ts, rest = parse_when(args, tz=tz_name)
+        raw_args = args.strip()
+        if not raw_args:
+            self.ctx.send_local(chat_id, t("reminder.usage", lang))
+            return []
+        now_ts = time.time()
+        ts, rest = parse_when(raw_args, tz=tz_name, now_ts=now_ts)
         if ts is not None and rest:
             self.ctx.reminders.add(ts, rest, msg.get("message_id"), created_tz=tz_name)
-            when = bidi_ltr(format_clock(ts, settings, self.ctx.config.timezone, "%H:%M"))
-            self.ctx.send_local(chat_id, t("reminder.registered_at", lang, when=when))
+            when = format_reminder_when(ts, now_ts, zone, lang)
+            self.ctx.send_local(
+                chat_id,
+                t("reminder.registered_full", lang, when=when, text=html.escape(rest[:120])),
+            )
+        elif ts is not None:
+            when = format_reminder_when(ts, now_ts, zone, lang)
+            self.ctx.send_local(chat_id, t("reminder.missing_text", lang, when=when))
         else:
-            self.ctx.send_local(chat_id, t("reminder.usage", lang))
+            bad = " ".join(raw_args.split()[:3])[:40]
+            self.ctx.send_local(
+                chat_id,
+                t("reminder.parse_error", lang, bad=bidi_ltr(html.escape(bad))),
+            )
         return []
 
     def _cmd_list(

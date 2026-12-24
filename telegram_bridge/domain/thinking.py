@@ -304,11 +304,12 @@ class ThinkingManager:
         else:
             text = t("approval.notify.simple", ui_lang, site=site_disp)
 
+        notify_appr = bool(self.store.get_settings().get("notify_approvals", True))
         payload: dict[str, Any] = {
             "chat_id": chat_id,
             "text": text,
             "parse_mode": "HTML",
-            "disable_notification": False,
+            "disable_notification": not notify_appr,
         }
         if isinstance(thread_id, int) and thread_id > 0:
             payload["message_thread_id"] = thread_id
@@ -951,6 +952,7 @@ class ThinkingManager:
         thread_id: int | None = None,
         concurrent: bool = False,
         now: float | None = None,
+        context_note: str = "",
     ) -> int | None:
         """Initialize status tracking respecting verbosity tier and opt-in draft streaming."""
         if message_id is None:
@@ -962,10 +964,15 @@ class ThinkingManager:
         verbosity = normalize_status_verbosity(settings.get("status_verbosity", "normal"))
         busy_ack = bool(concurrent and settings.get("busy_ack", True))
         busy_tip = bool(busy_ack and self.store.mark_busy_tip_shown())
+        base_phase_text = t(
+            "status.phase.busy_queued" if busy_ack else "status.phase.queued", ui_lang
+        )
+        clean_note = context_note.strip()
+        full_phase_text = f"{base_phase_text} · {clean_note}" if clean_note else base_phase_text
 
         initial_phase: dict[str, Any] = {
             "kind": "queued",
-            "text": t("status.phase.busy_queued" if busy_ack else "status.phase.queued", ui_lang),
+            "text": full_phase_text,
             "tool": "",
             "progress": None,
             "ts": current_ts,
@@ -1014,6 +1021,7 @@ class ThinkingManager:
                         "busy_ack_shown": busy_ack,
                         "busy_tip_shown": busy_tip,
                         "lang": ui_lang,
+                        "context_note": clean_note,
                     },
                 },
             )
@@ -1063,6 +1071,7 @@ class ThinkingManager:
                             "busy_ack_shown": busy_ack,
                             "busy_tip_shown": busy_tip,
                             "lang": ui_lang,
+                            "context_note": clean_note,
                         },
                     },
                 )

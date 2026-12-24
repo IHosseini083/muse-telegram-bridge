@@ -6,12 +6,19 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from telegram_bridge.config import (
+    COMMON_TIMEZONES,
+    DEFAULT_ACTIONS,
     DEFAULT_EPHEMERAL,
+    DEFAULT_NOTIFY_ANSWERS,
+    DEFAULT_NOTIFY_APPROVALS,
+    DEFAULT_NOTIFY_REMINDERS,
     DEFAULT_QUIET_FROM,
     DEFAULT_QUIET_TO,
+    DEFAULT_REMINDER_QUIET_HOURS,
     DEFAULT_RICH,
     DEFAULT_STATUS_VERBOSITY,
     DEFAULT_STREAM,
+    DEFAULT_SUGGEST,
     DEFAULT_VOICE_LOCK,
     LENGTH_CHOICES,
     QUIET_HOUR_CHOICES,
@@ -265,6 +272,43 @@ def build_quiet_time_picker_buttons(
     return rows
 
 
+def build_timezone_buttons(
+    current_tz: str,
+    lang: str = DEFAULT_LOCALE,
+    *,
+    back_data: str | None = None,
+) -> ButtonRows:
+    """Build the common-city timezone picker marking the active timezone."""
+    cur = (current_tz or "").strip()
+    rows: ButtonRows = []
+    pair: list[dict[str, str]] = []
+    for iana, _fallback in COMMON_TIMEZONES:
+        slug = iana.lower().replace("/", "_")
+        label = t(f"tz.city.{slug}", lang)
+        mark = "✓ " if cur == iana else ""
+        pair.append({"text": f"{mark}{label}", "data": f"tz:{iana}"})
+        if len(pair) == 2:
+            rows.append(pair)  # type: ignore[arg-type]
+            pair = []
+    if pair:
+        rows.append(pair)  # type: ignore[arg-type]
+    if back_data:
+        rows.append([{"text": t("settings.btn.back", lang), "data": back_data}])
+    return rows
+
+
+def build_voice_buttons(
+    locked: bool,
+    lang: str = DEFAULT_LOCALE,
+) -> ButtonRows:
+    """Build inline lock/enable button for `/voice` status replies."""
+    if locked:
+        if is_voice_env_disabled():
+            return []
+        return [[{"text": t("voice.btn.enable", lang), "data": "voice:on", "style": "success"}]]
+    return [[{"text": t("voice.btn.disable", lang), "data": "voice:off", "style": "danger"}]]
+
+
 # Backward-compatible Persian defaults for callers importing constants directly.
 MENU_BUTTONS: ButtonRows = build_menu_buttons(DEFAULT_LOCALE)
 HELP_FA: str = render_help(DEFAULT_LOCALE)
@@ -478,6 +522,24 @@ def build_settings_buttons(
             ],
             [{"text": stream_btn_text, "data": "set:stream"}],
             [{"text": rich_btn_text, "data": "set:rich"}],
+            [
+                {
+                    "text": t(
+                        "settings.actions",
+                        ui_lang,
+                        on=_on(settings.get("actions", DEFAULT_ACTIONS)),
+                    ),
+                    "data": "set:actions",
+                },
+                {
+                    "text": t(
+                        "settings.suggest",
+                        ui_lang,
+                        on=_on(settings.get("suggest", DEFAULT_SUGGEST)),
+                    ),
+                    "data": "set:suggest",
+                },
+            ],
             [{"text": t("settings.btn.back", ui_lang), "data": "set:sec:main"}],
         ]
 
@@ -509,6 +571,42 @@ def build_settings_buttons(
             ],
             [
                 {
+                    "text": t(
+                        "settings.notify_answers",
+                        ui_lang,
+                        on=_on(settings.get("notify_answers", DEFAULT_NOTIFY_ANSWERS)),
+                    ),
+                    "data": "set:notify_answers",
+                },
+                {
+                    "text": t(
+                        "settings.notify_approvals",
+                        ui_lang,
+                        on=_on(settings.get("notify_approvals", DEFAULT_NOTIFY_APPROVALS)),
+                    ),
+                    "data": "set:notify_approvals",
+                },
+            ],
+            [
+                {
+                    "text": t(
+                        "settings.notify_reminders",
+                        ui_lang,
+                        on=_on(settings.get("notify_reminders", DEFAULT_NOTIFY_REMINDERS)),
+                    ),
+                    "data": "set:notify_reminders",
+                },
+                {
+                    "text": t(
+                        "settings.reminder_quiet_hours",
+                        ui_lang,
+                        on=_on(settings.get("reminder_quiet_hours", DEFAULT_REMINDER_QUIET_HOURS)),
+                    ),
+                    "data": "set:reminder_quiet_hours",
+                },
+            ],
+            [
+                {
                     "text": t("settings.effects", ui_lang, on=_on(settings.get("effects", True))),
                     "data": "set:effects",
                 }
@@ -517,6 +615,7 @@ def build_settings_buttons(
         ]
 
     if sec == "system":
+        tz_val = str(settings.get("timezone") or "UTC")
         return [
             [
                 {
@@ -550,6 +649,12 @@ def build_settings_buttons(
             ],
             [
                 {
+                    "text": t("settings.timezone", ui_lang, tz=tz_val),
+                    "data": "set:pick:timezone",
+                }
+            ],
+            [
+                {
                     "text": t(
                         "settings.auto_topic", ui_lang, on=_on(settings.get("auto_topic", False))
                     ),
@@ -566,16 +671,6 @@ def build_settings_buttons(
         else t("settings.ephemeral", ui_lang, on=_on(settings.get("ephemeral", DEFAULT_EPHEMERAL)))
     )
     return [
-        [
-            {
-                "text": t("settings.actions", ui_lang, on=_on(settings.get("actions", True))),
-                "data": "set:actions",
-            },
-            {
-                "text": t("settings.suggest", ui_lang, on=_on(settings.get("suggest", True))),
-                "data": "set:suggest",
-            },
-        ],
         [
             {
                 "text": t(

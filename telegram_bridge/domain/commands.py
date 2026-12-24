@@ -178,7 +178,7 @@ class CommandHandler:
         buttons: Sequence[Sequence[Mapping[str, Any]]] | None = None,
         reply_to: int | str | None = None,
         thread_id: int | None = None,
-        silent: bool = False,
+        silent: bool = True,
         disable_notification: bool | None = None,
         timeout: int | None = None,
     ) -> ApiResponse:

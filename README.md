@@ -203,14 +203,14 @@ Precedence: **environment variables** > **`TG_CONFIG`** > **`./config.local.json
 - `/heartbeat [on|off]`, `/awake [2h|off]`, `/timezone [IANA]` — explicit heartbeat status/kill switch, clamped awake lease, and strict owner IANA timezone control
 - `/new` — new conversation marker + revokes session approval grants (max 2h, listed and revocable in `/panel` or `/status`); when `auto_topic` is enabled in `/settings` and invoked in the main private chat, creates a dated private topic and continues there (inside an existing topic, resets within that topic without creating another)
 - `/image`, `/video`, `/code`, `/search` — specialized modes (with 10-min auto-closing prompt if no args)
-- `/settings` — sectioned inline hub (Conversation, Status display, Notifications with editable quiet-hours range, System, and Advanced; `max_dispatch_attempts` is configured via `settings.json`, default `5`, range `1..20`)
+- `/settings` — sectioned inline hub (Conversation, Status display incl. action/suggestion toggles, Notifications with editable quiet-hours range and per-tier ring toggles for answers/approvals/reminders + reminder quiet-hours respect, System with timezone picker, and Advanced; `max_dispatch_attempts` is configured via `settings.json`, default `5`, range `1..20`)
 - `/privacy` — private-chat data retention summary (history, inbox archive, dead-letter queue, dropped-update log), preset retention cycling, and confirmation-gated purges (never touches offset, settings, reminders, saved items, or credentials)
 - `/verbose [quiet|normal|verbose|log]` — persist status verbosity tier (`quiet`/`off`: no status bubble, reply only; `normal`: accumulating status bubble deleted on success and replaced by final reply, kept with stop reason on failure/cancel; `verbose`: includes tool names and keeps the checked sequence + total elapsed time; `log`: rotating `tool_progress.jsonl` only; unrecognized values fail quiet)
 - `/voice [status|on|off]` — inspect or toggle voice lock (refuses unlock if delivery readiness check fails)
 - `/language [auto|fa|en]` — interactive language picker (or direct mode switch)
-- `/files`, `/history`, `/find <query>`, `/export` — file resend, recent history, Persian-normalized search, RTL HTML export
-- `/saved`, `/bookmark`, `/save name | text`, `/prompts` — stable-ID bookmarks (up to 100) and prompt templates
-- `/later <when> <text>`, `/remind`, `/reminders` — zero-token Persian/English reminders (exempt from quiet hours)
+- `/files`, `/history`, `/find <query>`, `/export` — paginated file resend (full filename/type/size/date), relative-age history, Persian-normalized search with numbered jump buttons, RTL HTML export with date range and message count
+- `/saved`, `/bookmark`, `/save name | text`, `/prompts` — stable-ID bookmarks (up to 100) and prompt templates with delete confirmation
+- `/later <when> <text>`, `/remind`, `/reminders` — zero-token Persian/English reminders with full date/text confirmation and parse hints (ring normally by default; configurable in Notifications → quiet hours)
 - `/topic [name]`, `/undo`, `/cancel`, `/retry` — topics, delete last reply, cooperative stop, regenerate
 
 ### Worker CLI (`bin/tg.py`)
@@ -261,6 +261,7 @@ Implemented in [telegram_bridge/domain/language.py](telegram_bridge/domain/langu
 
 ### RTL/BiDi Safety, Answer Actions, Worker & Telegram Profile
 - **BiDi isolation:** LTR tokens embedded inside RTL Persian UI strings (`@handle`, `PID`, `/commands`, `M:SS` timers, `X / Y` counts) are wrapped in Unicode directional isolates (`\u2066...\u2069`), and HTML exports use `dir='rtl'|'ltr'`, `dir='auto'`, and `unicode-bidi: plaintext`.
+- **Persian digit rule:** Persian prose counts and relative ages use Persian digits (`۰-۹`) via `format_digits()`; LTR technical tokens wrapped in `bidi_ltr(...)` (ISO dates, `HH:MM`, versions, slash commands, byte sizes, IDs) keep ASCII digits.
 - **Translate button:** On `send --actions`, `tg.py` detects the answer's language and automatically appends `🌐 ترجمه` / `🌐 Translate` (`act:tr:<msg_id>`) when the answer language differs from the active UI language.
 - **Worker integration:** Every queued `inbox.jsonl` item includes `prefs.language` (`"fa"|"en"`) and `prefs.language_mode` (`"auto"|"fa"|"en"`).
 - **Telegram-native localization:** `COMMAND_CATALOG` in `telegram_bridge/presentation/i18n.py` is the single source of truth feeding both `render_help()` (`/help`) and `COMMANDS_BY_LOCALE` (`setMyCommands`). `ListenerDaemon.run_forever()` calls `set_profile()` (best-effort) on startup so the Telegram command menu refreshes after updates; `bin/tg.py set-profile` runs the same sync manually, and `/doctor` verifies live `getMyCommands` counts per locale (`fa`, `en`, `default`).

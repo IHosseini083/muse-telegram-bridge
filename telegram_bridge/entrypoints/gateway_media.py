@@ -183,6 +183,8 @@ class GatewayMedia:
             if kind == "video":
                 extra["supports_streaming"] = True
                 extra.update(probe_video_metadata(fpath))
+            if not bool(self.store.get_settings().get("notify_answers", True)):
+                extra["disable_notification"] = True
 
             res = self.transport.upload_file(method, chat_id, kind, fpath, extra, no_log=no_log)
             log_event(
@@ -256,6 +258,8 @@ class GatewayMedia:
             resolved_thread = self._resolve_thread(chat_id, thread, reply_to)
             if resolved_thread is not None:
                 extra["message_thread_id"] = resolved_thread
+            if not bool(self.store.get_settings().get("notify_answers", True)):
+                extra["disable_notification"] = True
 
             res = self.transport.upload_album(chat_id, media, capped_paths, extra, no_log=no_log)
             log_event(

@@ -1745,17 +1745,24 @@ class TelegramClient:
 
             file_id: str | None = None
             kind: str | None = None
+            file_size: int | None = None
             for media_key in ("document", "video", "animation"):
                 media_obj = msg.get(media_key)
                 if isinstance(media_obj, dict) and media_obj.get("file_id"):
                     file_id = str(media_obj["file_id"])
                     kind = media_key
+                    raw_sz = media_obj.get("file_size")
+                    if isinstance(raw_sz, int) and not isinstance(raw_sz, bool) and raw_sz > 0:
+                        file_size = raw_sz
             photos = msg.get("photo")
             if isinstance(photos, list) and photos and isinstance(photos[-1], dict):
                 pid = photos[-1].get("file_id")
                 if pid:
                     file_id = str(pid)
                     kind = "photo"
+                    raw_sz = photos[-1].get("file_size")
+                    if isinstance(raw_sz, int) and not isinstance(raw_sz, bool) and raw_sz > 0:
+                        file_size = raw_sz
             if file_id and kind:
                 doc_obj = msg.get("document")
                 file_name = (
@@ -1763,15 +1770,16 @@ class TelegramClient:
                     if isinstance(doc_obj, dict) and doc_obj.get("file_name")
                     else kind
                 )
-                sent_files.append(
-                    {
-                        "ts": now,
-                        "file_id": file_id,
-                        "kind": kind,
-                        "name": file_name,
-                        "caption": strip_html(str(msg.get("caption") or ""))[:120],
-                    }
-                )
+                entry: dict[str, Any] = {
+                    "ts": now,
+                    "file_id": file_id,
+                    "kind": kind,
+                    "name": file_name,
+                    "caption": strip_html(str(msg.get("caption") or ""))[:120],
+                }
+                if file_size is not None:
+                    entry["size"] = file_size
+                sent_files.append(entry)
 
         if sent:
             self.store.append_jsonl_locked(self.store.paths.sent_msgs, sent)

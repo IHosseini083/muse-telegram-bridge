@@ -14,6 +14,9 @@ from pathlib import Path
 from typing import Any
 
 from telegram_bridge.config import (
+    DEFAULT_ACTIONS,
+    DEFAULT_NOTIFY_ANSWERS,
+    DEFAULT_SUGGEST,
     MESSAGE_EFFECTS,
     BridgeConfig,
     is_rich_enabled,
@@ -151,6 +154,7 @@ class GatewaySender:
         idempotency_key: str | None = None,
         failed: bool = False,
         fail_reason: str | None = None,
+        force_ring: bool = False,
     ) -> ApiResponse:
         """Deliver an HTML message with auto-splitting, thinking cleanup, and idempotency."""
         task_id = task if task is not None else reply_to
@@ -263,7 +267,7 @@ class GatewaySender:
             resolved_thread = self.resolve_thread(chat_id, thread, reply_to)
 
             extra_rows: list[list[dict[str, Any]]] = []
-            if actions and reply_to is not None and user_settings.get("actions"):
+            if actions and reply_to is not None and user_settings.get("actions", DEFAULT_ACTIONS):
                 action_buttons: list[dict[str, Any]] = [
                     {"text": t("action.regen", ui_lang), "data": f"act:regen:{reply_to}"},
                     {"text": t("action.short", ui_lang), "data": f"act:short:{reply_to}"},
@@ -278,14 +282,15 @@ class GatewaySender:
                     )
                 for idx in range(0, len(action_buttons), 2):
                     extra_rows.append(action_buttons[idx : idx + 2])
-            if suggest and user_settings.get("suggest"):
+            if suggest and user_settings.get("suggest", DEFAULT_SUGGEST):
+                max_sug = 2 if visible_len(strip_html(raw_body)) < 200 else 3
                 new_entries: dict[str, dict[str, Any]] = {}
                 now = self._clock()
-                for q in list(suggest)[:3]:
+                for q in list(suggest)[:max_sug]:
                     sid = uuid.uuid4().hex[:8]
                     new_entries[sid] = {"q": q, "ts": now}
                     extra_rows.append(
-                        [{"text": _shorten_button_label(q, 32), "data": f"sug:{sid}"}]
+                        [{"text": _shorten_button_label(q, 48), "data": f"sug:{sid}"}]
                     )
                 if new_entries:
                     self.store.update_dict(
@@ -302,6 +307,10 @@ class GatewaySender:
                     rich_to_plain_text({"html": raw_body})
                 )
             ):
+                rich_silent = silent or (
+                    not force_ring
+                    and not bool(user_settings.get("notify_answers", DEFAULT_NOTIFY_ANSWERS))
+                )
                 rich_res = self._try_send_rich(
                     chat_id=chat_id,
                     task_id=task_id,
@@ -311,7 +320,7 @@ class GatewaySender:
                     quote=quote,
                     buttons=buttons,
                     extra_rows=extra_rows,
-                    silent=silent,
+                    silent=rich_silent,
                     effect=effect,
                     resolved_thread=resolved_thread,
                     bubble_id=bubble_id,
@@ -419,8 +428,14 @@ class GatewaySender:
                     payload["reply_parameters"] = rp
                 if resolved_thread is not None:
                     payload["message_thread_id"] = resolved_thread
-                if silent:
+                eff_silent = silent or (
+                    not force_ring
+                    and not bool(user_settings.get("notify_answers", DEFAULT_NOTIFY_ANSWERS))
+                )
+                if eff_silent:
                     payload["disable_notification"] = True
+                elif force_ring:
+                    payload["disable_notification"] = False
                 if preview is not None:
                     payload["link_preview_options"] = dict(preview)
                 if (

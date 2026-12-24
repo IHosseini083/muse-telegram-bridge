@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextvars
+import html
 import logging
 import queue
 import threading
@@ -11,6 +12,8 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from telegram_bridge.config import (
+    DEFAULT_ACTIONS,
+    DEFAULT_SUGGEST,
     BridgeConfig,
     is_rich_enabled,
     is_streaming_enabled,
@@ -22,7 +25,7 @@ from telegram_bridge.domain.approvals import ApprovalService
 from telegram_bridge.domain.callbacks import CallbackHandler
 from telegram_bridge.domain.commands import CommandHandler, message_to_item
 from telegram_bridge.domain.language import LanguageService
-from telegram_bridge.domain.reminders import ReminderService, parse_when
+from telegram_bridge.domain.reminders import ReminderService, format_reminder_when, parse_when
 from telegram_bridge.domain.security import OwnerFirewall, SecretGuard
 from telegram_bridge.domain.thinking import ThinkingManager
 from telegram_bridge.domain.voice import (
@@ -306,8 +309,8 @@ class UpdateRouter:
             "status_verbosity": normalize_status_verbosity(
                 settings.get("status_verbosity", "normal")
             ),
-            "actions": bool(settings.get("actions", True)),
-            "suggest": bool(settings.get("suggest", True)),
+            "actions": bool(settings.get("actions", DEFAULT_ACTIONS)),
+            "suggest": bool(settings.get("suggest", DEFAULT_SUGGEST)),
             "timer": bool(settings.get("timer", True)),
             "stream": is_streaming_enabled(settings),
             "rich": is_rich_enabled(settings),
@@ -689,10 +692,24 @@ class UpdateRouter:
         voice_kind, voice_meta, voice_forwarded = extract_voice_media(message)
         if voice_kind is not None and voice_meta is not None:
             if self.store.get_settings().get("voice_lock", True) or is_voice_env_disabled():
+                voice_btns = (
+                    [
+                        [
+                            {
+                                "text": t("voice.btn.enable", lang),
+                                "data": "voice:on",
+                                "style": "success",
+                            }
+                        ]
+                    ]
+                    if chat.get("type") == "private" and not is_voice_env_disabled()
+                    else None
+                )
                 self.commands.send_local(
                     chat_id,
                     t("voice.locked", lang),
                     reply_to=message.get("message_id"),
+                    buttons=voice_btns,
                 )
                 return []
             item = message_to_item(message)
@@ -767,6 +784,12 @@ class UpdateRouter:
         # Pending mode prompt continuation
         pending_mode = self._pop_active_mode(chat_id)
         if pending_mode is not None:
+            mode_name = str(pending_mode.get("mode") or "")
+            mode_label = (
+                t(f"mode.{mode_name}", lang)
+                if mode_name in ("image", "video", "code", "search", "summary")
+                else mode_name
+            )
             prompt_id = pending_mode.get("prompt_id")
             if isinstance(prompt_id, int):
                 self.transport.call(
@@ -774,14 +797,14 @@ class UpdateRouter:
                     {
                         "chat_id": chat_id,
                         "message_id": prompt_id,
-                        "text": t("mode.received", lang),
+                        "text": t("mode.received_labeled", lang, label=mode_label),
                         "parse_mode": "HTML",
                         "reply_markup": build_keyboard([]),
                     },
                     no_log=True,
                 )
             item = message_to_item(message)
-            item["mode"] = pending_mode.get("mode")
+            item["mode"] = mode_name
             return [item]
 
         # Photo without caption (single photo, not part of an album) -> quick menu
@@ -808,6 +831,10 @@ class UpdateRouter:
                             {"text": t("photo.menu.edit", lang), "data": f"img:edit:{mid}"},
                             {"text": t("photo.menu.like", lang), "data": f"img:like:{mid}"},
                         ],
+                        [
+                            {"text": t("photo.menu.send", lang), "data": f"img:send:{mid}"},
+                            {"text": t("photo.menu.cancel", lang), "data": f"img:no:{mid}"},
+                        ],
                     ],
                 )
                 menu_res_obj = menu_res.get("result")
@@ -828,17 +855,23 @@ class UpdateRouter:
                 )
                 return []
 
-        # Text sent within 10 min after a captionless photo attaches to that photo.
-        if text and chat.get("type") == "private" and not message.get("reply_to_message"):
-            attached = self._pop_recent_photo(chat_id)
+        # Text replying to a captionless photo (10m) or sent shortly after it (2m) attaches.
+        reply_to = message.get("reply_to_message")
+        if text and chat.get("type") == "private":
+            reply_mid = reply_to.get("message_id") if isinstance(reply_to, Mapping) else None
+            attached = self._pop_recent_photo(
+                chat_id, reply_to_message_id=reply_mid if isinstance(reply_mid, int) else None
+            )
             if attached is not None:
                 menu_msg_id = attached.get("menu_msg_id")
                 if isinstance(menu_msg_id, int):
                     self.transport.call(
-                        "editMessageReplyMarkup",
+                        "editMessageText",
                         {
                             "chat_id": chat_id,
                             "message_id": menu_msg_id,
+                            "text": t("photo.attached_note", lang),
+                            "parse_mode": "HTML",
                             "reply_markup": build_keyboard([]),
                         },
                         no_log=True,
@@ -849,22 +882,28 @@ class UpdateRouter:
                 return [item]
 
         # Reply with just a time expression -> quick reminder
-        reply_to = message.get("reply_to_message")
         if isinstance(reply_to, Mapping) and text:
-            _, tz_name, tz_err = resolve_owner_timezone(
+            zone, tz_name, tz_err = resolve_owner_timezone(
                 self.store.get_settings(), self.config.timezone
             )
             if not (tz_err is not None and tz_name == "UNSET"):
-                ts, rest = parse_when(text, tz=tz_name, allow_bare_hour=False)
+                now_ts = time.time()
+                ts, rest = parse_when(text, tz=tz_name, allow_bare_hour=False, now_ts=now_ts)
                 if ts is not None and not rest:
                     fallback_rem = t("reminder.default_text", lang)
                     rem_text = str(reply_to.get("text") or reply_to.get("caption") or fallback_rem)[
                         :200
                     ]
                     self.reminders.add(ts, rem_text, reply_to.get("message_id"), created_tz=tz_name)
+                    when = format_reminder_when(ts, now_ts, zone, lang)
                     self.commands.send_local(
                         chat_id,
-                        t("reminder.registered", lang),
+                        t(
+                            "reminder.registered_full",
+                            lang,
+                            when=when,
+                            text=html.escape(rem_text[:120]),
+                        ),
                         reply_to=message.get("message_id"),
                     )
                     return []
@@ -888,12 +927,29 @@ class UpdateRouter:
         self.store.update_dict(self.store.paths.modes, _extract)
         return popped[0]
 
-    def _pop_recent_photo(self, chat_id: int | str) -> dict[str, Any] | None:
+    def _pop_recent_photo(
+        self, chat_id: int | str, *, reply_to_message_id: int | None = None
+    ) -> dict[str, Any] | None:
         now = time.time()
-        ttl = self.config.timing.photo_menu_ttl_s
+        implicit_ttl = self.config.timing.photo_menu_ttl_s
+        reply_ttl = self.config.timing.photo_menu_reply_ttl_s
         popped: list[dict[str, Any] | None] = [None]
 
         def _extract(cur: dict[str, Any]) -> dict[str, Any]:
+            if reply_to_message_id is not None:
+                for k, v in cur.items():
+                    if not isinstance(v, Mapping):
+                        continue
+                    if str(v.get("chat_id", self.config.owner_id)) != str(chat_id):
+                        continue
+                    ts = float(v.get("ts", 0))
+                    if now - ts >= reply_ttl:
+                        continue
+                    if k == str(reply_to_message_id) or v.get("menu_msg_id") == reply_to_message_id:
+                        popped[0] = dict(v)
+                        return {rk: rv for rk, rv in cur.items() if rk != k}
+                return cur
+
             best_key: str | None = None
             best_ts = 0.0
             for k, v in cur.items():
@@ -901,7 +957,7 @@ class UpdateRouter:
                     continue
                 ts = float(v.get("ts", 0))
                 if (
-                    now - ts < ttl
+                    now - ts < implicit_ttl
                     and str(v.get("chat_id", self.config.owner_id)) == str(chat_id)
                     and ts >= best_ts
                 ):
@@ -942,10 +998,9 @@ class UpdateRouter:
                 "id": rid,
                 "title": title,
                 "description": query[:80],
-                "input_message_content": {"message_text": t("thinking.initial", lang)},
-                "reply_markup": build_keyboard(
-                    [[{"text": t("thinking.btn.stop", lang), "data": "noop"}]]
-                ),
+                "input_message_content": {
+                    "message_text": t("inline.placeholder", lang, mode=title)
+                },
             }
             for rid, title in options
         ]
@@ -1158,6 +1213,12 @@ class UpdateRouter:
             return
         raw_thread = item.get("message_thread_id")
         thread_id = int(raw_thread) if isinstance(raw_thread, int) else None
+        notes: list[str] = []
+        mode_val = str(item.get("mode") or "")
+        if mode_val in ("image", "video", "code", "search", "summary"):
+            notes.append(t(f"mode.{mode_val}", ui_lang))
+        if item.get("photo_attached"):
+            notes.append(t("photo.attached_note", ui_lang))
         self.thinking.start(
             cid,
             mid,
@@ -1165,6 +1226,7 @@ class UpdateRouter:
             lang=ui_lang,
             thread_id=thread_id,
             concurrent=bool(item.get("concurrent")),
+            context_note=" · ".join(notes),
         )
         if not self.thinking.has_visible_indicator(cid, mid):
             verbosity = normalize_status_verbosity(
