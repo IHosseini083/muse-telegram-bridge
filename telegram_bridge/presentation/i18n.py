@@ -1079,6 +1079,59 @@ FA_CATALOG: dict[str, str] = {
     "voice.btn.reply_always": "همیشه",
     "settings.voice_reply": "🔊 پاسخ صوتی: {value}",
     "settings.pick.voice_reply.title": "🔊 <b>حالت پاسخ صوتی</b>",
+    # Phase 6B-2: proactive digest, deadline nudges, bg-task notifications
+    "settings.notify_bg_tasks": "🛠 کارهای پس‌زمینه: {on}",
+    "settings.notify_digest": "🌅 گزارش روزانه: {on}",
+    "digest.state.on": "روشن",
+    "digest.state.off": "خاموش",
+    "digest.nudge.off": "خاموش",
+    "digest.nudge.min": "{n} دقیقه قبل",
+    "digest.dur_sec": "{n} ثانیه",
+    "digest.dur_min": "{m}د {s}ث",
+    "digest.dur_hr": "{h}س {m}د",
+    "digest.panel.body": (
+        "🌅 <b>گزارش روزانه و هشدارها</b>\n"
+        "وضعیت: <b>{state}</b>\n"
+        "ساعت صبح: {time}\n"
+        "هشدار نزدیک‌شدن: {nudge}\n"
+        "صبر در ساعات سکوت: <b>{quiet}</b>\n"
+        "ارسال امروز: {sent} از {cap}\n"
+        "آیتم‌های امروز: {items}"
+    ),
+    "digest.panel.muted_today": "<i>🔕 گزارش و هشدارهای امروز بی‌صدا شده‌اند.</i>",
+    "digest.wake_note.ok": "<i>✅ پروب ضربان زنده دیده شده است.</i>",
+    "digest.wake_note.hb_off": (
+        "<i>⚠️ ضربان خاموش است؛ تا وقتی سیستم بیدار نشود گزارش زمان‌بندی‌شده ارسال نمی‌شود.</i>"
+    ),
+    "digest.wake_note.probe_unverified": (
+        "<i>⚠️ بیدار شدن خودکار هنوز تأیید زنده نشده؛ در صورت خواب، گزارش پس از بیداری می‌رسد.</i>"
+    ),
+    "digest.brief.title": "🌅 <b>گزارش امروز — {date}</b>",
+    "digest.brief.title_preview": "🌅 <b>پیش‌نمایش گزارش امروز — {date}</b>",
+    "digest.brief.section_items": "<b>برنامه و موارد ثبت‌شده:</b>",
+    "digest.brief.section_reminders": "<b>یادآوری‌های امروز ({count}):</b>",
+    "digest.brief.reminders_none": "⏰ یادآوری‌ای برای امروز ثبت نشده است.",
+    "digest.brief.reminders_later": "<i>({count} یادآوری برای روزهای بعد)</i>",
+    "digest.brief.queue_waiting": "📥 {count} پیام در صف انتظار است.",
+    "digest.nudge.body": "⏳ {minutes} دقیقه مانده به یادآوری:\n<i>{text}</i>",
+    "digest.muted_today": "🔕 گزارش و هشدارهای امروز بی‌صدا شدند.",
+    "digest.usage": (
+        f"قالب: <code>{LRI}/digest [status|on|off|now|time HH:MM|nudge min|cap n]{PDI}</code>"
+    ),
+    "digest.btn.enable": "✅ روشن کردن",
+    "digest.btn.disable": "⏸ خاموش کردن",
+    "digest.btn.now": "📤 ارسال الان",
+    "digest.btn.time": "🕒 {time}",
+    "digest.btn.nudge": "⏳ {value}",
+    "digest.btn.cap": "🔢 سقف: {cap}",
+    "digest.btn.quiet": "🌙 سکوت: {state}",
+    "digest.btn.reminders": "⏰ یادآوری‌ها",
+    "digest.btn.queue": "📥 صف",
+    "digest.btn.mute_today": "🔕 امروز بس است",
+    "digest.btn.settings": "⚙️ تنظیمات",
+    "bg_task.title.ok": "✅ <b>کار پس‌زمینه تمام شد:</b> {title}",
+    "bg_task.title.failed": "❌ <b>کار پس‌زمینه ناموفق بود:</b> {title}",
+    "bg_task.title.cancelled": "⏹ <b>کار پس‌زمینه لغو شد:</b> {title}",
 }
 
 EN_CATALOG: dict[str, str] = {
@@ -2081,6 +2134,57 @@ EN_CATALOG: dict[str, str] = {
     "voice.btn.reply_always": "Always",
     "settings.voice_reply": "🔊 Voice replies: {value}",
     "settings.pick.voice_reply.title": "🔊 <b>Voice Reply Mode</b>",
+    # Phase 6B-2: proactive digest, deadline nudges, bg-task notifications
+    "settings.notify_bg_tasks": "🛠 Background tasks: {on}",
+    "settings.notify_digest": "🌅 Daily digest: {on}",
+    "digest.state.on": "On",
+    "digest.state.off": "Off",
+    "digest.nudge.off": "Off",
+    "digest.nudge.min": "{n}m before",
+    "digest.dur_sec": "{n}s",
+    "digest.dur_min": "{m}m {s}s",
+    "digest.dur_hr": "{h}h {m}m",
+    "digest.panel.body": (
+        "🌅 <b>Daily Digest &amp; Nudges</b>\n"
+        "Status: <b>{state}</b>\n"
+        "Morning time: {time}\n"
+        "Deadline nudge: {nudge}\n"
+        "Defer in quiet hours: <b>{quiet}</b>\n"
+        "Sent today: {sent} / {cap}\n"
+        "Today's brief items: {items}"
+    ),
+    "digest.panel.muted_today": "<i>🔕 Today's digest and nudges are muted.</i>",
+    "digest.wake_note.ok": "<i>✅ Live heartbeat probe has been observed.</i>",
+    "digest.wake_note.hb_off": (
+        "<i>⚠️ Heartbeat is off; scheduled digest waits until the system is awake.</i>"
+    ),
+    "digest.wake_note.probe_unverified": (
+        "<i>⚠️ Automatic wake is still unproven live; if asleep, digest arrives after wake.</i>"
+    ),
+    "digest.brief.title": "🌅 <b>Daily Brief — {date}</b>",
+    "digest.brief.title_preview": "🌅 <b>Daily Brief Preview — {date}</b>",
+    "digest.brief.section_items": "<b>Schedule &amp; brief items:</b>",
+    "digest.brief.section_reminders": "<b>Today's reminders ({count}):</b>",
+    "digest.brief.reminders_none": "⏰ No reminders scheduled for today.",
+    "digest.brief.reminders_later": "<i>({count} more scheduled for later days)</i>",
+    "digest.brief.queue_waiting": "📥 {count} queued message(s) waiting.",
+    "digest.nudge.body": "⏳ {minutes}m until reminder:\n<i>{text}</i>",
+    "digest.muted_today": "🔕 Today's digest and nudges are muted.",
+    "digest.usage": ("Usage: <code>/digest [status|on|off|now|time HH:MM|nudge min|cap n]</code>"),
+    "digest.btn.enable": "✅ Enable",
+    "digest.btn.disable": "⏸ Disable",
+    "digest.btn.now": "📤 Send now",
+    "digest.btn.time": "🕒 {time}",
+    "digest.btn.nudge": "⏳ {value}",
+    "digest.btn.cap": "🔢 Cap: {cap}",
+    "digest.btn.quiet": "🌙 Quiet: {state}",
+    "digest.btn.reminders": "⏰ Reminders",
+    "digest.btn.queue": "📥 Queue",
+    "digest.btn.mute_today": "🔕 Mute today",
+    "digest.btn.settings": "⚙️ Settings",
+    "bg_task.title.ok": "✅ <b>Background task finished:</b> {title}",
+    "bg_task.title.failed": "❌ <b>Background task failed:</b> {title}",
+    "bg_task.title.cancelled": "⏹ <b>Background task cancelled:</b> {title}",
 }
 
 CATALOGS: dict[Locale, dict[str, str]] = {
@@ -2159,6 +2263,14 @@ COMMAND_CATALOG: tuple[CommandMeta, ...] = (
         group="conversation",
         desc_fa="⏹ توقف کار جاری",
         desc_en="⏹ Stop active task",
+    ),
+    CommandMeta(
+        name="digest",
+        group="conversation",
+        desc_fa="🌅 گزارش روزانه و هشدارها",
+        desc_en="🌅 Daily digest & nudges",
+        args_fa="[on|off|now]",
+        args_en="[on|off|now]",
     ),
     CommandMeta(
         name="later",

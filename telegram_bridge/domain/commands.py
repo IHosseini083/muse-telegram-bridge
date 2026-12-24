@@ -10,6 +10,7 @@ from typing import Any
 
 from telegram_bridge.config import BridgeConfig
 from telegram_bridge.domain.approvals import ApprovalService
+from telegram_bridge.domain.commands_digest import DigestCommands
 from telegram_bridge.domain.commands_history import HistoryCommands
 from telegram_bridge.domain.commands_modes import ModeCommands
 from telegram_bridge.domain.commands_registry import (
@@ -24,6 +25,7 @@ from telegram_bridge.domain.commands_reminders import ReminderCommands
 from telegram_bridge.domain.commands_settings import SettingsCommands
 from telegram_bridge.domain.commands_status import StatusCommands
 from telegram_bridge.domain.commands_update import UpdateCommands
+from telegram_bridge.domain.digest import DigestService
 from telegram_bridge.domain.heartbeat import HeartbeatService
 from telegram_bridge.domain.language import LanguageService
 from telegram_bridge.domain.presence import PresenceService
@@ -77,6 +79,7 @@ PRIVATE_ONLY_COMMANDS: frozenset[str] = frozenset(
         "/later",
         "/remind",
         "/reminders",
+        "/digest",
         "/topic",
         "/topics",
         "/new",
@@ -106,6 +109,7 @@ class CommandHandler:
         heartbeat: HeartbeatService | None = None,
         presence: PresenceService | None = None,
         updater: Any = None,
+        digest: DigestService | None = None,
     ) -> None:
         self.config = config
         self.store = store
@@ -127,11 +131,19 @@ class CommandHandler:
             approvals=approvals,
             metrics=self.metrics,
         )
+        self.digest = digest or DigestService(
+            config,
+            store,
+            reminders,
+            heartbeat=self.heartbeat,
+            presence=self.presence,
+        )
         self.ctx = CommandContext(
             config=config,
             store=store,
             transport=transport,
             reminders=reminders,
+            digest=self.digest,
             approvals=approvals,
             thinking=thinking,
             language=self.language,
@@ -150,6 +162,7 @@ class CommandHandler:
         self.history_cmds = HistoryCommands(self.ctx)
         self.settings_cmds = SettingsCommands(self.ctx)
         self.reminder_cmds = ReminderCommands(self.ctx)
+        self.digest_cmds = DigestCommands(self.ctx)
         self.mode_cmds = ModeCommands(self.ctx)
         self.update_cmds = UpdateCommands(self.ctx)
 
@@ -158,6 +171,7 @@ class CommandHandler:
             self.history_cmds,
             self.settings_cmds,
             self.reminder_cmds,
+            self.digest_cmds,
             self.mode_cmds,
             self.update_cmds,
         ):

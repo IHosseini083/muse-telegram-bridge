@@ -229,6 +229,13 @@ class UserSettings(TypedDict, total=False):
     notify_approvals: bool
     notify_reminders: bool
     reminder_quiet_hours: bool
+    notify_bg_tasks: bool
+    notify_digest: bool
+    digest_enabled: bool
+    digest_time: str
+    digest_quiet_hours: bool
+    digest_nudge_min: int
+    digest_max_per_day: int
     timezone: str
     auto_topic: bool
     max_dispatch_attempts: int
@@ -464,3 +471,28 @@ class UpdateState(TypedDict, total=False):
     last_notified_tag: str
     retained_backup_path: str
     backup_owner_confirmed: bool
+
+
+class DigestItem(TypedDict, total=False):
+    """Worker-supplied brief entry stored inside `digest.json`."""
+
+    id: str
+    kind: str
+    title: str
+    date: str
+    detail: str
+    created_at: float
+
+
+class DigestState(TypedDict, total=False):
+    """Persisted proactive digest, deadline-nudge, and background-task counter state."""
+
+    last_morning_date: str
+    last_morning_ts: float
+    muted_date: str
+    proactive_day: str
+    proactive_count: int
+    last_proactive_ts: float
+    nudge_sent: dict[str, float]
+    brief_items: list[DigestItem]
+    bg_notified_count: int

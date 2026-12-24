@@ -263,6 +263,29 @@ def build_arg_parser(default_owner_id: int) -> argparse.ArgumentParser:
     rm.add_argument("--reply-to")
 
     sub.add_parser("reminders")
+
+    bgn = sub.add_parser("bg-notify")
+    bgn.add_argument("--chat", default=str(default_owner_id))
+    bgn.add_argument("--title", required=True)
+    bgn.add_argument("--status", choices=("ok", "failed", "cancelled"), default="ok")
+    bgn.add_argument("--summary", default="")
+    bgn.add_argument("--duration", type=float)
+    bgn.add_argument("--task-id")
+    bgn.add_argument("--thread")
+    bgn.add_argument("--force-ring", action="store_true")
+
+    dga = sub.add_parser("digest-add")
+    dga.add_argument("--kind", choices=("class", "review", "deadline", "note"), default="note")
+    dga.add_argument("--title", required=True)
+    dga.add_argument("--date")
+    dga.add_argument("--detail", default="")
+
+    dgc = sub.add_parser("digest-clear")
+    dgc.add_argument("--date")
+    dgc.add_argument("--all", action="store_true")
+
+    sub.add_parser("digest-status")
+
     sub.add_parser("settings")
     tzp = sub.add_parser("set-timezone")
     tzp.add_argument("--timezone", required=True)
@@ -1000,6 +1023,33 @@ def dispatch_cli(gateway: TelegramGateway, args: argparse.Namespace) -> ApiRespo
 
     if cmd == "reminders":
         return {"ok": True, "reminders": gateway.store.read_dict(gateway.store.paths.reminders)}
+
+    if cmd == "bg-notify":
+        return gateway.send_bg_task_notification(
+            args.chat,
+            args.title,
+            status=args.status,
+            summary=args.summary,
+            duration_s=args.duration,
+            task_id=args.task_id,
+            thread=args.thread,
+            force_ring=bool(args.force_ring),
+        )
+
+    if cmd == "digest-add":
+        return gateway.digest.add_brief_item(
+            args.kind,
+            args.title,
+            date_str=args.date,
+            detail=args.detail,
+        )
+
+    if cmd == "digest-clear":
+        removed = gateway.digest.clear_brief_items(date_str=None if args.all else args.date)
+        return {"ok": True, "removed": removed}
+
+    if cmd == "digest-status":
+        return {"ok": True, **gateway.digest.status_snapshot()}
 
     if cmd == "settings":
         return {

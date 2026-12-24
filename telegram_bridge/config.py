@@ -64,6 +64,24 @@ DEFAULT_NOTIFY_ANSWERS: bool = True
 DEFAULT_NOTIFY_APPROVALS: bool = True
 DEFAULT_NOTIFY_REMINDERS: bool = True
 DEFAULT_REMINDER_QUIET_HOURS: bool = False
+DEFAULT_NOTIFY_BG_TASKS: bool = True
+DEFAULT_NOTIFY_DIGEST: bool = True
+DEFAULT_DIGEST_ENABLED: bool = False
+DEFAULT_DIGEST_TIME: str = "08:00"
+DEFAULT_DIGEST_QUIET_HOURS: bool = True
+DEFAULT_DIGEST_NUDGE_MIN: int = 30
+DEFAULT_DIGEST_MAX_PER_DAY: int = 4
+DIGEST_TIME_CHOICES: tuple[str, ...] = (
+    "07:00",
+    "08:00",
+    "09:00",
+    "10:00",
+    "12:00",
+    "18:00",
+    "20:00",
+)
+DIGEST_NUDGE_CHOICES: tuple[int, ...] = (0, 15, 30, 60, 120)
+DIGEST_MAX_PER_DAY_CHOICES: tuple[int, ...] = (2, 4, 6, 10)
 DEFAULT_STATUS_VERBOSITY: Literal["quiet", "normal", "verbose", "log"] = "normal"
 DEFAULT_QUIET_FROM: str = "23:00"
 DEFAULT_QUIET_TO: str = "07:30"
@@ -334,6 +352,10 @@ class BridgePaths:
     @property
     def voice_pending(self) -> Path:
         return self.state_dir / "voice_pending.json"
+
+    @property
+    def digest(self) -> Path:
+        return self.state_dir / "digest.json"
 
     @property
     def history(self) -> Path:
@@ -712,6 +734,13 @@ class BridgeConfig:
             "notify_approvals": DEFAULT_NOTIFY_APPROVALS,
             "notify_reminders": DEFAULT_NOTIFY_REMINDERS,
             "reminder_quiet_hours": DEFAULT_REMINDER_QUIET_HOURS,
+            "notify_bg_tasks": DEFAULT_NOTIFY_BG_TASKS,
+            "notify_digest": DEFAULT_NOTIFY_DIGEST,
+            "digest_enabled": DEFAULT_DIGEST_ENABLED,
+            "digest_time": DEFAULT_DIGEST_TIME,
+            "digest_quiet_hours": DEFAULT_DIGEST_QUIET_HOURS,
+            "digest_nudge_min": DEFAULT_DIGEST_NUDGE_MIN,
+            "digest_max_per_day": DEFAULT_DIGEST_MAX_PER_DAY,
             "timezone": self.timezone,
             "auto_topic": False,
             "max_dispatch_attempts": DEFAULT_MAX_DISPATCH_ATTEMPTS,
@@ -1075,3 +1104,54 @@ def normalize_retention_days(value: Any, fallback: int) -> int:
     if val <= 0:
         return fallback
     return max(MIN_RETENTION_DAYS, min(MAX_RETENTION_DAYS, val))
+
+
+_PERSIAN_ARABIC_DIGITS_CFG = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
+
+
+def normalize_digest_time(value: Any) -> str:
+    """Normalize digest local clock `HH:MM` (accepts Persian/Arabic digits)."""
+    if not isinstance(value, str):
+        return DEFAULT_DIGEST_TIME
+    cleaned = value.strip().translate(_PERSIAN_ARABIC_DIGITS_CFG)
+    parts = cleaned.split(":", 1)
+    if len(parts) != 2 or not (parts[0].isdigit() and parts[1].isdigit()):
+        return DEFAULT_DIGEST_TIME
+    hour, minute = int(parts[0]), int(parts[1])
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        return DEFAULT_DIGEST_TIME
+    return f"{hour:02d}:{minute:02d}"
+
+
+def normalize_digest_nudge_min(value: Any) -> int:
+    """Normalize deadline-nudge lead window in minutes (`0` off or `5..720`)."""
+    if isinstance(value, bool):
+        return DEFAULT_DIGEST_NUDGE_MIN
+    if isinstance(value, int):
+        val = value
+    elif isinstance(value, str) and value.strip():
+        cleaned = value.strip().translate(_PERSIAN_ARABIC_DIGITS_CFG)
+        if not cleaned.isdigit():
+            return DEFAULT_DIGEST_NUDGE_MIN
+        val = int(cleaned)
+    else:
+        return DEFAULT_DIGEST_NUDGE_MIN
+    if val == 0:
+        return 0
+    return max(5, min(720, val))
+
+
+def normalize_digest_max_per_day(value: Any) -> int:
+    """Normalize daily proactive digest/nudge frequency cap (`1..20`)."""
+    if isinstance(value, bool):
+        return DEFAULT_DIGEST_MAX_PER_DAY
+    if isinstance(value, int):
+        val = value
+    elif isinstance(value, str) and value.strip():
+        cleaned = value.strip().translate(_PERSIAN_ARABIC_DIGITS_CFG)
+        if not cleaned.isdigit():
+            return DEFAULT_DIGEST_MAX_PER_DAY
+        val = int(cleaned)
+    else:
+        return DEFAULT_DIGEST_MAX_PER_DAY
+    return max(1, min(20, val))
