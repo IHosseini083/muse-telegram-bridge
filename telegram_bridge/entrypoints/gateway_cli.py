@@ -430,6 +430,17 @@ def build_arg_parser(default_owner_id: int) -> argparse.ArgumentParser:
     tr_cmd.add_argument("--thread")
     tr_cmd.add_argument("--duration", type=int)
     tr_cmd.add_argument("--ring", action="store_true")
+
+    s_add = sub.add_parser("schedule-add")
+    s_add.add_argument("--when", required=True)
+    s_add.add_argument("--prompt", required=True)
+    s_add.add_argument("--thread", type=int)
+    sub.add_parser("schedule-list")
+    s_can = sub.add_parser("schedule-cancel")
+    s_can.add_argument("--id", required=True)
+    s_snz = sub.add_parser("schedule-snooze")
+    s_snz.add_argument("--id", required=True)
+    s_snz.add_argument("--preset", choices=("15", "60", "tom"), default="15")
     return parser
 
 
@@ -1524,6 +1535,44 @@ def dispatch_cli(gateway: TelegramGateway, args: argparse.Namespace) -> ApiRespo
             lock_already_held=bool(getattr(args, "drain_lock_held", False)),
             touch_muse_heartbeat=bool(getattr(args, "touch_muse_heartbeat", False)),
         )
+
+    if cmd in ("schedule-add", "schedule-list", "schedule-cancel", "schedule-snooze"):
+        from telegram_bridge.domain.reminders import parse_when_with_recurrence
+        from telegram_bridge.domain.scheduler import ScheduleService
+        from telegram_bridge.tz import resolve_owner_timezone
+
+        sched = ScheduleService(gateway.config, gateway.store)
+        if cmd == "schedule-list":
+            return {"ok": True, "schedules": sched.list_active()}
+        if cmd == "schedule-cancel":
+            jid = sched.resolve_ref(str(args.id))
+            ok = bool(jid is not None and sched.cancel(jid))
+            return {"ok": ok, "cancelled": ok, "id": jid or str(args.id)}
+        if cmd == "schedule-snooze":
+            jid = sched.resolve_ref(str(args.id))
+            updated = sched.snooze(jid, str(args.preset)) if jid is not None else None
+            return {"ok": updated is not None, "schedule": dict(updated) if updated else None}
+        settings = gateway.store.get_settings()
+        _zone, tz_name, tz_err = resolve_owner_timezone(settings, gateway.config.timezone)
+        if tz_err is not None and tz_name == "UNSET":
+            return {"ok": False, "description": tz_err}
+        raw_when = str(args.when).strip()
+        parsed = parse_when_with_recurrence(f"{raw_when} {args.prompt}", tz=tz_name)
+        if parsed.ts is None:
+            return {"ok": False, "description": f"could not parse schedule time: {raw_when}"}
+        created, err = sched.add(
+            parsed.ts,
+            str(args.prompt),
+            created_tz=tz_name,
+            recurrence=parsed.recurrence,
+            recur_hour=parsed.hour,
+            recur_minute=parsed.minute,
+            recur_weekday=parsed.weekday,
+            thread_id=args.thread,
+        )
+        if created is None:
+            return {"ok": False, "description": err or "failed to create schedule"}
+        return {"ok": True, "schedule": dict(created)}
 
     return {"ok": False, "description": "unknown command"}
 

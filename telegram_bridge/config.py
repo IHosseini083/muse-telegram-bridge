@@ -565,6 +565,10 @@ class BridgePaths:
     def dashboard(self) -> Path:
         return self.state_dir / "dashboard.json"
 
+    @property
+    def schedules(self) -> Path:
+        return self.state_dir / "schedules.json"
+
 
 def validate_api_host(
     host: str,

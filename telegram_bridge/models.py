@@ -142,6 +142,7 @@ class InboxItem(TypedDict, total=False):
     topic_project: dict[str, Any]
     handoff_source: dict[str, Any]
     muse_action: dict[str, Any]
+    scheduled_job: dict[str, Any]
 
 
 class ThinkingRecord(TypedDict, total=False):
@@ -595,3 +596,22 @@ class PromptRecord(TypedDict, total=False):
     tags: list[str]
     shortcut: str
     updated_at: float
+
+
+class ScheduledJobRecord(TypedDict, total=False):
+    """Persisted scheduled agent-work job stored in `schedules.json`."""
+
+    id: str
+    prompt: str
+    next_ts: float
+    created_at: float
+    created_tz: str
+    recurrence: str | None
+    recur_hour: int
+    recur_minute: int
+    recur_weekday: int | None
+    paused: bool
+    done: bool
+    thread_id: int | None
+    last_run_ts: float
+    run_count: int

@@ -35,6 +35,7 @@ from telegram_bridge.domain.language import LanguageService
 from telegram_bridge.domain.presence import PresenceService
 from telegram_bridge.domain.reminders import ReminderService
 from telegram_bridge.domain.router import AlbumCollector, UpdateRouter
+from telegram_bridge.domain.scheduler import ScheduleService
 from telegram_bridge.domain.security import OwnerFirewall, SecretGuard
 from telegram_bridge.domain.thinking import ThinkingManager
 from telegram_bridge.domain.updater import (
@@ -156,6 +157,13 @@ class ListenerDaemon:
             heartbeat=self.heartbeat,
             presence=self.presence,
         )
+        self.scheduler = ScheduleService(
+            config,
+            self.store,
+            heartbeat=self.heartbeat,
+            presence=self.presence,
+            secret_guard=self.secret_guard,
+        )
         self.thinking = ThinkingManager(
             config,
             self.store,
@@ -197,6 +205,7 @@ class ListenerDaemon:
             presence=self.presence,
             updater=self.updater,
             digest=self.digest,
+            scheduler=self.scheduler,
         )
         self.callbacks = CallbackHandler(
             config,
@@ -497,6 +506,7 @@ class ListenerDaemon:
 
         self.reminders.tick(current_ts, _send_reminder_bounded)
         self.digest.tick(current_ts, _send_reminder_bounded)
+        self.scheduler.tick(current_ts, _send_reminder_bounded)
 
         # Sync global bot short description ONLY on verified Muse presence transitions.
         self.presence.sync_short_description(self.transport, now=current_ts, timeout=api_timeout)

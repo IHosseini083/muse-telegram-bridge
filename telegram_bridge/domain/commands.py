@@ -33,6 +33,7 @@ from telegram_bridge.domain.muse_continuity import MuseContinuityService
 from telegram_bridge.domain.presence import PresenceService
 from telegram_bridge.domain.prompt_library import find_prompt_by_shortcut
 from telegram_bridge.domain.reminders import ReminderService
+from telegram_bridge.domain.scheduler import ScheduleService
 from telegram_bridge.domain.security import SecretGuard
 from telegram_bridge.domain.thinking import ThinkingManager
 from telegram_bridge.domain.topic_projects import TopicProjectService
@@ -84,6 +85,8 @@ PRIVATE_ONLY_COMMANDS: frozenset[str] = frozenset(
         "/later",
         "/remind",
         "/reminders",
+        "/schedule",
+        "/schedules",
         "/digest",
         "/muse",
         "/topic",
@@ -118,6 +121,7 @@ class CommandHandler:
         digest: DigestService | None = None,
         topic_projects: TopicProjectService | None = None,
         muse_continuity: MuseContinuityService | None = None,
+        scheduler: ScheduleService | None = None,
     ) -> None:
         self.config = config
         self.store = store
@@ -145,6 +149,13 @@ class CommandHandler:
             reminders,
             heartbeat=self.heartbeat,
             presence=self.presence,
+        )
+        self.scheduler = scheduler or ScheduleService(
+            config,
+            store,
+            heartbeat=self.heartbeat,
+            presence=self.presence,
+            secret_guard=thinking.streamer.secret_guard,
         )
         self.topic_projects = topic_projects or TopicProjectService(
             config,
@@ -177,6 +188,7 @@ class CommandHandler:
             heartbeat=self.heartbeat,
             presence=self.presence,
             updater=updater,
+            scheduler=self.scheduler,
         )
         self.updater = updater
         self.registry = CommandRegistry()

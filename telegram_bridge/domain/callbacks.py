@@ -127,6 +127,7 @@ _PERSISTENT_PREFIXES: tuple[str, ...] = (
     "muse:",
     "pre:",
     "prf:",
+    "sch:",
 )
 
 _PRIVATE_ONLY_CALLBACK_PREFIXES: tuple[str, ...] = (
@@ -149,6 +150,7 @@ _PRIVATE_ONLY_CALLBACK_PREFIXES: tuple[str, ...] = (
     "pre:",
     "prf:",
     "rem:",
+    "sch:",
     "undo:",
     "lang:",
     "tz:",
@@ -464,6 +466,8 @@ class CallbackHandler:
             return self._handle_muse_action(chat_id, msg_id, data, thread_id=ctx.thread_id)
         if data.startswith("rem:"):
             return self._handle_reminder(chat_id, msg_id, data, msg=msg)
+        if data.startswith("sch:"):
+            return self._handle_schedule(chat_id, msg_id, data)
         if data.startswith("appr:"):
             return self._handle_approval(chat_id, msg_id, data)
         if data.startswith("cred_done:"):
@@ -2049,6 +2053,71 @@ class CallbackHandler:
             },
             no_log=True,
         )
+        return []
+
+    def _handle_schedule(self, chat_id: int | str, msg_id: Any, data: str) -> list[InboxItem]:
+        lang = self._lang()
+        scheduler = self.commands.scheduler
+        if data == "sch:list":
+            body, rows = scheduler.render_list_view(lang)
+            self._edit_or_send(chat_id, msg_id, body, rows)
+            return []
+        parts = data.split(":", 3)
+        if len(parts) < 3:
+            self.commands.send_local(chat_id, t("callback.stale", lang))
+            return []
+        act = parts[1]
+        if act == "snz" and len(parts) == 4 and parts[2] in ("15", "60", "tom"):
+            preset, jid = parts[2], parts[3]
+            updated = scheduler.snooze(jid, preset)
+            if updated is None:
+                self.commands.send_local(chat_id, t("schedule.not_found", lang))
+                return []
+            body, rows = scheduler.render_list_view(lang)
+            settings = self.store.get_settings()
+            zone, _tz_name, _ = resolve_owner_timezone(settings, self.config.timezone)
+            when = format_reminder_when(float(updated["next_ts"]), time.time(), zone, lang)
+            self._edit_or_send(chat_id, msg_id, f"{t('schedule.snoozed', lang, when=when)}\n\n{body}", rows)
+            return []
+        if len(parts) != 3:
+            self.commands.send_local(chat_id, t("callback.stale", lang))
+            return []
+        jid = parts[2]
+        if act == "pause":
+            if scheduler.toggle_pause(jid) is None:
+                self.commands.send_local(chat_id, t("schedule.not_found", lang))
+                return []
+            body, rows = scheduler.render_list_view(lang)
+            self._edit_or_send(chat_id, msg_id, body, rows)
+            return []
+        if act == "del":
+            if not scheduler.cancel(jid):
+                self.commands.send_local(chat_id, t("schedule.not_found", lang))
+                return []
+            body, rows = scheduler.render_list_view(lang)
+            self._edit_or_send(chat_id, msg_id, f"{t('schedule.cancelled', lang)}\n\n{body}", rows)
+            return []
+        if act == "snz_menu":
+            if not any(str(r.get("id")) == jid for r in scheduler.list_active()):
+                self.commands.send_local(chat_id, t("schedule.not_found", lang))
+                return []
+            self._edit_or_send(
+                chat_id,
+                msg_id,
+                t("schedule.snooze_pick", lang),
+                [
+                    [
+                        {"text": t("schedule.btn.snz_15", lang), "data": f"sch:snz:15:{jid}"},
+                        {"text": t("schedule.btn.snz_60", lang), "data": f"sch:snz:60:{jid}"},
+                    ],
+                    [
+                        {"text": t("schedule.btn.snz_tom", lang), "data": f"sch:snz:tom:{jid}"},
+                        {"text": t("schedule.btn.list", lang), "data": "sch:list"},
+                    ],
+                ],
+            )
+            return []
+        self.commands.send_local(chat_id, t("callback.stale", lang))
         return []
 
     def _handle_approval(self, chat_id: int | str, msg_id: Any, data: str) -> list[InboxItem]:

@@ -1242,6 +1242,47 @@ FA_CATALOG: dict[str, str] = {
     "bg_task.title.ok": "✅ <b>کار پس‌زمینه تمام شد:</b> {title}",
     "bg_task.title.failed": "❌ <b>کار پس‌زمینه ناموفق بود:</b> {title}",
     "bg_task.title.cancelled": "⏹ <b>کار پس‌زمینه لغو شد:</b> {title}",
+    # Item 13: /schedule agent jobs
+    "schedule.title": "🗓 <b>کارهای زمان‌بندی‌شده:</b>",
+    "schedule.empty": (
+        f"هنوز کاری زمان‌بندی نشده.\nمثال: <code>{LRI}/schedule 30m خلاصه اخبار{PDI}</code>"
+    ),
+    "schedule.paused_badge": "متوقف",
+    "schedule.created": "🗓 کار زمان‌بندی شد برای {when}:\n<i>{prompt}</i>",
+    "schedule.created_recur": "🔁 کار {recur} زمان‌بندی شد — نوبت بعدی {when}:\n<i>{prompt}</i>",
+    "schedule.cancelled": "🗑 کار زمان‌بندی‌شده لغو شد.",
+    "schedule.paused": "⏸ کار زمان‌بندی‌شده موقتاً متوقف شد.",
+    "schedule.resumed": "▶️ کار زمان‌بندی‌شده دوباره فعال شد.",
+    "schedule.snoozed": "⏰ به تعویق افتاد تا {when}.",
+    "schedule.snooze_pick": "⏰ این کار تا کی به تعویق بیفته؟",
+    "schedule.not_found": "این کار زمان‌بندی‌شده پیدا نشد یا قبلاً تمام شده.",
+    "schedule.limit_reached": f"سقف {LRI}30{PDI} کار زمان‌بندی‌شده فعاله؛ یکی را لغو کن.",
+    "schedule.missing_prompt": "زمان ({when}) را فهمیدم، ولی متن کار خالی است.",
+    "schedule.parse_error": (
+        "زمان «{bad}» را متوجه نشدم.\n"
+        f"مثال: <code>{LRI}/schedule 2h گزارش{PDI}</code> یا <code>{LRI}/schedule daily 09:00 بررسی{PDI}</code>"
+    ),
+    "schedule.usage": (
+        f"قالب: <code>{LRI}/schedule [زمان کار | list | pause # | resume # | snooze # 15|60|tom | cancel #]{PDI}</code>"
+    ),
+    "schedule.wake.hb_off": (
+        "<i>⚠️ ضربان خاموش است؛ تا وقتی Muse بیدار نشود، کار زمان‌بندی‌شده در صف می‌ماند.</i>"
+    ),
+    "schedule.wake.probe_ok": (
+        "<i>ℹ️ پایش فعال است، ولی بیدار شدن خودکار از خواب عمیق هنوز تأیید زنده نشده.</i>"
+    ),
+    "schedule.wake.probe_unverified": (
+        "<i>⚠️ بیدار شدن خودکار هنوز تأیید زنده نشده؛ در صورت خواب، کار پس از بیداری اجرا می‌شود.</i>"
+    ),
+    "schedule.triggered.body": "🗓 <b>کار زمان‌بندی‌شده در صف قرار گرفت</b>\n<i>{prompt}</i>\n{state_note}",
+    "schedule.triggered.online": "🟢 فعالیت Muse تازه است؛ به‌زودی برداشته می‌شود.",
+    "schedule.triggered.asleep": "🟡 فعلاً در صف است تا Muse بیدار شود.",
+    "schedule.btn.list": "🗓 فهرست",
+    "schedule.btn.cancel": "🗑 لغو",
+    "schedule.btn.snooze": "⏰ تعویق",
+    "schedule.btn.snz_15": "+۱۵ دقیقه",
+    "schedule.btn.snz_60": "+۱ ساعت",
+    "schedule.btn.snz_tom": "فردا ۰۹:۰۰",
 }
 
 EN_CATALOG: dict[str, str] = {
@@ -2407,6 +2448,47 @@ EN_CATALOG: dict[str, str] = {
     "bg_task.title.ok": "✅ <b>Background task finished:</b> {title}",
     "bg_task.title.failed": "❌ <b>Background task failed:</b> {title}",
     "bg_task.title.cancelled": "⏹ <b>Background task cancelled:</b> {title}",
+    # Item 13: /schedule agent jobs
+    "schedule.title": "🗓 <b>Scheduled agent tasks:</b>",
+    "schedule.empty": (
+        "No scheduled tasks yet.\nExample: <code>/schedule 30m summarize today's news</code>"
+    ),
+    "schedule.paused_badge": "paused",
+    "schedule.created": "🗓 Scheduled for {when}:\n<i>{prompt}</i>",
+    "schedule.created_recur": "🔁 Scheduled ({recur}) — next run {when}:\n<i>{prompt}</i>",
+    "schedule.cancelled": "🗑 Scheduled task cancelled.",
+    "schedule.paused": "⏸ Scheduled task paused.",
+    "schedule.resumed": "▶️ Scheduled task resumed.",
+    "schedule.snoozed": "⏰ Snoozed until {when}.",
+    "schedule.snooze_pick": "⏰ Snooze this scheduled task until when?",
+    "schedule.not_found": "That scheduled task was not found or already finished.",
+    "schedule.limit_reached": "Limit of 30 active scheduled tasks reached; cancel one first.",
+    "schedule.missing_prompt": "Got time ({when}), but the task prompt is missing.",
+    "schedule.parse_error": (
+        "Could not parse “{bad}”.\n"
+        "Example: <code>/schedule 2h status report</code> or <code>/schedule daily 09:00 check</code>"
+    ),
+    "schedule.usage": (
+        "Usage: <code>/schedule [when task | list | pause # | resume # | snooze # 15|60|tom | cancel #]</code>"
+    ),
+    "schedule.wake.hb_off": (
+        "<i>⚠️ Heartbeat is off; due tasks wait in queue until Muse wakes.</i>"
+    ),
+    "schedule.wake.probe_ok": (
+        "<i>ℹ️ Probe is active, though automatic wake from deep sleep is not yet proven live.</i>"
+    ),
+    "schedule.wake.probe_unverified": (
+        "<i>⚠️ Automatic wake is not yet proven live; if asleep, due tasks run after Muse wakes.</i>"
+    ),
+    "schedule.triggered.body": "🗓 <b>Scheduled task queued</b>\n<i>{prompt}</i>\n{state_note}",
+    "schedule.triggered.online": "🟢 Muse activity is fresh; it should be picked up shortly.",
+    "schedule.triggered.asleep": "🟡 Queued until Muse wakes up.",
+    "schedule.btn.list": "🗓 List",
+    "schedule.btn.cancel": "🗑 Cancel",
+    "schedule.btn.snooze": "⏰ Snooze",
+    "schedule.btn.snz_15": "+15m",
+    "schedule.btn.snz_60": "+1h",
+    "schedule.btn.snz_tom": "Tomorrow 09:00",
 }
 
 CATALOGS: dict[Locale, dict[str, str]] = {
@@ -2444,7 +2526,7 @@ class CommandMeta:
 
 
 COMMAND_CATALOG: tuple[CommandMeta, ...] = (
-    # conversation (9)
+    # conversation (10)
     CommandMeta(
         name="menu",
         group="conversation",
@@ -2502,6 +2584,15 @@ COMMAND_CATALOG: tuple[CommandMeta, ...] = (
         args_fa="10m متن",
         args_en="10m text",
         aliases=("remind",),
+    ),
+    CommandMeta(
+        name="schedule",
+        group="conversation",
+        desc_fa="🗓 کارهای زمان‌بندی‌شده",
+        desc_en="🗓 Scheduled agent tasks",
+        args_fa="[زمان کار]",
+        args_en="[when task]",
+        aliases=("schedules",),
     ),
     CommandMeta(
         name="reminders",
