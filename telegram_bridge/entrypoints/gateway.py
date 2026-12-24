@@ -12,6 +12,7 @@ from typing import Any
 from telegram_bridge import __version__
 from telegram_bridge.config import BridgeConfig
 from telegram_bridge.domain.approvals import ApprovalService
+from telegram_bridge.domain.digest import DigestService
 from telegram_bridge.domain.ephemeral import EphemeralMessenger
 from telegram_bridge.domain.language import LanguageService
 from telegram_bridge.domain.reminders import ReminderService
@@ -79,6 +80,12 @@ class TelegramGateway:
         self.language = language or LanguageService(store)
         self.ephemeral = EphemeralMessenger(
             config, store, transport, secret_guard=self.thinking.streamer.secret_guard
+        )
+        self.digest = DigestService(
+            config,
+            store,
+            self.reminders,
+            secret_guard=self.thinking.streamer.secret_guard,
         )
         self.metrics = metrics or MetricsStore(store)
         self._sleep = sleep_fn
@@ -373,6 +380,33 @@ class TelegramGateway:
             task=task,
             no_thinking=no_thinking,
             no_log=no_log,
+        )
+
+    def send_bg_task_notification(
+        self,
+        chat_id: int | str,
+        title: str,
+        *,
+        status: str = "ok",
+        summary: str = "",
+        duration_s: float | None = None,
+        task_id: str | None = None,
+        thread: int | str | None = None,
+        force_ring: bool = False,
+        now: float | None = None,
+    ) -> ApiResponse:
+        """Deliver a background-task completion notification honoring notify_bg_tasks."""
+        return self.digest.send_bg_task_notification(
+            self.transport,
+            chat_id,
+            title,
+            status=status,
+            summary=summary,
+            duration_s=duration_s,
+            task_id=task_id,
+            thread=thread,
+            force_ring=force_ring,
+            now=now,
         )
 
     def send_album(

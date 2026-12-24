@@ -11,9 +11,17 @@ from collections.abc import Mapping
 from typing import Any
 
 from telegram_bridge.config import (
+    DEFAULT_DIGEST_ENABLED,
+    DEFAULT_DIGEST_MAX_PER_DAY,
+    DEFAULT_DIGEST_NUDGE_MIN,
+    DEFAULT_DIGEST_QUIET_HOURS,
+    DEFAULT_DIGEST_TIME,
     DEFAULT_QUIET_FROM,
     DEFAULT_QUIET_TO,
     DEFAULT_STATUS_VERBOSITY,
+    DIGEST_MAX_PER_DAY_CHOICES,
+    DIGEST_NUDGE_CHOICES,
+    DIGEST_TIME_CHOICES,
     LENGTH_CHOICES,
     QUIET_HOUR_CHOICES,
     STATUS_VERBOSITY_LEVELS,
@@ -22,6 +30,9 @@ from telegram_bridge.config import (
     BridgeConfig,
     is_voice_env_disabled,
     normalize_bool_setting,
+    normalize_digest_max_per_day,
+    normalize_digest_nudge_min,
+    normalize_digest_time,
     normalize_status_verbosity,
     normalize_update_check_interval_hours,
     task_key,
@@ -112,6 +123,7 @@ _PERSISTENT_PREFIXES: tuple[str, ...] = (
     "onb:",
     "dash:",
     "topic:",
+    "dig:",
 )
 
 _PRIVATE_ONLY_CALLBACK_PREFIXES: tuple[str, ...] = (
@@ -145,6 +157,7 @@ _PRIVATE_ONLY_CALLBACK_PREFIXES: tuple[str, ...] = (
     "q:",
     "dash:",
     "topic:",
+    "dig:",
 )
 
 
@@ -433,6 +446,8 @@ class CallbackHandler:
             return self._handle_dashboard(chat_id, msg_id, data)
         if data.startswith("topic:"):
             return self._handle_topic_action(chat_id, msg_id, data)
+        if data.startswith("dig:"):
+            return self._handle_digest_action(chat_id, msg_id, data)
         if data.startswith("rem:"):
             return self._handle_reminder(chat_id, msg_id, data, msg=msg)
         if data.startswith("appr:"):
@@ -880,6 +895,8 @@ class CallbackHandler:
             "notify_approvals": "notifications",
             "notify_reminders": "notifications",
             "reminder_quiet_hours": "notifications",
+            "notify_bg_tasks": "notifications",
+            "notify_digest": "notifications",
             "effects": "notifications",
             "auto_update": "system",
             "auto_apply": "system",
@@ -2367,6 +2384,72 @@ class CallbackHandler:
             if ok:
                 body, rows = self.commands.history_cmds.render_topics_view(chat_id, lang, page=page)
                 self._edit_or_send(chat_id, msg_id, body, rows)
+            return []
+        self.commands.send_local(chat_id, t("callback.stale", lang))
+        return []
+
+    def _handle_digest_action(self, chat_id: int | str, msg_id: Any, data: str) -> list[InboxItem]:
+        lang = self._lang()
+        digest = self.commands.digest
+        if data == "dig:open":
+            body, rows = digest.render_settings_panel(lang)
+            self._edit_or_send(chat_id, msg_id, body, rows)
+            return []
+        if data == "dig:toggle":
+            cur = bool(self.store.get_settings().get("digest_enabled", DEFAULT_DIGEST_ENABLED))
+            self.store.update_settings({"digest_enabled": not cur})
+            body, rows = digest.render_settings_panel(lang)
+            self._edit_or_send(chat_id, msg_id, body, rows)
+            return []
+        if data == "dig:quiet":
+            cur_q = bool(
+                self.store.get_settings().get("digest_quiet_hours", DEFAULT_DIGEST_QUIET_HOURS)
+            )
+            self.store.update_settings({"digest_quiet_hours": not cur_q})
+            body, rows = digest.render_settings_panel(lang)
+            self._edit_or_send(chat_id, msg_id, body, rows)
+            return []
+        if data == "dig:time":
+            cur_t = normalize_digest_time(
+                self.store.get_settings().get("digest_time", DEFAULT_DIGEST_TIME)
+            )
+            idx = DIGEST_TIME_CHOICES.index(cur_t) if cur_t in DIGEST_TIME_CHOICES else 0
+            nxt = DIGEST_TIME_CHOICES[(idx + 1) % len(DIGEST_TIME_CHOICES)]
+            self.store.update_settings({"digest_time": nxt})
+            body, rows = digest.render_settings_panel(lang)
+            self._edit_or_send(chat_id, msg_id, body, rows)
+            return []
+        if data == "dig:nudge":
+            cur_n = normalize_digest_nudge_min(
+                self.store.get_settings().get("digest_nudge_min", DEFAULT_DIGEST_NUDGE_MIN)
+            )
+            idx = DIGEST_NUDGE_CHOICES.index(cur_n) if cur_n in DIGEST_NUDGE_CHOICES else 0
+            nxt_n = DIGEST_NUDGE_CHOICES[(idx + 1) % len(DIGEST_NUDGE_CHOICES)]
+            self.store.update_settings({"digest_nudge_min": nxt_n})
+            body, rows = digest.render_settings_panel(lang)
+            self._edit_or_send(chat_id, msg_id, body, rows)
+            return []
+        if data == "dig:cap":
+            cur_c = normalize_digest_max_per_day(
+                self.store.get_settings().get("digest_max_per_day", DEFAULT_DIGEST_MAX_PER_DAY)
+            )
+            idx = (
+                DIGEST_MAX_PER_DAY_CHOICES.index(cur_c)
+                if cur_c in DIGEST_MAX_PER_DAY_CHOICES
+                else 0
+            )
+            nxt_c = DIGEST_MAX_PER_DAY_CHOICES[(idx + 1) % len(DIGEST_MAX_PER_DAY_CHOICES)]
+            self.store.update_settings({"digest_max_per_day": nxt_c})
+            body, rows = digest.render_settings_panel(lang)
+            self._edit_or_send(chat_id, msg_id, body, rows)
+            return []
+        if data == "dig:now":
+            body, rows = digest.render_morning_brief(lang, preview=True)
+            self.commands.send_local(chat_id, body, buttons=rows)
+            return []
+        if data == "dig:mute_today":
+            digest.mute_today()
+            self._edit_or_send(chat_id, msg_id, t("digest.muted_today", lang), [])
             return []
         self.commands.send_local(chat_id, t("callback.stale", lang))
         return []

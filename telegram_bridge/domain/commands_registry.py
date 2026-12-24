@@ -8,6 +8,7 @@ from typing import Any
 
 from telegram_bridge.config import BridgeConfig
 from telegram_bridge.domain.approvals import ApprovalService
+from telegram_bridge.domain.digest import DigestService
 from telegram_bridge.domain.heartbeat import HeartbeatService
 from telegram_bridge.domain.language import LanguageService
 from telegram_bridge.domain.presence import PresenceService
@@ -123,6 +124,7 @@ class CommandContext:
     store: StateStore
     transport: TelegramTransport
     reminders: ReminderService
+    digest: DigestService
     approvals: ApprovalService
     thinking: ThinkingManager
     language: LanguageService

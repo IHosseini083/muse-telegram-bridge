@@ -96,6 +96,12 @@ $TG audio --chat "$CHAT_ID" --path ./track.mp3 --title "Summary" --performer "Bu
 $TG video-note --chat "$CHAT_ID" --path ./note.mp4
 $TG sticker --chat "$CHAT_ID" --file-id "$STICKER_ID" --emoji "👍"
 $TG location --chat "$CHAT_ID" --lat 35.6892 --lon 51.3890
+
+# Background-task completion notifications & morning brief items
+$TG bg-notify --chat "$CHAT_ID" --title "Nightly build" --status ok --duration 95 --summary "All checks green"
+$TG digest-add --kind class --title "Linear Algebra" --detail "Room 204"
+$TG digest-status
+$TG digest-clear --all
 ```
 
 ### Topics, Heartbeat Probe Provisioning, & History

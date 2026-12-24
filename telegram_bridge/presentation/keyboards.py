@@ -11,6 +11,8 @@ from telegram_bridge.config import (
     DEFAULT_EPHEMERAL,
     DEFAULT_NOTIFY_ANSWERS,
     DEFAULT_NOTIFY_APPROVALS,
+    DEFAULT_NOTIFY_BG_TASKS,
+    DEFAULT_NOTIFY_DIGEST,
     DEFAULT_NOTIFY_REMINDERS,
     DEFAULT_QUIET_FROM,
     DEFAULT_QUIET_TO,
@@ -658,6 +660,24 @@ def build_settings_buttons(
                         on=_on(settings.get("reminder_quiet_hours", DEFAULT_REMINDER_QUIET_HOURS)),
                     ),
                     "data": "set:reminder_quiet_hours",
+                },
+            ],
+            [
+                {
+                    "text": t(
+                        "settings.notify_bg_tasks",
+                        ui_lang,
+                        on=_on(settings.get("notify_bg_tasks", DEFAULT_NOTIFY_BG_TASKS)),
+                    ),
+                    "data": "set:notify_bg_tasks",
+                },
+                {
+                    "text": t(
+                        "settings.notify_digest",
+                        ui_lang,
+                        on=_on(settings.get("notify_digest", DEFAULT_NOTIFY_DIGEST)),
+                    ),
+                    "data": "set:notify_digest",
                 },
             ],
             [
