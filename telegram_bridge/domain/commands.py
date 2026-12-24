@@ -28,6 +28,7 @@ from telegram_bridge.domain.commands_update import UpdateCommands
 from telegram_bridge.domain.digest import DigestService
 from telegram_bridge.domain.heartbeat import HeartbeatService
 from telegram_bridge.domain.language import LanguageService
+from telegram_bridge.domain.muse_continuity import MuseContinuityService
 from telegram_bridge.domain.presence import PresenceService
 from telegram_bridge.domain.reminders import ReminderService
 from telegram_bridge.domain.thinking import ThinkingManager
@@ -81,6 +82,7 @@ PRIVATE_ONLY_COMMANDS: frozenset[str] = frozenset(
         "/remind",
         "/reminders",
         "/digest",
+        "/muse",
         "/topic",
         "/topics",
         "/new",
@@ -112,6 +114,7 @@ class CommandHandler:
         updater: Any = None,
         digest: DigestService | None = None,
         topic_projects: TopicProjectService | None = None,
+        muse_continuity: MuseContinuityService | None = None,
     ) -> None:
         self.config = config
         self.store = store
@@ -146,6 +149,12 @@ class CommandHandler:
             transport,
             secret_guard=thinking.streamer.secret_guard,
         )
+        self.muse_continuity = muse_continuity or MuseContinuityService(
+            config,
+            store,
+            transport,
+            secret_guard=thinking.streamer.secret_guard,
+        )
         self.ctx = CommandContext(
             config=config,
             store=store,
@@ -153,6 +162,7 @@ class CommandHandler:
             reminders=reminders,
             digest=self.digest,
             topic_projects=self.topic_projects,
+            muse_continuity=self.muse_continuity,
             approvals=approvals,
             thinking=thinking,
             language=self.language,

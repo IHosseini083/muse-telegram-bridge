@@ -11,6 +11,7 @@ from telegram_bridge.domain.approvals import ApprovalService
 from telegram_bridge.domain.digest import DigestService
 from telegram_bridge.domain.heartbeat import HeartbeatService
 from telegram_bridge.domain.language import LanguageService
+from telegram_bridge.domain.muse_continuity import MuseContinuityService
 from telegram_bridge.domain.presence import PresenceService
 from telegram_bridge.domain.reminders import ReminderService
 from telegram_bridge.domain.thinking import ThinkingManager
@@ -127,6 +128,7 @@ class CommandContext:
     reminders: ReminderService
     digest: DigestService
     topic_projects: TopicProjectService
+    muse_continuity: MuseContinuityService
     approvals: ApprovalService
     thinking: ThinkingManager
     language: LanguageService

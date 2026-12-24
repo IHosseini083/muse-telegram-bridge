@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from telegram_bridge.config import BridgeConfig
+from telegram_bridge.domain.muse_continuity import extract_file_id
 from telegram_bridge.domain.security import SecretGuard
 from telegram_bridge.domain.thinking import ThinkingManager
 from telegram_bridge.domain.voice import is_voice_locked
@@ -120,6 +121,7 @@ class GatewayMedia:
         resolve_thread_fn: Callable[[int | str, int | str | None, int | str | None], int | None],
         send_text_fn: Callable[..., ApiResponse],
         secret_guard: SecretGuard | None = None,
+        record_provenance_fn: Callable[..., Any] | None = None,
     ) -> None:
         self.config = config
         self.store = store
@@ -128,6 +130,7 @@ class GatewayMedia:
         self._resolve_thread = resolve_thread_fn
         self._send_text = send_text_fn
         self.secret_guard = secret_guard or thinking.streamer.secret_guard
+        self._record_provenance = record_provenance_fn
 
     def _has_media_secret(
         self,
@@ -316,6 +319,16 @@ class GatewayMedia:
                 extra["disable_notification"] = True
 
             res = self.transport.upload_file(method, chat_id, kind, fpath, extra, no_log=no_log)
+            if res.get("ok") and not no_log and self._record_provenance is not None:
+                sent_fid = extract_file_id(res)
+                if sent_fid:
+                    self._record_provenance(
+                        sent_fid,
+                        source="worker",
+                        workspace_path=fpath.name,
+                        thread_id=resolved_thread,
+                        name=title or fpath.name,
+                    )
             log_event(
                 _LOGGER,
                 logging.INFO if res.get("ok") else logging.WARNING,

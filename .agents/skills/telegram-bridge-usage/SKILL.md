@@ -91,6 +91,13 @@ $TG topic-close-summary --thread "$THREAD_ID" --summary "Done; handed off to mai
 $TG topic-close --thread "$THREAD_ID"
 $TG topic-reopen --thread "$THREAD_ID"
 
+# Muse app continuity & file provenance
+$TG muse-status
+$TG muse-sync --file ./muse_snapshot.json
+$TG muse-upsert --kind artifact --id art-1 --title "Report" --space "Ops" --path ./report.pdf
+$TG muse-link-thread --thread "$THREAD_ID" --url "https://app.example/thread/123"
+$TG file-provenance --file-id "$FILE_ID" --source worker --workspace-path "report.pdf" --thread "$THREAD_ID"
+
 # Voice replies (only when item prefs.reply_with_voice is true; TTS audio file required)
 $TG voice-mode --chat "$CHAT_ID"
 $TG voice --chat "$CHAT_ID" --path ./reply.ogg --reply-to "$MSG_ID"

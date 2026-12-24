@@ -279,6 +279,41 @@ def build_arg_parser(default_owner_id: int) -> argparse.ArgumentParser:
     tcsum.add_argument("--summary", default="")
     tcsum.add_argument("--no-handoff", action="store_true")
 
+    msync = sub.add_parser("muse-sync")
+    msync.add_argument("--file", required=True)
+    msync.add_argument("--allow-outside-workspace", action="store_true")
+
+    mup = sub.add_parser("muse-upsert")
+    mup.add_argument("--kind", required=True, choices=["space", "goal", "artifact"])
+    mup.add_argument("--id", required=True)
+    mup.add_argument("--title", required=True)
+    mup.add_argument("--summary", default="")
+    mup.add_argument("--status", default="")
+    mup.add_argument("--space", default="")
+    mup.add_argument("--path", default="")
+    mup.add_argument("--file-id", default="")
+    mup.add_argument("--url", default="")
+    mup.add_argument("--item-kind", default="")
+    mup.add_argument("--progress", default="")
+    mup.add_argument("--due", default="")
+
+    mlt = sub.add_parser("muse-link-thread")
+    mlt.add_argument("--thread", required=True)
+    mlt.add_argument("--url", required=True)
+    mlt.add_argument("--space", default="")
+    mlt.add_argument("--label", default="")
+
+    sub.add_parser("muse-status")
+
+    fp = sub.add_parser("file-provenance")
+    fp.add_argument("--file-id", required=True)
+    fp.add_argument("--source", default="cli")
+    fp.add_argument("--workspace-path", default="")
+    fp.add_argument("--thread")
+    fp.add_argument("--space", default="")
+    fp.add_argument("--url", default="")
+    fp.add_argument("--name", default="")
+
     rm = sub.add_parser("remind")
     rm.add_argument("--when", required=True)
     rm.add_argument("--text", required=True)
@@ -1049,6 +1084,74 @@ def dispatch_cli(gateway: TelegramGateway, args: argparse.Namespace) -> ApiRespo
             lang=ui_lang,
             custom_summary=str(args.summary or ""),
             post_handoff=not bool(args.no_handoff),
+        )
+
+    if cmd == "muse-status":
+        return {"ok": True, **gateway.muse_continuity.status_snapshot()}
+
+    if cmd == "muse-sync":
+        try:
+            safe_sync_path = validate_cli_path(
+                args.file,
+                gateway.config,
+                allow_outside_workspace=bool(args.allow_outside_workspace),
+            )
+        except SecurityError as exc:
+            return {
+                "ok": False,
+                "error_class": ErrorClass.FORBIDDEN.value,
+                "description": str(exc),
+            }
+        try:
+            raw_json = json.loads(safe_sync_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            return {"ok": False, "description": f"cannot read sync file: {exc}"}
+        if not isinstance(raw_json, dict):
+            return {"ok": False, "description": "sync file must contain a JSON object"}
+        return gateway.muse_continuity.sync_snapshot(raw_json)
+
+    if cmd == "muse-upsert":
+        return gateway.muse_continuity.upsert_item(
+            str(args.kind),
+            str(args.id),
+            str(args.title),
+            summary=str(args.summary or ""),
+            status=str(args.status or ""),
+            space=str(args.space or ""),
+            path=str(args.path or ""),
+            file_id=str(args.file_id or ""),
+            url=str(args.url or ""),
+            item_kind=str(args.item_kind or ""),
+            progress=str(args.progress or ""),
+            due=str(args.due or ""),
+        )
+
+    if cmd == "muse-link-thread":
+        raw_tid = str(args.thread).strip()
+        if not raw_tid.isdigit() or int(raw_tid) <= 0:
+            return {"ok": False, "description": "invalid --thread"}
+        return gateway.muse_continuity.link_thread(
+            int(raw_tid),
+            str(args.url or ""),
+            space=str(args.space or ""),
+            label=str(args.label or ""),
+        )
+
+    if cmd == "file-provenance":
+        tid_opt: int | None = None
+        if args.thread is not None:
+            raw_tid = str(args.thread).strip()
+            if not raw_tid.isdigit() or int(raw_tid) <= 0:
+                return {"ok": False, "description": "invalid --thread"}
+            tid_opt = int(raw_tid)
+        return gateway.muse_continuity.record_file_provenance(
+            str(args.file_id or ""),
+            source=str(args.source or "cli"),
+            workspace_path=str(args.workspace_path or ""),
+            thread_id=tid_opt,
+            space=str(args.space or ""),
+            app_url=str(args.url or ""),
+            name=str(args.name or ""),
         )
 
     if cmd == "remind":

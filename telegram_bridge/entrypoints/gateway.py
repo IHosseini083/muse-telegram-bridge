@@ -15,6 +15,7 @@ from telegram_bridge.domain.approvals import ApprovalService
 from telegram_bridge.domain.digest import DigestService
 from telegram_bridge.domain.ephemeral import EphemeralMessenger
 from telegram_bridge.domain.language import LanguageService
+from telegram_bridge.domain.muse_continuity import MuseContinuityService
 from telegram_bridge.domain.reminders import ReminderService
 from telegram_bridge.domain.thinking import ThinkingManager
 from telegram_bridge.domain.topic_projects import TopicProjectService
@@ -94,6 +95,12 @@ class TelegramGateway:
             transport,
             secret_guard=self.thinking.streamer.secret_guard,
         )
+        self.muse_continuity = MuseContinuityService(
+            config,
+            store,
+            transport,
+            secret_guard=self.thinking.streamer.secret_guard,
+        )
         self.metrics = metrics or MetricsStore(store)
         self._sleep = sleep_fn
         self._clock = clock_fn
@@ -117,6 +124,7 @@ class TelegramGateway:
             resolve_thread_fn=self.sender.resolve_thread,
             send_text_fn=self.send_text,
             secret_guard=self.thinking.streamer.secret_guard,
+            record_provenance_fn=self.muse_continuity.record_file_provenance,
         )
 
     def _resolve_thread(

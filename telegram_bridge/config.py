@@ -434,6 +434,14 @@ class BridgePaths:
         return self.state_dir / "topic_projects.json"
 
     @property
+    def muse_continuity(self) -> Path:
+        return self.state_dir / "muse_continuity.json"
+
+    @property
+    def file_provenance(self) -> Path:
+        return self.state_dir / "file_provenance.json"
+
+    @property
     def sent_msgs(self) -> Path:
         return self.state_dir / "sent_msgs.jsonl"
 

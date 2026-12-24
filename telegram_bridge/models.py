@@ -140,6 +140,7 @@ class InboxItem(TypedDict, total=False):
     probe_action: dict[str, Any]
     topic_project: dict[str, Any]
     handoff_source: dict[str, Any]
+    muse_action: dict[str, Any]
 
 
 class ThinkingRecord(TypedDict, total=False):
@@ -513,3 +514,72 @@ class TopicProjectRecord(TypedDict, total=False):
     closed_at: float | None
     updated_at: float
     handoff_message_id: int | None
+
+
+class MuseSpaceRecord(TypedDict, total=False):
+    """Synced Muse app space summary stored in `muse_continuity.json`."""
+
+    id: str
+    title: str
+    summary: str
+    url: str
+    updated_at: float
+
+
+class MuseGoalRecord(TypedDict, total=False):
+    """Synced Muse app goal summary stored in `muse_continuity.json`."""
+
+    id: str
+    title: str
+    status: str
+    progress: str
+    due: str
+    space: str
+    url: str
+    updated_at: float
+
+
+class MuseArtifactRecord(TypedDict, total=False):
+    """Synced Muse app artifact metadata stored in `muse_continuity.json`."""
+
+    id: str
+    title: str
+    kind: str
+    space: str
+    path: str
+    file_id: str
+    url: str
+    summary: str
+    updated_at: float
+
+
+class MuseThreadLinkRecord(TypedDict, total=False):
+    """Optional Telegram-topic to Muse-app thread link."""
+
+    url: str
+    space: str
+    label: str
+    updated_at: float
+
+
+class MuseContinuityState(TypedDict, total=False):
+    """Persisted worker-synced Muse app continuity snapshot."""
+
+    spaces: list[MuseSpaceRecord]
+    goals: list[MuseGoalRecord]
+    artifacts: list[MuseArtifactRecord]
+    thread_links: dict[str, MuseThreadLinkRecord]
+    last_synced_at: float
+
+
+class FileProvenanceRecord(TypedDict, total=False):
+    """Provenance metadata for a file sent to Telegram, keyed by `file_id`."""
+
+    file_id: str
+    source: str
+    workspace_path: str
+    thread_id: int | None
+    space: str
+    app_url: str
+    name: str
+    ts: float
