@@ -27,6 +27,7 @@ from telegram_bridge.domain.security import (
     validate_cli_path,
     validate_https_url,
 )
+from telegram_bridge.domain.voice import is_voice_locked, resolve_voice_reply_mode
 from telegram_bridge.errors import ErrorClass, SecurityError, StateError, ValidationError
 from telegram_bridge.presentation.i18n import bidi_ltr, t
 from telegram_bridge.state.store import StateStore
@@ -128,6 +129,64 @@ def build_arg_parser(default_owner_id: int) -> argparse.ArgumentParser:
     al.add_argument("--reply-to")
     al.add_argument("--thread")
     al.add_argument("--allow-outside-workspace", action="store_true")
+
+    vc = sub.add_parser("voice")
+    vc.add_argument("--chat", required=True)
+    vc.add_argument("--path", required=True)
+    vc.add_argument("--caption")
+    vc.add_argument("--duration", type=int)
+    vc.add_argument("--reply-to")
+    vc.add_argument("--thread")
+    vc.add_argument("--task")
+    vc.add_argument("--allow-outside-workspace", action="store_true")
+
+    au = sub.add_parser("audio")
+    au.add_argument("--chat", required=True)
+    au.add_argument("--path", required=True)
+    au.add_argument("--caption")
+    au.add_argument("--duration", type=int)
+    au.add_argument("--performer")
+    au.add_argument("--title")
+    au.add_argument("--reply-to")
+    au.add_argument("--thread")
+    au.add_argument("--task")
+    au.add_argument("--allow-outside-workspace", action="store_true")
+
+    vn = sub.add_parser("video-note")
+    vn.add_argument("--chat", required=True)
+    vn.add_argument("--path", required=True)
+    vn.add_argument("--duration", type=int)
+    vn.add_argument("--length", type=int)
+    vn.add_argument("--reply-to")
+    vn.add_argument("--thread")
+    vn.add_argument("--task")
+    vn.add_argument("--allow-outside-workspace", action="store_true")
+
+    st = sub.add_parser("sticker")
+    st.add_argument("--chat", required=True)
+    st.add_argument("--path")
+    st.add_argument("--file-id")
+    st.add_argument("--emoji")
+    st.add_argument("--reply-to")
+    st.add_argument("--thread")
+    st.add_argument("--task")
+    st.add_argument("--allow-outside-workspace", action="store_true")
+
+    loc = sub.add_parser("location")
+    loc.add_argument("--chat", required=True)
+    loc.add_argument("--lat", type=float, required=True)
+    loc.add_argument("--lon", type=float, required=True)
+    loc.add_argument("--accuracy", type=float)
+    loc.add_argument("--live-period", type=int)
+    loc.add_argument("--heading", type=int)
+    loc.add_argument("--proximity-radius", type=int)
+    loc.add_argument("--reply-to")
+    loc.add_argument("--thread")
+    loc.add_argument("--task")
+
+    vm = sub.add_parser("voice-mode")
+    vm.add_argument("--chat", default=str(default_owner_id))
+    vm.add_argument("--mode", choices=("off", "auto", "always", "clear"))
 
     co = sub.add_parser("code")
     co.add_argument("--chat", required=True)
@@ -472,6 +531,141 @@ def dispatch_cli(gateway: TelegramGateway, args: argparse.Namespace) -> ApiRespo
             reply_to=args.reply_to,
             thread=args.thread,
         )
+
+    if cmd in ("voice", "audio", "video-note"):
+        try:
+            safe_path = validate_cli_path(
+                args.path,
+                gateway.config,
+                for_write=False,
+                allow_outside_workspace=bool(getattr(args, "allow_outside_workspace", False)),
+            )
+        except SecurityError as exc:
+            return {
+                "ok": False,
+                "error_class": ErrorClass.FORBIDDEN.value,
+                "description": str(exc),
+            }
+        if cmd == "voice":
+            return gateway.send_voice(
+                args.chat,
+                safe_path,
+                caption=args.caption,
+                duration=args.duration,
+                reply_to=args.reply_to,
+                thread=args.thread,
+                task=args.task,
+            )
+        if cmd == "audio":
+            return gateway.send_audio(
+                args.chat,
+                safe_path,
+                caption=args.caption,
+                duration=args.duration,
+                performer=args.performer,
+                title=args.title,
+                reply_to=args.reply_to,
+                thread=args.thread,
+                task=args.task,
+            )
+        return gateway.send_video_note(
+            args.chat,
+            safe_path,
+            duration=args.duration,
+            length=args.length,
+            reply_to=args.reply_to,
+            thread=args.thread,
+            task=args.task,
+        )
+
+    if cmd == "sticker":
+        safe_sticker_path: Path | None = None
+        if args.path is not None and str(args.path).strip() != "":
+            try:
+                safe_sticker_path = validate_cli_path(
+                    args.path,
+                    gateway.config,
+                    for_write=False,
+                    allow_outside_workspace=bool(getattr(args, "allow_outside_workspace", False)),
+                )
+            except SecurityError as exc:
+                return {
+                    "ok": False,
+                    "error_class": ErrorClass.FORBIDDEN.value,
+                    "description": str(exc),
+                }
+        return gateway.send_sticker(
+            args.chat,
+            path=safe_sticker_path,
+            file_id=args.file_id,
+            emoji=args.emoji,
+            reply_to=args.reply_to,
+            thread=args.thread,
+            task=args.task,
+        )
+
+    if cmd == "location":
+        return gateway.send_location(
+            args.chat,
+            args.lat,
+            args.lon,
+            horizontal_accuracy=args.accuracy,
+            live_period=args.live_period,
+            heading=args.heading,
+            proximity_alert_radius=args.proximity_radius,
+            reply_to=args.reply_to,
+            thread=args.thread,
+            task=args.task,
+        )
+
+    if cmd == "voice-mode":
+        target_chat = str(args.chat).strip()
+        if not gateway.store.is_chat_allowed(target_chat):
+            return {
+                "ok": False,
+                "error_class": ErrorClass.FORBIDDEN.value,
+                "description": "chat is not allowed",
+            }
+        settings = gateway.store.get_settings()
+        locked = is_voice_locked(settings)
+        if args.mode is None:
+            raw_chats = settings.get("voice_reply_chats")
+            is_owner_chat = target_chat == str(gateway.config.owner_id)
+            if is_owner_chat:
+                stored_mode: str | None = str(settings.get("voice_reply_mode") or "off")
+            elif isinstance(raw_chats, dict) and target_chat in raw_chats:
+                stored_mode = str(raw_chats[target_chat])
+            else:
+                stored_mode = None
+            return {
+                "ok": True,
+                "chat_id": target_chat,
+                "voice_lock": locked,
+                "effective_mode": resolve_voice_reply_mode(
+                    settings, target_chat, owner_id=gateway.config.owner_id
+                ),
+                "stored_mode": stored_mode,
+            }
+        if args.mode in ("auto", "always") and locked:
+            return {
+                "ok": False,
+                "voice_locked": True,
+                "error_class": ErrorClass.FORBIDDEN.value,
+                "description": "voice replies cannot be enabled while voice_lock is enabled",
+            }
+        updated = gateway.store.set_voice_reply_mode(
+            None if args.mode == "clear" else args.mode,
+            chat_id=target_chat,
+        )
+        return {
+            "ok": True,
+            "chat_id": target_chat,
+            "voice_lock": is_voice_locked(updated),
+            "effective_mode": resolve_voice_reply_mode(
+                updated, target_chat, owner_id=gateway.config.owner_id
+            ),
+            "mode": args.mode,
+        }
 
     if cmd == "code":
         try:

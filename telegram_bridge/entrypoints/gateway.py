@@ -206,8 +206,13 @@ class TelegramGateway:
         no_log: bool = False,
         task: int | str | None = None,
         no_thinking: bool = False,
+        duration: int | None = None,
+        performer: str | None = None,
+        title: str | None = None,
+        length: int | None = None,
+        emoji: str | None = None,
     ) -> ApiResponse:
-        """Upload a photo, video, animation, or document with clean thinking cleanup."""
+        """Upload media (photo/video/animation/document/voice/audio/video_note/sticker)."""
         return self.media.send_media(
             chat_id,
             kind,
@@ -220,6 +225,154 @@ class TelegramGateway:
             no_log=no_log,
             task=task,
             no_thinking=no_thinking,
+            duration=duration,
+            performer=performer,
+            title=title,
+            length=length,
+            emoji=emoji,
+        )
+
+    def send_voice(
+        self,
+        chat_id: int | str,
+        path: str | Path,
+        *,
+        caption: str | None = None,
+        duration: int | None = None,
+        reply_to: int | str | None = None,
+        thread: int | str | None = None,
+        task: int | str | None = None,
+        no_thinking: bool = False,
+        no_log: bool = False,
+    ) -> ApiResponse:
+        """Upload a voice message (blocked when voice_lock or TG_NO_VOICE=1 is active)."""
+        return self.media.send_media(
+            chat_id,
+            "voice",
+            path,
+            caption=caption,
+            duration=duration,
+            reply_to=reply_to,
+            thread=thread,
+            task=task,
+            no_thinking=no_thinking,
+            no_log=no_log,
+        )
+
+    def send_audio(
+        self,
+        chat_id: int | str,
+        path: str | Path,
+        *,
+        caption: str | None = None,
+        duration: int | None = None,
+        performer: str | None = None,
+        title: str | None = None,
+        reply_to: int | str | None = None,
+        thread: int | str | None = None,
+        task: int | str | None = None,
+        no_thinking: bool = False,
+        no_log: bool = False,
+    ) -> ApiResponse:
+        """Upload an audio track with optional duration, performer, and title."""
+        return self.media.send_media(
+            chat_id,
+            "audio",
+            path,
+            caption=caption,
+            duration=duration,
+            performer=performer,
+            title=title,
+            reply_to=reply_to,
+            thread=thread,
+            task=task,
+            no_thinking=no_thinking,
+            no_log=no_log,
+        )
+
+    def send_video_note(
+        self,
+        chat_id: int | str,
+        path: str | Path,
+        *,
+        duration: int | None = None,
+        length: int | None = None,
+        reply_to: int | str | None = None,
+        thread: int | str | None = None,
+        task: int | str | None = None,
+        no_thinking: bool = False,
+        no_log: bool = False,
+    ) -> ApiResponse:
+        """Upload a round video note with optional duration and square side length."""
+        return self.media.send_media(
+            chat_id,
+            "video_note",
+            path,
+            duration=duration,
+            length=length,
+            reply_to=reply_to,
+            thread=thread,
+            task=task,
+            no_thinking=no_thinking,
+            no_log=no_log,
+        )
+
+    def send_sticker(
+        self,
+        chat_id: int | str,
+        *,
+        path: str | Path | None = None,
+        file_id: str | None = None,
+        emoji: str | None = None,
+        reply_to: int | str | None = None,
+        thread: int | str | None = None,
+        task: int | str | None = None,
+        no_thinking: bool = False,
+        no_log: bool = False,
+    ) -> ApiResponse:
+        """Send a sticker via local path or Telegram file_id."""
+        return self.media.send_sticker(
+            chat_id,
+            path=path,
+            file_id=file_id,
+            emoji=emoji,
+            reply_to=reply_to,
+            thread=thread,
+            task=task,
+            no_thinking=no_thinking,
+            no_log=no_log,
+        )
+
+    def send_location(
+        self,
+        chat_id: int | str,
+        latitude: float,
+        longitude: float,
+        *,
+        horizontal_accuracy: float | None = None,
+        live_period: int | None = None,
+        heading: int | None = None,
+        proximity_alert_radius: int | None = None,
+        reply_to: int | str | None = None,
+        thread: int | str | None = None,
+        task: int | str | None = None,
+        no_thinking: bool = False,
+        no_log: bool = False,
+    ) -> ApiResponse:
+        """Send a validated geographic location message."""
+        return self.media.send_location(
+            chat_id,
+            latitude,
+            longitude,
+            horizontal_accuracy=horizontal_accuracy,
+            live_period=live_period,
+            heading=heading,
+            proximity_alert_radius=proximity_alert_radius,
+            reply_to=reply_to,
+            thread=thread,
+            task=task,
+            no_thinking=no_thinking,
+            no_log=no_log,
         )
 
     def send_album(

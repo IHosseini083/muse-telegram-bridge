@@ -16,6 +16,7 @@ import importlib
 import io
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -727,6 +728,16 @@ ALLOWED_API_METHODS: dict[str, MethodSchema] = {
             "height": "int",
         },
     ),
+    "sendAudio": MethodSchema(
+        required=frozenset({"chat_id", "audio"}),
+        fields={
+            **_COMMON_MEDIA_FIELDS,
+            "audio": "str",
+            "duration": "int",
+            "performer": "str",
+            "title": "str",
+        },
+    ),
     "sendChatAction": MethodSchema(
         required=frozenset({"chat_id", "action"}),
         fields={"chat_id": "chat_id", "action": "str", "message_thread_id": "int"},
@@ -737,6 +748,18 @@ ALLOWED_API_METHODS: dict[str, MethodSchema] = {
             **_COMMON_MEDIA_FIELDS,
             "document": "str",
             "disable_content_type_detection": "bool",
+        },
+    ),
+    "sendLocation": MethodSchema(
+        required=frozenset({"chat_id", "latitude", "longitude"}),
+        fields={
+            **_COMMON_SEND_FIELDS,
+            "latitude": "number",
+            "longitude": "number",
+            "horizontal_accuracy": "number",
+            "live_period": "int",
+            "heading": "int",
+            "proximity_alert_radius": "int",
         },
     ),
     "sendMediaGroup": MethodSchema(
@@ -820,6 +843,14 @@ ALLOWED_API_METHODS: dict[str, MethodSchema] = {
             "keep_on_stop": "bool",
         },
     ),
+    "sendSticker": MethodSchema(
+        required=frozenset({"chat_id", "sticker"}),
+        fields={
+            **_COMMON_SEND_FIELDS,
+            "sticker": "str",
+            "emoji": "str",
+        },
+    ),
     "sendVideo": MethodSchema(
         required=frozenset({"chat_id", "video"}),
         fields={
@@ -831,6 +862,23 @@ ALLOWED_API_METHODS: dict[str, MethodSchema] = {
             "duration": "int",
             "width": "int",
             "height": "int",
+        },
+    ),
+    "sendVideoNote": MethodSchema(
+        required=frozenset({"chat_id", "video_note"}),
+        fields={
+            **_COMMON_SEND_FIELDS,
+            "video_note": "str",
+            "duration": "int",
+            "length": "int",
+        },
+    ),
+    "sendVoice": MethodSchema(
+        required=frozenset({"chat_id", "voice"}),
+        fields={
+            **_COMMON_MEDIA_FIELDS,
+            "voice": "str",
+            "duration": "int",
         },
     ),
     "sendWidget": MethodSchema(
@@ -886,6 +934,12 @@ def _matches_field_type(value: Any, expected: str) -> bool:
         return (isinstance(value, int) and not isinstance(value, bool)) or isinstance(value, str)
     if expected == "int":
         return isinstance(value, int) and not isinstance(value, bool)
+    if expected == "number":
+        return (
+            isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and math.isfinite(float(value))
+        )
     if expected == "str":
         return isinstance(value, str)
     if expected == "bool":
@@ -1788,7 +1842,7 @@ class TelegramClient:
             file_id: str | None = None
             kind: str | None = None
             file_size: int | None = None
-            for media_key in ("document", "video", "animation"):
+            for media_key in ("document", "video", "animation", "audio", "voice", "video_note"):
                 media_obj = msg.get(media_key)
                 if isinstance(media_obj, dict) and media_obj.get("file_id"):
                     file_id = str(media_obj["file_id"])
@@ -1807,11 +1861,15 @@ class TelegramClient:
                         file_size = raw_sz
             if file_id and kind:
                 doc_obj = msg.get("document")
-                file_name = (
-                    str(doc_obj.get("file_name"))
-                    if isinstance(doc_obj, dict) and doc_obj.get("file_name")
-                    else kind
-                )
+                audio_obj = msg.get("audio")
+                if isinstance(doc_obj, dict) and doc_obj.get("file_name"):
+                    file_name = str(doc_obj["file_name"])
+                elif isinstance(audio_obj, dict) and (
+                    audio_obj.get("file_name") or audio_obj.get("title")
+                ):
+                    file_name = str(audio_obj.get("file_name") or audio_obj.get("title"))
+                else:
+                    file_name = kind
                 entry: dict[str, Any] = {
                     "ts": now,
                     "file_id": file_id,

@@ -434,7 +434,7 @@ def test_ffprobe_uses_double_dash_for_dash_prefixed_filename(
 
 
 def test_transport_method_allowlist_covers_codebase_usage() -> None:
-    valid_types = {"chat_id", "int", "str", "bool", "mapping", "seq"}
+    valid_types = {"chat_id", "int", "number", "str", "bool", "mapping", "seq"}
     for method, schema in ALLOWED_API_METHODS.items():
         for field_name, field_type in schema.fields.items():
             assert field_type in valid_types, f"{method}.{field_name} has invalid type {field_type}"

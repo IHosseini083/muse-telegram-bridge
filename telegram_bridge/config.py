@@ -56,6 +56,8 @@ DEFAULT_STREAM: bool = False
 DEFAULT_RICH: bool = True
 DEFAULT_EPHEMERAL: bool = True
 DEFAULT_VOICE_LOCK: bool = True
+VOICE_REPLY_MODES: tuple[str, ...] = ("off", "auto", "always")
+DEFAULT_VOICE_REPLY_MODE: str = "off"
 DEFAULT_ACTIONS: bool = True
 DEFAULT_SUGGEST: bool = False
 DEFAULT_NOTIFY_ANSWERS: bool = True
@@ -112,6 +114,11 @@ SEND_METHODS: frozenset[str] = frozenset(
         "sendVideo",
         "sendAnimation",
         "sendDocument",
+        "sendAudio",
+        "sendVoice",
+        "sendVideoNote",
+        "sendSticker",
+        "sendLocation",
         "sendMediaGroup",
         "sendPoll",
         "copyMessage",
@@ -709,6 +716,8 @@ class BridgeConfig:
             "auto_topic": False,
             "max_dispatch_attempts": DEFAULT_MAX_DISPATCH_ATTEMPTS,
             "voice_lock": DEFAULT_VOICE_LOCK,
+            "voice_reply_mode": DEFAULT_VOICE_REPLY_MODE,
+            "voice_reply_chats": {},
             "status_verbosity": DEFAULT_STATUS_VERBOSITY,
             "busy_ack": True,
             "presence_short_desc": True,
@@ -937,6 +946,19 @@ def is_ephemeral_enabled(settings: Mapping[str, Any]) -> bool:
 def is_voice_env_disabled() -> bool:
     """Return True when TG_NO_VOICE=1 hard-overrides unlocking voice input."""
     return os.environ.get("TG_NO_VOICE", "").strip() == "1"
+
+
+def normalize_voice_reply_mode(value: Any) -> str:
+    """Normalize per-chat/default voice reply mode (`off|auto|always`)."""
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low in ("off", "none", "false"):
+            return "off"
+        if low in ("auto", "voice", "mirror"):
+            return "auto"
+        if low in ("always", "on", "true"):
+            return "always"
+    return DEFAULT_VOICE_REPLY_MODE
 
 
 def normalize_status_verbosity(value: Any) -> StatusVerbosity:

@@ -206,7 +206,7 @@ Precedence: **environment variables** > **`TG_CONFIG`** > **`./config.local.json
 - `/settings` — sectioned inline hub (Conversation, Status display incl. action/suggestion toggles, Notifications with editable quiet-hours range and per-tier ring toggles for answers/approvals/reminders + reminder quiet-hours respect, System with timezone picker, and Advanced; `max_dispatch_attempts` is configured via `settings.json`, default `5`, range `1..20`)
 - `/privacy` — private-chat data retention summary (history, inbox archive, dead-letter queue, dropped-update log), preset retention cycling, and confirmation-gated purges (never touches offset, settings, reminders, saved items, or credentials)
 - `/verbose [quiet|normal|verbose|log]` — persist status verbosity tier (`quiet`/`off`: no status bubble, reply only, plus at most one rate-limited silent asleep-queued ack when Muse is unverified/asleep; `normal`: accumulating status bubble deleted on success and replaced by final reply, kept with stop reason on failure/cancel, and shows a `View queue` button when asleep-queued; `verbose`: includes tool names and keeps the checked sequence + total elapsed time; `log`: rotating `tool_progress.jsonl` only; unrecognized values fail quiet)
-- `/voice [status|on|off]` — inspect or toggle voice lock (refuses unlock if delivery readiness check fails)
+- `/voice [status|on|off|reply off|auto|always]` — inspect or toggle voice lock and per-chat voice reply mode (refuses unlock or replies if delivery readiness check fails or `TG_NO_VOICE=1`; live round-trip remains unproven)
 - `/language [auto|fa|en]` — interactive language picker (or direct mode switch)
 - `/files`, `/history [from:me|bot] [since:today|7d|YYYY-MM-DD] [topic:all|here|<id>]`, `/find <query> [filters]`, `/export` — paginated file resend (full filename/type/size/date), filtered relative-age history with inline chips and topic scope toggle, Persian-normalized search with numbered jump + full-hit view, RTL HTML export with date range and message count
 - `/saved`, `/bookmark`, `/save name | text`, `/prompts` — stable-ID bookmarks (up to 100) and prompt templates with delete confirmation
@@ -234,8 +234,14 @@ python3 bin/tg.py check-cancel --chat <OWNER_ID> --message-id 42
 python3 bin/tg.py dead-letter-list [--include-replayed]
 python3 bin/tg.py dead-letter-replay --update-id <UPDATE_ID>
 
-# Send code, media, album, poll, non-blocking approval, or secure link
+# Send code, media, voice/audio/video-note/sticker/location, album, poll, approval, or secure link
 python3 bin/tg.py code --chat <OWNER_ID> --path script.py
+python3 bin/tg.py voice-mode --chat <OWNER_ID>
+python3 bin/tg.py voice --chat <OWNER_ID> --path reply.ogg --reply-to 42
+python3 bin/tg.py audio --chat <OWNER_ID> --path track.mp3 --title "Summary" --performer "Buddy"
+python3 bin/tg.py video-note --chat <OWNER_ID> --path note.mp4
+python3 bin/tg.py sticker --chat <OWNER_ID> --file-id <FILE_ID> --emoji "👍"
+python3 bin/tg.py location --chat <OWNER_ID> --lat 35.6892 --lon 51.3890
 python3 bin/tg.py approve --chat <OWNER_ID> --reply-to 42 --title "Deploy" --details "..." --plan "..." --category deploy --ttl 300
 python3 bin/tg.py secure-link --chat <OWNER_ID> --url https://example.com/auth --service GitHub --provider github
 ```

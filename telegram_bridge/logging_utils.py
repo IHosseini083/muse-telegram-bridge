@@ -81,6 +81,7 @@ EVENT_TAXONOMY: frozenset[str] = frozenset(
         "voice_download_queued",
         "voice_downloaded",
         "voice_download_failed",
+        "voice_reply_blocked",
         "state_cleanup",
         "poll_loop_wedged",
         "dlq_claim_reclaimed",

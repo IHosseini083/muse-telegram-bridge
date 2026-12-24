@@ -54,6 +54,8 @@ class WorkerPrefs(TypedDict, total=False):
 
     length: str
     voice_lock: bool
+    voice_reply_mode: str
+    reply_with_voice: bool
     status_verbosity: str
     actions: bool
     suggest: bool
@@ -231,6 +233,8 @@ class UserSettings(TypedDict, total=False):
     auto_topic: bool
     max_dispatch_attempts: int
     voice_lock: bool
+    voice_reply_mode: str
+    voice_reply_chats: dict[str, str]
     status_verbosity: str
     busy_ack: bool
     presence_short_desc: bool

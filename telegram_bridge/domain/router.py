@@ -34,6 +34,8 @@ from telegram_bridge.domain.voice import (
     format_forward_origin,
     is_forwarded_message,
     precheck_voice_media,
+    resolve_voice_reply_mode,
+    should_reply_with_voice,
 )
 from telegram_bridge.logging_utils import (
     RepeatedEventAggregator,
@@ -304,12 +306,26 @@ class UpdateRouter:
         if self.updater is not None:
             self.updater.record_owner_interaction_confirmed()
 
-    def settings_subset(self) -> WorkerPrefs:
+    def settings_subset(
+        self,
+        *,
+        chat_id: int | str | None = None,
+        inbound_is_voice: bool = False,
+    ) -> WorkerPrefs:
         """Return compact user preference flags (including resolved language) for workers."""
         settings = self.store.get_settings()
         subset: WorkerPrefs = {
             "length": str(settings.get("length") or "normal"),
             "voice_lock": bool(settings.get("voice_lock", True)) or is_voice_env_disabled(),
+            "voice_reply_mode": resolve_voice_reply_mode(
+                settings, chat_id, owner_id=self.config.owner_id
+            ),
+            "reply_with_voice": should_reply_with_voice(
+                settings,
+                chat_id,
+                owner_id=self.config.owner_id,
+                inbound_is_voice=inbound_is_voice,
+            ),
             "status_verbosity": normalize_status_verbosity(
                 settings.get("status_verbosity", "normal")
             ),
@@ -1357,12 +1373,17 @@ class UpdateRouter:
             raw_item.clear()
             raw_item.update(cleaned)
         tagged = self.mark_concurrent(items)
-        prefs = self.settings_subset()
         probe_action = self.heartbeat.pending_probe_action() if self.heartbeat is not None else None
         now = time.time()
         pres = self.thinking.presence.snapshot(now)
         for item in tagged:
-            item["prefs"] = prefs
+            inbound_voice = any(
+                item.get(k) for k in ("voice", "audio", "video_note", "voice_media")
+            ) or bool(item.get("transcript_action"))
+            item["prefs"] = self.settings_subset(
+                chat_id=item.get("chat_id"),
+                inbound_is_voice=inbound_voice,
+            )
             if probe_action is not None:
                 item["probe_action"] = probe_action
             if not pres.muse_verified_online:
@@ -1395,7 +1416,7 @@ class UpdateRouter:
             dropped=append_res.dropped,
             deduped=append_res.deduped,
         )
-        ui_lang = str(prefs.get("language") or self.language.resolve())
+        ui_lang = self.language.resolve()
         if append_res.spilled > 0 and (now - self._last_overflow_alert_ts) >= 60.0:
             self._last_overflow_alert_ts = now
             self.commands.send_local(
