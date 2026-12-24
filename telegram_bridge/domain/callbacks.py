@@ -1484,6 +1484,31 @@ class CallbackHandler:
             body, rows = detail
             self._edit_or_send(chat_id, msg_id, body, rows)
             return []
+        if tail.startswith("sem:"):
+            parts = tail[4:].split(":", 2)
+            if len(parts) != 3:
+                self.commands.send_local(chat_id, t("callback.stale", lang))
+                return []
+            qid, raw_scope, raw_page = parts
+            page = _parse_non_negative_int(raw_page)
+            state = self.commands.history_cmds.lookup_find_state(qid)
+            if page is None or state is None or raw_scope not in ("all", "history", "saved", "files"):
+                self.commands.send_local(chat_id, t("callback.stale", lang))
+                return []
+            text, buttons = self.commands.history_cmds.render_semantic_find_page(
+                state.query,
+                lang,
+                scope=raw_scope,
+                page=page,
+                qid=qid,
+                role=state.role,
+                days=state.days,
+                since_ts=state.since_ts,
+                thread_id=state.thread_id,
+                origin_thread_id=state.origin_thread_id,
+            )
+            self._edit_or_send(chat_id, msg_id, text, buttons)
+            return []
         self.commands.send_local(chat_id, t("callback.stale", lang))
         return []
 

@@ -569,6 +569,10 @@ class BridgePaths:
     def schedules(self) -> Path:
         return self.state_dir / "schedules.json"
 
+    @property
+    def semantic_index(self) -> Path:
+        return self.state_dir / "semantic_index.json"
+
 
 def validate_api_host(
     host: str,

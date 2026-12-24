@@ -1283,6 +1283,15 @@ FA_CATALOG: dict[str, str] = {
     "schedule.btn.snz_15": "+۱۵ دقیقه",
     "schedule.btn.snz_60": "+۱ ساعت",
     "schedule.btn.snz_tom": "فردا ۰۹:۰۰",
+    # Item 14: local semantic search
+    "find.semantic.title": "🧠 <b>جستجوی معنایی</b> ({page})\n{lines}",
+    "find.semantic.fallback": "🧠 <i>تطابق دقیق پیدا نشد — نزدیک‌ترین موارد معنایی:</i>",
+    "find.semantic.empty": "نتیجه معنایی مرتبطی در تاریخچه، ذخیره‌شده‌ها یا فایل‌ها پیدا نشد.",
+    "find.semantic.btn": "🧠 معنایی",
+    "find.scope.all": "همه",
+    "find.scope.history": "تاریخچه",
+    "find.scope.saved": "ذخیره‌شده",
+    "find.scope.files": "فایل‌ها",
 }
 
 EN_CATALOG: dict[str, str] = {
@@ -2489,6 +2498,15 @@ EN_CATALOG: dict[str, str] = {
     "schedule.btn.snz_15": "+15m",
     "schedule.btn.snz_60": "+1h",
     "schedule.btn.snz_tom": "Tomorrow 09:00",
+    # Item 14: local semantic search
+    "find.semantic.title": "🧠 <b>Semantic search</b> ({page})\n{lines}",
+    "find.semantic.fallback": "🧠 <i>No exact match — closest semantic results:</i>",
+    "find.semantic.empty": "No related semantic matches found in history, saved items, or files.",
+    "find.semantic.btn": "🧠 Semantic",
+    "find.scope.all": "All",
+    "find.scope.history": "History",
+    "find.scope.saved": "Saved",
+    "find.scope.files": "Files",
 }
 
 CATALOGS: dict[Locale, dict[str, str]] = {

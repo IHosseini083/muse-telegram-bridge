@@ -99,6 +99,7 @@ EVENT_TAXONOMY: frozenset[str] = frozenset(
         "schedule_snoozed",
         "schedule_cancelled",
         "schedule_toggled",
+        "semantic_index_rebuilt",
         "state_cleanup",
         "poll_loop_wedged",
         "dlq_claim_reclaimed",

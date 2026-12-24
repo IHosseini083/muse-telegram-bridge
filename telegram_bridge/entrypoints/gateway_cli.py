@@ -441,6 +441,12 @@ def build_arg_parser(default_owner_id: int) -> argparse.ArgumentParser:
     s_snz = sub.add_parser("schedule-snooze")
     s_snz.add_argument("--id", required=True)
     s_snz.add_argument("--preset", choices=("15", "60", "tom"), default="15")
+
+    sem = sub.add_parser("semantic-search")
+    sem.add_argument("--query", default="")
+    sem.add_argument("--scope", choices=("all", "history", "saved", "files"), default="all")
+    sem.add_argument("--limit", type=int, default=8)
+    sem.add_argument("--rebuild", action="store_true")
     return parser
 
 
@@ -1539,7 +1545,6 @@ def dispatch_cli(gateway: TelegramGateway, args: argparse.Namespace) -> ApiRespo
     if cmd in ("schedule-add", "schedule-list", "schedule-cancel", "schedule-snooze"):
         from telegram_bridge.domain.reminders import parse_when_with_recurrence
         from telegram_bridge.domain.scheduler import ScheduleService
-        from telegram_bridge.tz import resolve_owner_timezone
 
         sched = ScheduleService(gateway.config, gateway.store)
         if cmd == "schedule-list":
@@ -1573,6 +1578,35 @@ def dispatch_cli(gateway: TelegramGateway, args: argparse.Namespace) -> ApiRespo
         if created is None:
             return {"ok": False, "description": err or "failed to create schedule"}
         return {"ok": True, "schedule": dict(created)}
+
+    if cmd == "semantic-search":
+        from telegram_bridge.domain.semantic_search import LocalSemanticIndex
+
+        sem_idx = LocalSemanticIndex(gateway.store)
+        if bool(args.rebuild):
+            idx = sem_idx.rebuild(force=True)
+            if not str(args.query).strip():
+                return {"ok": True, "rebuilt": True, "doc_count": int(idx.get("doc_count") or 0)}
+        hits = sem_idx.search(
+            str(args.query),
+            scope=str(args.scope),
+            limit=max(1, min(50, int(args.limit))),
+        )
+        return {
+            "ok": True,
+            "scope": str(args.scope),
+            "hits": [
+                {
+                    "source": h.source,
+                    "ref_id": h.ref_id,
+                    "score": h.score,
+                    "ts": h.ts,
+                    "text": h.text,
+                    "meta": h.meta,
+                }
+                for h in hits
+            ],
+        }
 
     return {"ok": False, "description": "unknown command"}
 

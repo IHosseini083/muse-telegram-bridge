@@ -15,6 +15,7 @@ from telegram_bridge.domain.muse_continuity import MuseContinuityService
 from telegram_bridge.domain.presence import PresenceService
 from telegram_bridge.domain.reminders import ReminderService
 from telegram_bridge.domain.scheduler import ScheduleService
+from telegram_bridge.domain.semantic_search import LocalSemanticIndex
 from telegram_bridge.domain.thinking import ThinkingManager
 from telegram_bridge.domain.topic_projects import TopicProjectService
 from telegram_bridge.domain.voice import extract_voice_media, format_forward_origin
@@ -142,6 +143,7 @@ class CommandContext:
     presence: PresenceService | None = None
     updater: Any = None
     scheduler: ScheduleService | None = None
+    semantic_index: LocalSemanticIndex | None = None
 
 
 CommandFn = Callable[[Mapping[str, Any], int | str, str, str], list[InboxItem]]

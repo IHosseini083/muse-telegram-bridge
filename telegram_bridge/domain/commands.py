@@ -35,6 +35,7 @@ from telegram_bridge.domain.prompt_library import find_prompt_by_shortcut
 from telegram_bridge.domain.reminders import ReminderService
 from telegram_bridge.domain.scheduler import ScheduleService
 from telegram_bridge.domain.security import SecretGuard
+from telegram_bridge.domain.semantic_search import LocalSemanticIndex
 from telegram_bridge.domain.thinking import ThinkingManager
 from telegram_bridge.domain.topic_projects import TopicProjectService
 from telegram_bridge.errors import (
@@ -122,6 +123,7 @@ class CommandHandler:
         topic_projects: TopicProjectService | None = None,
         muse_continuity: MuseContinuityService | None = None,
         scheduler: ScheduleService | None = None,
+        semantic_index: LocalSemanticIndex | None = None,
     ) -> None:
         self.config = config
         self.store = store
@@ -157,6 +159,9 @@ class CommandHandler:
             presence=self.presence,
             secret_guard=thinking.streamer.secret_guard,
         )
+        self.semantic_index = semantic_index or LocalSemanticIndex(
+            store, secret_guard=thinking.streamer.secret_guard
+        )
         self.topic_projects = topic_projects or TopicProjectService(
             config,
             store,
@@ -189,6 +194,7 @@ class CommandHandler:
             presence=self.presence,
             updater=updater,
             scheduler=self.scheduler,
+            semantic_index=self.semantic_index,
         )
         self.updater = updater
         self.registry = CommandRegistry()
