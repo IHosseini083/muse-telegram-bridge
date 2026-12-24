@@ -1368,6 +1368,19 @@ class UpdateRouter:
         if not items:
             return
         for item in items:
+            raw_tid = item.get("message_thread_id")
+            if (
+                str(item.get("chat_id")) == str(self.config.owner_id)
+                and isinstance(raw_tid, int)
+                and not isinstance(raw_tid, bool)
+                and raw_tid > 0
+                and "topic_project" not in item
+            ):
+                proj_ctx = self.commands.topic_projects.worker_context_payload(
+                    self.config.owner_id, raw_tid
+                )
+                if proj_ctx is not None:
+                    item["topic_project"] = proj_ctx
             cleaned = self.secret_guard.sanitize_inbox_item(item)
             raw_item: dict[str, Any] = item  # type: ignore[assignment]
             raw_item.clear()

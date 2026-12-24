@@ -430,6 +430,10 @@ class BridgePaths:
         return self.state_dir / "topics.jsonl"
 
     @property
+    def topic_projects(self) -> Path:
+        return self.state_dir / "topic_projects.json"
+
+    @property
     def sent_msgs(self) -> Path:
         return self.state_dir / "sent_msgs.jsonl"
 

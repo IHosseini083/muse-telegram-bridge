@@ -14,6 +14,7 @@ from telegram_bridge.domain.language import LanguageService
 from telegram_bridge.domain.presence import PresenceService
 from telegram_bridge.domain.reminders import ReminderService
 from telegram_bridge.domain.thinking import ThinkingManager
+from telegram_bridge.domain.topic_projects import TopicProjectService
 from telegram_bridge.domain.voice import extract_voice_media, format_forward_origin
 from telegram_bridge.models import InboxItem
 from telegram_bridge.state.metrics import MetricsStore
@@ -125,6 +126,7 @@ class CommandContext:
     transport: TelegramTransport
     reminders: ReminderService
     digest: DigestService
+    topic_projects: TopicProjectService
     approvals: ApprovalService
     thinking: ThinkingManager
     language: LanguageService

@@ -31,6 +31,7 @@ from telegram_bridge.domain.language import LanguageService
 from telegram_bridge.domain.presence import PresenceService
 from telegram_bridge.domain.reminders import ReminderService
 from telegram_bridge.domain.thinking import ThinkingManager
+from telegram_bridge.domain.topic_projects import TopicProjectService
 from telegram_bridge.errors import (
     FutureSchemaError,
     StateError,
@@ -110,6 +111,7 @@ class CommandHandler:
         presence: PresenceService | None = None,
         updater: Any = None,
         digest: DigestService | None = None,
+        topic_projects: TopicProjectService | None = None,
     ) -> None:
         self.config = config
         self.store = store
@@ -138,12 +140,19 @@ class CommandHandler:
             heartbeat=self.heartbeat,
             presence=self.presence,
         )
+        self.topic_projects = topic_projects or TopicProjectService(
+            config,
+            store,
+            transport,
+            secret_guard=thinking.streamer.secret_guard,
+        )
         self.ctx = CommandContext(
             config=config,
             store=store,
             transport=transport,
             reminders=reminders,
             digest=self.digest,
+            topic_projects=self.topic_projects,
             approvals=approvals,
             thinking=thinking,
             language=self.language,

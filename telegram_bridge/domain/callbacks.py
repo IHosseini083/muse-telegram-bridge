@@ -1443,9 +1443,40 @@ class CallbackHandler:
             self.commands.send_local(chat_id, t("callback.stale", self._lang()))
             return []
         _, action, src = parts
-        if action not in ("regen", "short", "long", "file", "tr", "cont"):
+        if action not in ("regen", "short", "long", "file", "tr", "cont", "priv"):
             self.commands.send_local(chat_id, t("callback.stale", self._lang()))
             return []
+        if action == "priv":
+            chat = _as_map(msg.get("chat"))
+            raw_ctype = chat.get("type")
+            ctype = str(raw_ctype) if isinstance(raw_ctype, str) else ""
+            if ctype not in ("private", "group", "supergroup"):
+                self.commands.send_local(chat_id, t("callback.stale", self._lang()))
+                return []
+            raw_tid = msg.get("message_thread_id")
+            src_tid = (
+                raw_tid
+                if isinstance(raw_tid, int) and not isinstance(raw_tid, bool) and raw_tid > 0
+                else None
+            )
+            src_mid: int | None = int(src) if src.isdigit() else None
+            if src_mid is None:
+                raw_mid = msg.get("message_id")
+                if isinstance(raw_mid, int) and not isinstance(raw_mid, bool):
+                    src_mid = raw_mid
+            excerpt = str(msg.get("text") or msg.get("caption") or "")
+            ok, out_items = self.commands.topic_projects.continue_in_private(
+                source_chat_id=chat_id,
+                source_chat_type=ctype,
+                source_title=str(chat.get("title") or ""),
+                source_thread_id=src_tid,
+                source_message_id=src_mid,
+                excerpt=excerpt,
+                lang=self._lang(),
+            )
+            if ok and ctype in ("group", "supergroup"):
+                self.commands.send_local(chat_id, t("topic.private.group_ack", self._lang()))
+            return out_items
         item: InboxItem = {
             "type": "action",
             "action": action,
@@ -2368,6 +2399,76 @@ class CallbackHandler:
             self._edit_or_send(chat_id, msg_id, body, rows)
             return []
         parts = data.split(":")
+        if len(parts) == 3 and parts[1] == "card":
+            tid = _parse_non_negative_int(parts[2])
+            if tid is None or tid <= 0:
+                self.commands.send_local(chat_id, t("callback.stale", lang))
+                return []
+            body, rows = self.commands.topic_projects.render_project_card(chat_id, tid, lang)
+            self._edit_or_send(chat_id, msg_id, body, rows)
+            return []
+        if len(parts) == 3 and parts[1] == "pin":
+            tid = _parse_non_negative_int(parts[2])
+            if tid is None or tid <= 0:
+                self.commands.send_local(chat_id, t("callback.stale", lang))
+                return []
+            self.commands.topic_projects.sync_pinned_card(chat_id, tid, lang, pin=True)
+            body, rows = self.commands.topic_projects.render_project_card(chat_id, tid, lang)
+            self._edit_or_send(chat_id, msg_id, body, rows)
+            return []
+        if len(parts) == 3 and parts[1] == "pinsum":
+            tid = _parse_non_negative_int(parts[2])
+            if tid is None or tid <= 0:
+                self.commands.send_local(chat_id, t("callback.stale", lang))
+                return []
+            local_sum = self.commands.topic_projects.build_local_summary(chat_id, tid, lang)
+            self.commands.topic_projects.set_summary(chat_id, tid, local_sum, lang=lang, pin=True)
+            body, rows = self.commands.topic_projects.render_project_card(chat_id, tid, lang)
+            self._edit_or_send(chat_id, msg_id, body, rows)
+            return []
+        if len(parts) == 3 and parts[1] == "wsumm":
+            tid = _parse_non_negative_int(parts[2])
+            if tid is None or tid <= 0:
+                self.commands.send_local(chat_id, t("callback.stale", lang))
+                return []
+            self.commands.send_local(chat_id, t("topic.wsumm.queued", lang), thread_id=tid)
+            return [
+                {
+                    "type": "topic_summary",
+                    "chat_id": self.config.owner_id,
+                    "message_id": None,
+                    "message_thread_id": tid,
+                    "text": f"Summarize topic #{tid} and save it with topic-summary",
+                    "thinking": "bubble",
+                }
+            ]
+        if len(parts) == 3 and parts[1] == "priv":
+            tid = _parse_non_negative_int(parts[2])
+            if tid is None or tid <= 0:
+                self.commands.send_local(chat_id, t("callback.stale", lang))
+                return []
+            _ok, out_items = self.commands.topic_projects.continue_in_private(
+                source_chat_id=chat_id,
+                source_chat_type="private",
+                source_thread_id=tid,
+                lang=lang,
+            )
+            return out_items
+        if len(parts) in (3, 4) and parts[1] == "csum":
+            tid = _parse_non_negative_int(parts[2])
+            page = _parse_non_negative_int(parts[3]) if len(parts) == 4 else 0
+            if tid is None or tid <= 0 or page is None:
+                self.commands.send_local(chat_id, t("callback.stale", lang))
+                return []
+            res = self.commands.topic_projects.close_with_summary(
+                chat_id, tid, lang=lang, post_handoff=True
+            )
+            if res.get("ok"):
+                body, rows = self.commands.history_cmds.render_topics_view(chat_id, lang, page=page)
+                self._edit_or_send(chat_id, msg_id, body, rows)
+            else:
+                self.commands.history_cmds.send_topic_api_error(chat_id, res, lang, is_create=False)
+            return []
         if len(parts) in (3, 4) and parts[1] in ("close", "reopen"):
             tid = _parse_non_negative_int(parts[2])
             page = _parse_non_negative_int(parts[3]) if len(parts) == 4 else 0

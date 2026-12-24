@@ -17,6 +17,7 @@ from telegram_bridge.domain.ephemeral import EphemeralMessenger
 from telegram_bridge.domain.language import LanguageService
 from telegram_bridge.domain.reminders import ReminderService
 from telegram_bridge.domain.thinking import ThinkingManager
+from telegram_bridge.domain.topic_projects import TopicProjectService
 from telegram_bridge.entrypoints.gateway_cli import build_arg_parser, cli_main, dispatch_cli
 from telegram_bridge.entrypoints.gateway_media import GatewayMedia
 from telegram_bridge.entrypoints.gateway_send import GatewaySender
@@ -85,6 +86,12 @@ class TelegramGateway:
             config,
             store,
             self.reminders,
+            secret_guard=self.thinking.streamer.secret_guard,
+        )
+        self.topic_projects = TopicProjectService(
+            config,
+            store,
+            transport,
             secret_guard=self.thinking.streamer.secret_guard,
         )
         self.metrics = metrics or MetricsStore(store)
