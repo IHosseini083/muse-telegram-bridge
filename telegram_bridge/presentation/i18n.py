@@ -994,6 +994,44 @@ FA_CATALOG: dict[str, str] = {
         "💤 Muse ممکن است الان خواب باشد — پیام‌هایت در صف می‌مانند و وقتی بیدار شود بررسی می‌شوند."
     ),
     "queue.wake_batch": "🌅 Muse بیدار شد و {count} پیام در صف را هم‌زمان دریافت کرد.",
+    # Phase 6A-2: recurring reminders, pinned dashboard, find/history filters, topic lifecycle
+    "reminder.recur.daily": "روزانه",
+    "reminder.recur.weekdays": "روزهای کاری",
+    "reminder.recur.weekly": "هفتگی",
+    "reminder.registered_recur": "⏰ یادآوری {recur} ثبت شد: {when} — {text}",
+    "reminder.btn.snooze_10": "⏰ +۱۰د",
+    "reminder.btn.snooze_60": "⏰ +۱س",
+    "reminder.btn.snooze_tom": "🌅 فردا",
+    "reminder.btn.edit": "✏️",
+    "reminder.btn.back": "↩️ برگشت",
+    "reminder.snooze.pick": "⏰ چقدر به تعویق بیفتد؟\n<i>{text}</i>",
+    "reminder.status.snz_10": "⏰ یادآوری ۱۰ دقیقه به تعویق افتاد ({when}).",
+    "reminder.status.snz_60": "⏰ یادآوری ۱ ساعت به تعویق افتاد ({when}).",
+    "reminder.status.snz_tom": "⏰ یادآوری به فردا منتقل شد ({when}).",
+    "reminder.status.done_next": "✅ این نوبت انجام شد · بعدی: {when}",
+    "reminder.edit.prompt": (
+        "✏️ زمان یا متن تازه برای این یادآوری را بفرست:\n<i>{text}</i>\n"
+        f"مثال: <code>{LRI}هر روز ۹:۳۰ ورزش{PDI}</code> یا فقط متن تازه"
+    ),
+    "reminder.edit.updated": "✏️ یادآوری ویرایش شد: {when} — {text}",
+    "reminder.edit.updated_recur": "✏️ یادآوری {recur} ویرایش شد: {when} — {text}",
+    "reminder.edit.not_found": "⏰ این یادآوری پیدا نشد.",
+    "dash.title": "📌 <b>داشبورد زنده Muse</b>",
+    "dash.line.presence": "📡 پل: {listener} · Muse: {muse}",
+    "dash.line.queue": "📥 صف: {queued} منتظر · {active} فعال",
+    "dash.line.queue_ovf": "📥 صف: {queued} منتظر ({overflow} سرریز) · {active} فعال",
+    "dash.line.reminder": "⏰ یادآوری بعدی: {summary}",
+    "dash.line.reminder_none": "ندارد",
+    "dash.line.heartbeat": "💓 ضربان: {state}",
+    "dash.hb.off": "خاموش",
+    "dash.updated": "<i>به‌روزرسانی: {clock}</i>",
+    "dash.pin_failed": "<i>⚠️ سنجاق پیام انجام نشد — ولی همین پیام زنده به‌روز می‌شود.</i>",
+    "dash.unpinned": "📌 داشبورد از سنجاق برداشته شد و به‌روزرسانی خودکارش متوقف شد.",
+    "dash.not_pinned": "📌 داشبورد سنجاق‌شده‌ای فعال نیست.",
+    "dash.btn.refresh": "🔄 تازه‌سازی",
+    "dash.btn.queue": "📥 صف",
+    "dash.btn.reminders": "⏰ یادآوری‌ها",
+    "dash.btn.unpin": "📌 برداشتن",
 }
 
 EN_CATALOG: dict[str, str] = {
@@ -1912,6 +1950,44 @@ EN_CATALOG: dict[str, str] = {
         "💤 Muse may be asleep right now — your messages stay queued until it wakes."
     ),
     "queue.wake_batch": "🌅 Muse woke up and picked up {count} queued messages together.",
+    # Phase 6A-2: recurring reminders, pinned dashboard, find/history filters, topic lifecycle
+    "reminder.recur.daily": "Daily",
+    "reminder.recur.weekdays": "Weekdays",
+    "reminder.recur.weekly": "Weekly",
+    "reminder.registered_recur": "⏰ {recur} reminder set: {when} — {text}",
+    "reminder.btn.snooze_10": "⏰ +10m",
+    "reminder.btn.snooze_60": "⏰ +1h",
+    "reminder.btn.snooze_tom": "🌅 Tomorrow",
+    "reminder.btn.edit": "✏️",
+    "reminder.btn.back": "↩️ Back",
+    "reminder.snooze.pick": "⏰ Snooze for how long?\n<i>{text}</i>",
+    "reminder.status.snz_10": "⏰ Reminder snoozed 10 min ({when}).",
+    "reminder.status.snz_60": "⏰ Reminder snoozed 1 hour ({when}).",
+    "reminder.status.snz_tom": "⏰ Reminder moved to tomorrow ({when}).",
+    "reminder.status.done_next": "✅ Done for now · Next: {when}",
+    "reminder.edit.prompt": (
+        "✏️ Send a new time or text for this reminder:\n<i>{text}</i>\n"
+        "Example: <code>daily 09:30 Workout</code> or just new text"
+    ),
+    "reminder.edit.updated": "✏️ Reminder updated: {when} — {text}",
+    "reminder.edit.updated_recur": "✏️ {recur} reminder updated: {when} — {text}",
+    "reminder.edit.not_found": "⏰ Reminder not found.",
+    "dash.title": "📌 <b>Live Muse Dashboard</b>",
+    "dash.line.presence": "📡 Bridge: {listener} · Muse: {muse}",
+    "dash.line.queue": "📥 Queue: {queued} waiting · {active} active",
+    "dash.line.queue_ovf": "📥 Queue: {queued} waiting ({overflow} overflow) · {active} active",
+    "dash.line.reminder": "⏰ Next reminder: {summary}",
+    "dash.line.reminder_none": "None",
+    "dash.line.heartbeat": "💓 Heartbeat: {state}",
+    "dash.hb.off": "Off",
+    "dash.updated": "<i>Updated: {clock}</i>",
+    "dash.pin_failed": "<i>⚠️ Could not pin message — live updates still work on this message.</i>",
+    "dash.unpinned": "📌 Dashboard unpinned and auto-refresh stopped.",
+    "dash.not_pinned": "📌 No pinned dashboard is active.",
+    "dash.btn.refresh": "🔄 Refresh",
+    "dash.btn.queue": "📥 Queue",
+    "dash.btn.reminders": "⏰ Reminders",
+    "dash.btn.unpin": "📌 Unpin",
 }
 
 CATALOGS: dict[Locale, dict[str, str]] = {
@@ -2140,7 +2216,7 @@ COMMAND_CATALOG: tuple[CommandMeta, ...] = (
         desc_fa="🔒 حریم خصوصی و نگهداری",
         desc_en="🔒 Privacy & data retention",
     ),
-    # diagnostics (8)
+    # diagnostics (9)
     CommandMeta(
         name="status",
         group="diagnostics",
@@ -2152,6 +2228,14 @@ COMMAND_CATALOG: tuple[CommandMeta, ...] = (
         group="diagnostics",
         desc_fa="📥 صف پیام‌ها و لغو",
         desc_en="📥 View & cancel queued messages",
+    ),
+    CommandMeta(
+        name="dashboard",
+        group="diagnostics",
+        desc_fa="📌 داشبورد زنده سنجاق‌شده",
+        desc_en="📌 Pinned live status dashboard",
+        args_fa="[off]",
+        args_en="[off]",
     ),
     CommandMeta(
         name="panel",

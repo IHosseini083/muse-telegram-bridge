@@ -509,6 +509,9 @@ class ListenerDaemon:
         # Deliver at most one silent wake-batch notice when >=2 queued messages were picked up.
         self.flush_wake_batch_notice(current_ts, timeout=api_timeout)
 
+        # Edit pinned live dashboard in place only when semantic content changed (throttled).
+        self.commands.status_cmds.refresh_pinned_dashboard(current_ts, timeout=api_timeout)
+
         if current_ts - self._last_rotate_ts > self.config.timing.rotate_interval_s:
             self._last_rotate_ts = current_ts
             self.store.rotate_all(current_ts)

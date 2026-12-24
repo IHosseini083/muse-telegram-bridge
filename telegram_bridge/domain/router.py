@@ -799,6 +799,22 @@ class UpdateRouter:
         pending_mode = self._pop_active_mode(chat_id)
         if pending_mode is not None:
             mode_name = str(pending_mode.get("mode") or "")
+            if mode_name == "rem_edit":
+                prompt_id = pending_mode.get("prompt_id")
+                if isinstance(prompt_id, int):
+                    self.transport.call(
+                        "editMessageReplyMarkup",
+                        {
+                            "chat_id": chat_id,
+                            "message_id": prompt_id,
+                            "reply_markup": build_keyboard([]),
+                        },
+                        no_log=True,
+                    )
+                self.commands.reminder_cmds.apply_edit_text(
+                    chat_id, str(pending_mode.get("rid") or ""), text, lang
+                )
+                return []
             mode_label = (
                 t(f"mode.{mode_name}", lang)
                 if mode_name in ("image", "video", "code", "search", "summary")

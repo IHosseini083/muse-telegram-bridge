@@ -20,7 +20,7 @@ from telegram_bridge.domain.diag_bundle import (
 )
 from telegram_bridge.domain.heartbeat import HeartbeatService
 from telegram_bridge.domain.probe105 import run_probe_105
-from telegram_bridge.domain.reminders import parse_when
+from telegram_bridge.domain.reminders import parse_when_with_recurrence
 from telegram_bridge.domain.security import (
     SecretGuard,
     sanitize_code_lang,
@@ -750,12 +750,24 @@ def dispatch_cli(gateway: TelegramGateway, args: argparse.Namespace) -> ApiRespo
         _, tz_name, _ = resolve_owner_timezone(
             gateway.store.get_settings(), gateway.config.timezone
         )
-        ts, _rest = parse_when(args.when, tz=tz_name)
-        if ts is None:
+        parsed = parse_when_with_recurrence(args.when, tz=tz_name)
+        if parsed.ts is None:
             return {"ok": False, "description": "could not parse --when"}
         reply_id = int(args.reply_to) if args.reply_to and str(args.reply_to).isdigit() else None
-        rem_rec = gateway.reminders.add(ts, args.text, reply_id, created_tz=tz_name)
-        return {"ok": True, "id": rem_rec["id"], "at": ts}
+        rem_rec = gateway.reminders.add(
+            parsed.ts,
+            args.text,
+            reply_id,
+            created_tz=tz_name,
+            recurrence=parsed.recurrence,
+            recur_hour=parsed.hour,
+            recur_minute=parsed.minute,
+            recur_weekday=parsed.weekday,
+        )
+        out_rem: ApiResponse = {"ok": True, "id": rem_rec["id"], "at": parsed.ts}
+        if parsed.recurrence:
+            out_rem["recurrence"] = parsed.recurrence
+        return out_rem
 
     if cmd == "reminders":
         return {"ok": True, "reminders": gateway.store.read_dict(gateway.store.paths.reminders)}
