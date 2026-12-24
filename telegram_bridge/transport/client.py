@@ -699,6 +699,14 @@ ALLOWED_API_METHODS: dict[str, MethodSchema] = {
             "allowed_updates": "seq",
         },
     ),
+    "pinChatMessage": MethodSchema(
+        required=frozenset({"chat_id", "message_id"}),
+        fields={
+            "chat_id": "chat_id",
+            "message_id": "int",
+            "disable_notification": "bool",
+        },
+    ),
     "sendAnimation": MethodSchema(
         required=frozenset({"chat_id", "animation"}),
         fields={
@@ -857,6 +865,10 @@ ALLOWED_API_METHODS: dict[str, MethodSchema] = {
     ),
     "setMyShortDescription": MethodSchema(
         fields={"short_description": "str", "language_code": "str"},
+    ),
+    "unpinChatMessage": MethodSchema(
+        required=frozenset({"chat_id"}),
+        fields={"chat_id": "chat_id", "message_id": "int"},
     ),
 }
 

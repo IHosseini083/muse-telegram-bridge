@@ -78,8 +78,9 @@ $TG phase --chat "$CHAT_ID" --task "$MSG_ID" --waiting-approval \
 # Secure credential capture link (strict https://)
 $TG secure-link --chat "$CHAT_ID" --url "https://..." --service "GitHub" --provider "github"
 
-# Zero-token reminder (exempt from quiet hours)
+# Zero-token reminders (one-off or recurring; exempt from quiet hours by default)
 $TG remind --when "10m" --text "Check build" --reply-to "$MSG_ID"
+$TG remind --when "daily 09:00" --text "Daily check-in" --reply-to "$MSG_ID"
 ```
 
 ### Topics, Heartbeat Probe Provisioning, & History

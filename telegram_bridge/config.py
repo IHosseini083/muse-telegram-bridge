@@ -281,6 +281,7 @@ class BridgeTiming:
     update_confirm_ttl_s: float = 600.0  # 10 min TTL for digest-bound update confirm tokens
     transcript_ttl_s: float = 86400.0  # 24h TTL for voice transcript echo action records
     asleep_ack_cooldown_s: float = 300.0  # Rate-limit quiet-mode asleep queued acks (1/5 min)
+    dashboard_refresh_interval_s: float = 30.0  # Min seconds between pinned dashboard edits
 
 
 @dataclass(frozen=True, slots=True)
@@ -518,6 +519,10 @@ class BridgePaths:
     @property
     def onboarding(self) -> Path:
         return self.state_dir / "onboarding.json"
+
+    @property
+    def dashboard(self) -> Path:
+        return self.state_dir / "dashboard.json"
 
 
 def validate_api_host(

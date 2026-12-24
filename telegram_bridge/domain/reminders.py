@@ -8,6 +8,7 @@ import re
 import time
 import uuid
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, cast
 from zoneinfo import ZoneInfo
@@ -28,6 +29,67 @@ from telegram_bridge.tz import resolve_owner_timezone, validate_timezone
 
 _LOGGER = get_logger("telegram_bridge.reminders")
 FA_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
+VALID_RECURRENCES: tuple[str, ...] = ("daily", "weekdays", "weekly")
+_UNSET: Any = object()
+
+
+@dataclass(frozen=True, slots=True)
+class ParsedReminderWhen:
+    """Result of parsing a one-off or recurring reminder time prefix."""
+
+    ts: float | None
+    rest: str
+    recurrence: str | None = None
+    hour: int | None = None
+    minute: int | None = None
+    weekday: int | None = None
+
+
+_WEEKDAY_MAP: tuple[tuple[str, int], ...] = (
+    # Longest Persian forms first so یکشنبه/دوشنبه/سه‌شنبه/... never match شنبه.
+    ("یک‌شنبه", 6),
+    ("یکشنبه", 6),
+    ("دو‌شنبه", 0),
+    ("دوشنبه", 0),
+    ("سه‌شنبه", 1),
+    ("سه شنبه", 1),
+    ("سهشنبه", 1),
+    ("چهار‌شنبه", 2),
+    ("چهارشنبه", 2),
+    ("پنج‌شنبه", 3),
+    ("پنج شنبه", 3),
+    ("پنجشنبه", 3),
+    ("جمعه", 4),
+    ("شنبه", 5),
+    ("wednesday", 2),
+    ("thursday", 3),
+    ("saturday", 5),
+    ("tuesday", 1),
+    ("monday", 0),
+    ("friday", 4),
+    ("sunday", 6),
+    ("thurs", 3),
+    ("tues", 1),
+    ("thur", 3),
+    ("mon", 0),
+    ("tue", 1),
+    ("wed", 2),
+    ("thu", 3),
+    ("fri", 4),
+    ("sat", 5),
+    ("sun", 6),
+)
+
+_DAILY_PREFIX_RE = re.compile(
+    r"^(?:every\s+day|everyday|daily|هر\s*روز|روزانه)(?=$|[\s:：,])",
+    re.I,
+)
+_WEEKDAYS_PREFIX_RE = re.compile(
+    r"^(?:every\s+weekdays?|weekdays?|هر\s*روز\s*کاری|روزهای\s*کاری)(?=$|[\s:：,])",
+    re.I,
+)
+_WEEKLY_PREFIX_RE = re.compile(r"^(?:every\s+week|weekly|هر\s*هفته|هفتگی)(?=$|[\s:：,])", re.I)
+_EVERY_WORD_RE = re.compile(r"^(?:every|هر)\s+", re.I)
 
 
 def format_reminder_when(ts: float, now_ts: float, zone: ZoneInfo, lang: str) -> str:
@@ -46,6 +108,33 @@ def format_reminder_when(ts: float, now_ts: float, zone: ZoneInfo, lang: str) ->
     return bidi_ltr(f"{target_dt.strftime('%a')} {date_iso} {clock}")
 
 
+def compute_next_occurrence(
+    recurrence: str,
+    *,
+    tz: str,
+    after_ts: float,
+    hour: int,
+    minute: int,
+    weekday: int | None = None,
+) -> float:
+    """Return the next local wall-clock timestamp strictly after `after_ts` (DST-safe)."""
+    zone = validate_timezone(tz)
+    base_dt = datetime.fromtimestamp(float(after_ts), zone)
+    day = base_dt.date()
+    for _ in range(15):
+        candidate = datetime(day.year, day.month, day.day, hour, minute, 0, 0, tzinfo=zone)
+        ok_day = True
+        if recurrence == "weekdays":
+            ok_day = day.weekday() < 5
+        elif recurrence == "weekly" and weekday is not None:
+            ok_day = day.weekday() == weekday
+        if ok_day and candidate.timestamp() > float(after_ts):
+            return candidate.timestamp()
+        day += timedelta(days=1)
+    fallback = datetime(day.year, day.month, day.day, hour, minute, 0, 0, tzinfo=zone)
+    return fallback.timestamp()
+
+
 _REL_MIN_RE = re.compile(
     r"^(?:in\s+)?(\d+)\s*(?:m|min|mins|minute|minutes|دقیقه|دقيقه)(?=$|[\s:：,])",
     re.I,
@@ -61,6 +150,111 @@ _CLOCK_RE = re.compile(
     r"^(?:(at|ساعت)\s+)?(\d{1,2})(?::(\d{2}))?(?:\s*(am|pm))?(?=$|[\s:：,])",
     re.I,
 )
+
+
+def _parse_clock_prefix(sub_norm: str) -> tuple[int, int, int] | None:
+    """Parse `(hour_24, minute, consumed_len)` from start of `sub_norm`, or None."""
+    clock_match = _CLOCK_RE.match(sub_norm)
+    if not clock_match:
+        return None
+    hour = int(clock_match.group(2))
+    minute_str = clock_match.group(3)
+    ampm = (clock_match.group(4) or "").lower()
+    if ampm:
+        if not (1 <= hour <= 12):
+            return None
+        hour = (0 if hour == 12 else hour) if ampm == "am" else (12 if hour == 12 else hour + 12)
+    minute = int(minute_str or 0)
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        return None
+    return hour, minute, clock_match.end()
+
+
+def _match_weekday_prefix(sub_norm: str) -> tuple[int, int] | None:
+    low = sub_norm.lower()
+    for token, wd in _WEEKDAY_MAP:
+        if low.startswith(token):
+            end = len(token)
+            if end == len(low) or low[end] in " \t:：,-":
+                return wd, end
+    return None
+
+
+def parse_when_with_recurrence(
+    text: str,
+    tz: str = DEFAULT_TIMEZONE,
+    *,
+    now_ts: float | None = None,
+    allow_bare_hour: bool = True,
+) -> ParsedReminderWhen:
+    """Parse a recurring or one-off English/Persian reminder time prefix."""
+    raw = (text or "").strip()
+    if not raw:
+        return ParsedReminderWhen(ts=None, rest=text)
+    norm = raw.translate(FA_DIGITS)
+    base_ts = now_ts if now_ts is not None else time.time()
+    zone = validate_timezone(tz)
+
+    recurrence: str | None = None
+    weekday: int | None = None
+    after_prefix = 0
+
+    if m := _WEEKDAYS_PREFIX_RE.match(norm):
+        recurrence = "weekdays"
+        after_prefix = m.end()
+    elif m := _DAILY_PREFIX_RE.match(norm):
+        recurrence = "daily"
+        after_prefix = m.end()
+    elif m := _WEEKLY_PREFIX_RE.match(norm):
+        recurrence = "weekly"
+        after_prefix = m.end()
+    elif m := _EVERY_WORD_RE.match(norm):
+        sub = norm[m.end() :]
+        wd_hit = _match_weekday_prefix(sub)
+        if wd_hit is not None:
+            weekday, wd_len = wd_hit
+            recurrence = "weekly"
+            after_prefix = m.end() + wd_len
+
+    if recurrence is not None:
+        rest_after_prefix = norm[after_prefix:]
+        ws_len = len(rest_after_prefix) - len(rest_after_prefix.lstrip(" \t"))
+        sub_norm = rest_after_prefix[ws_len:]
+        extra_consumed = 0
+        if recurrence == "weekly" and weekday is None:
+            wd_hit = _match_weekday_prefix(sub_norm)
+            if wd_hit is not None:
+                weekday, wd_len = wd_hit
+                after_wd = sub_norm[wd_len:]
+                wd_ws = len(after_wd) - len(after_wd.lstrip(" \t"))
+                extra_consumed = wd_len + wd_ws
+                sub_norm = after_wd[wd_ws:]
+        clock = _parse_clock_prefix(sub_norm)
+        if clock is None:
+            return ParsedReminderWhen(ts=None, rest=text)
+        hour, minute, consumed = clock
+        if recurrence == "weekly" and weekday is None:
+            weekday = datetime.fromtimestamp(base_ts, zone).weekday()
+        next_ts = compute_next_occurrence(
+            recurrence,
+            tz=tz,
+            after_ts=base_ts,
+            hour=hour,
+            minute=minute,
+            weekday=weekday,
+        )
+        tail = raw[after_prefix + ws_len + extra_consumed + consumed :].strip(" :：,-")
+        return ParsedReminderWhen(
+            ts=next_ts,
+            rest=tail,
+            recurrence=recurrence,
+            hour=hour,
+            minute=minute,
+            weekday=weekday,
+        )
+
+    ts, rest = parse_when(text, tz=tz, now_ts=base_ts, allow_bare_hour=allow_bare_hour)
+    return ParsedReminderWhen(ts=ts, rest=rest)
 
 
 def parse_when(
@@ -148,6 +342,18 @@ class ReminderService:
         self.config = config
         self.store = store
 
+    def _resolve_tz(self, rec: dict[str, Any] | None = None) -> str:
+        if rec is not None:
+            raw_tz = str(rec.get("created_tz") or "").strip()
+            if raw_tz:
+                try:
+                    validate_timezone(raw_tz)
+                    return raw_tz
+                except ValueError:
+                    pass
+        _, tz_name, _ = resolve_owner_timezone(self.store.get_settings(), self.config.timezone)
+        return tz_name
+
     def add(
         self,
         ts: float,
@@ -155,8 +361,12 @@ class ReminderService:
         reply_to: int | None = None,
         *,
         created_tz: str | None = None,
+        recurrence: str | None = None,
+        recur_hour: int | None = None,
+        recur_minute: int | None = None,
+        recur_weekday: int | None = None,
     ) -> ReminderRecord:
-        """Persist a new reminder with a collision-free ID and creator timezone."""
+        """Persist a new one-off or recurring reminder with collision-free ID and timezone."""
         rid = uuid.uuid4().hex[:10]
         if created_tz:
             validate_timezone(created_tz)
@@ -171,9 +381,70 @@ class ReminderService:
             "done": False,
             "created_tz": tz_name,
         }
+        if recurrence in VALID_RECURRENCES:
+            rec["recurrence"] = recurrence
+            if recur_hour is not None:
+                rec["recur_hour"] = int(recur_hour)
+            if recur_minute is not None:
+                rec["recur_minute"] = int(recur_minute)
+            if recur_weekday is not None:
+                rec["recur_weekday"] = int(recur_weekday)
         out = dict(rec)
         self.store.update_dict(self.store.paths.reminders, lambda cur: {**cur, rid: out})
         return rec
+
+    def edit(
+        self,
+        rid: str,
+        *,
+        ts: float | None = None,
+        text: str | None = None,
+        recurrence: Any = _UNSET,
+        recur_hour: int | None = None,
+        recur_minute: int | None = None,
+        recur_weekday: int | None = None,
+    ) -> ReminderRecord | None:
+        """Atomically update a reminder's schedule, text, or recurrence."""
+        affected: list[ReminderRecord | None] = [None]
+
+        def _update(cur: dict[str, Any]) -> dict[str, Any]:
+            rec = cur.get(rid)
+            if not isinstance(rec, dict) or rec.get("done"):
+                return cur
+            updated = dict(rec)
+            if ts is not None:
+                updated["ts"] = float(ts)
+                for k in (
+                    "delivered",
+                    "delivering_token",
+                    "delivering_since",
+                    "claim_ts",
+                    "attempts",
+                    "failed",
+                    "failed_at",
+                ):
+                    updated.pop(k, None)
+            if text is not None:
+                updated["text"] = text
+            if recurrence is not _UNSET:
+                if recurrence in VALID_RECURRENCES:
+                    updated["recurrence"] = recurrence
+                    if recur_hour is not None:
+                        updated["recur_hour"] = int(recur_hour)
+                    if recur_minute is not None:
+                        updated["recur_minute"] = int(recur_minute)
+                    if recur_weekday is not None:
+                        updated["recur_weekday"] = int(recur_weekday)
+                    else:
+                        updated.pop("recur_weekday", None)
+                else:
+                    for k in ("recurrence", "recur_hour", "recur_minute", "recur_weekday"):
+                        updated.pop(k, None)
+            affected[0] = cast(ReminderRecord, updated)
+            return {**cur, rid: updated}
+
+        self.store.update_dict(self.store.paths.reminders, _update)
+        return affected[0]
 
     def has_imminent(self, now: float | None = None, within_s: float = 3600.0) -> bool:
         """Return True if any active reminder is due within `within_s` seconds."""
@@ -195,8 +466,49 @@ class ReminderService:
         ]
         return sorted(pending, key=lambda item: float(item.get("ts", 0.0)))
 
+    def next_pending(self, now: float | None = None) -> ReminderRecord | None:
+        """Return earliest active reminder that is undelivered or recurring."""
+        _ = now
+        for rec in self.list_pending():
+            if not rec.get("delivered") or rec.get("recurrence") in VALID_RECURRENCES:
+                return rec
+        return None
+
+    def _advance_recurrence_fields(self, rec: dict[str, Any], after_ts: float) -> float | None:
+        recur = rec.get("recurrence")
+        if recur not in VALID_RECURRENCES:
+            return None
+        tz_name = self._resolve_tz(rec)
+        zone = validate_timezone(tz_name)
+        orig_ts = float(rec.get("ts") or after_ts)
+        orig_dt = datetime.fromtimestamp(orig_ts, zone)
+        raw_h = rec.get("recur_hour")
+        raw_m = rec.get("recur_minute")
+        hour = (
+            int(raw_h) if isinstance(raw_h, int) and not isinstance(raw_h, bool) else orig_dt.hour
+        )
+        minute = (
+            int(raw_m) if isinstance(raw_m, int) and not isinstance(raw_m, bool) else orig_dt.minute
+        )
+        raw_wd = rec.get("recur_weekday")
+        weekday = int(raw_wd) if isinstance(raw_wd, int) and not isinstance(raw_wd, bool) else None
+        return compute_next_occurrence(
+            str(recur),
+            tz=tz_name,
+            after_ts=after_ts,
+            hour=hour,
+            minute=minute,
+            weekday=weekday,
+        )
+
     def apply_action(
-        self, action: str, rid: str, now: float | None = None
+        self,
+        action: str,
+        rid: str,
+        now: float | None = None,
+        *,
+        snooze_s: float | None = None,
+        snooze_preset: str | None = None,
     ) -> ReminderRecord | None:
         """Atomically update or delete a single reminder (`done`, `snz`, `del`, `close`)."""
         current_ts = now if now is not None else time.time()
@@ -207,7 +519,30 @@ class ReminderService:
             if not isinstance(rec, dict):
                 return cur
             out = dict(cur)
-            if action in ("done", "close"):
+            if action == "done":
+                updated = dict(rec)
+                for k in (
+                    "delivering_token",
+                    "delivering_since",
+                    "claim_ts",
+                    "attempts",
+                    "failed",
+                    "failed_at",
+                ):
+                    updated.pop(k, None)
+                orig_ts = float(rec.get("ts") or current_ts)
+                if rec.get("recurrence") in VALID_RECURRENCES:
+                    if orig_ts <= current_ts:
+                        next_ts = self._advance_recurrence_fields(rec, max(current_ts, orig_ts))
+                        if next_ts is not None:
+                            updated["ts"] = next_ts
+                    updated["done"] = False
+                    updated.pop("delivered", None)
+                else:
+                    updated["done"] = True
+                out[rid] = updated
+                affected[0] = cast(ReminderRecord, updated)
+            elif action == "close":
                 updated = dict(rec)
                 updated["done"] = True
                 for k in (
@@ -223,7 +558,27 @@ class ReminderService:
                 affected[0] = cast(ReminderRecord, updated)
             elif action == "snz":
                 updated = dict(rec)
-                updated["ts"] = current_ts + self.config.timing.reminder_snooze_s
+                if snooze_preset == "10":
+                    next_ts = current_ts + 600.0
+                elif snooze_preset == "60":
+                    next_ts = current_ts + 3600.0
+                elif snooze_preset == "tom":
+                    tz_name = self._resolve_tz(rec)
+                    zone = validate_timezone(tz_name)
+                    now_dt = datetime.fromtimestamp(current_ts, zone)
+                    tom_day = now_dt.date() + timedelta(days=1)
+                    raw_h = rec.get("recur_hour")
+                    raw_m = rec.get("recur_minute")
+                    h = int(raw_h) if isinstance(raw_h, int) and not isinstance(raw_h, bool) else 9
+                    m = int(raw_m) if isinstance(raw_m, int) and not isinstance(raw_m, bool) else 0
+                    next_ts = datetime(
+                        tom_day.year, tom_day.month, tom_day.day, h, m, 0, 0, tzinfo=zone
+                    ).timestamp()
+                elif snooze_s is not None:
+                    next_ts = current_ts + max(60.0, float(snooze_s))
+                else:
+                    next_ts = current_ts + self.config.timing.reminder_snooze_s
+                updated["ts"] = next_ts
                 updated["done"] = False
                 for k in (
                     "delivered",
@@ -326,8 +681,15 @@ class ReminderService:
                 buttons=[
                     [
                         {"text": t("reminder.btn.done", ui_lang), "data": f"rem:done:{rid}"},
-                        {"text": t("reminder.btn.snooze", ui_lang), "data": f"rem:snz:{rid}"},
-                    ]
+                        {"text": t("reminder.btn.snooze_10", ui_lang), "data": f"rem:snz:10:{rid}"},
+                    ],
+                    [
+                        {"text": t("reminder.btn.snooze_60", ui_lang), "data": f"rem:snz:60:{rid}"},
+                        {
+                            "text": t("reminder.btn.snooze_tom", ui_lang),
+                            "data": f"rem:snz:tom:{rid}",
+                        },
+                    ],
                 ],
             )
             ok = bool(res.get("ok"))
@@ -357,7 +719,14 @@ class ReminderService:
                 updated.pop("delivering_since", None)
                 updated.pop("claim_ts", None)
                 if succeeded:
-                    updated["delivered"] = now
+                    if updated.get("recurrence") in VALID_RECURRENCES:
+                        next_ts = self._advance_recurrence_fields(updated, max(now, orig_ts))
+                        if next_ts is not None:
+                            updated["ts"] = next_ts
+                        updated["last_delivered"] = now
+                        updated.pop("delivered", None)
+                    else:
+                        updated["delivered"] = now
                     updated.pop("attempts", None)
                     ok_flag[0] = True
                 else:

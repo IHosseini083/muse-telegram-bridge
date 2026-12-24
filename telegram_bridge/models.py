@@ -178,6 +178,11 @@ class ReminderRecord(TypedDict, total=False):
     attempts: int
     failed: bool
     failed_at: float
+    recurrence: str | None
+    recur_hour: int
+    recur_minute: int
+    recur_weekday: int | None
+    last_delivered: float
 
 
 class ApprovalRecord(TypedDict, total=False):

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import html
 import os
 import threading
@@ -48,7 +49,7 @@ from telegram_bridge.tz import (
 
 
 class StatusCommands:
-    """Handles `/start`, `/menu`, `/help`, `/panel`, `/status`, `/queue`, `/diag`, `/test`."""
+    """Handles `/start`, `/menu`, `/help`, `/panel`, `/status`, `/queue`, `/dashboard`, `/diag`."""
 
     def __init__(self, ctx: CommandContext) -> None:
         self.ctx = ctx
@@ -60,6 +61,7 @@ class StatusCommands:
         registry.register(("/panel",), group="status", handler=self._cmd_panel)
         registry.register(("/status",), group="status", handler=self._cmd_status)
         registry.register(("/queue",), group="status", handler=self._cmd_queue)
+        registry.register(("/dashboard",), group="status", handler=self._cmd_dashboard)
         registry.register(("/diag",), group="status", handler=self._cmd_diag)
         registry.register(("/doctor",), group="status", handler=self._cmd_doctor)
         registry.register(("/heartbeat",), group="status", handler=self._cmd_heartbeat)
@@ -199,6 +201,287 @@ class StatusCommands:
             ]
         )
         return "\n".join(lines), rows
+
+    def _cmd_dashboard(
+        self, _msg: Mapping[str, Any], chat_id: int | str, args: str, lang: str
+    ) -> list[InboxItem]:
+        if args.strip().lower() in ("off", "unpin"):
+            self.unpin_dashboard(chat_id, lang)
+            return []
+        self.pin_or_update_dashboard(chat_id, lang)
+        return []
+
+    def render_dashboard(
+        self, lang: str, *, now: float | None = None
+    ) -> tuple[str, ButtonRows, str]:
+        """Render pinned dashboard returning `(html_body, buttons, semantic_hash)`."""
+        current_ts = now if now is not None else time.time()
+        settings = self.ctx.store.get_settings()
+        zone, _tz_name, _ = resolve_owner_timezone(settings, self.ctx.config.timezone)
+
+        pres = self._presence_svc().snapshot(current_ts)
+        listener_lbl = t(
+            "status.listener_ok" if pres.listener_alive else "status.listener_stale", lang
+        )
+        if pres.muse_verified_online:
+            muse_ago = _format_duration_short(pres.muse_age_s or 0.0, lang)
+            muse_lbl = t(
+                "status.muse_verified",
+                lang,
+                ago=muse_ago,
+                source=bidi_ltr(html.escape(pres.last_verified_source)),
+            )
+            muse_bucket = "online"
+        elif pres.last_verified_muse_ts is not None:
+            muse_ago = _format_duration_short(pres.muse_age_s or 0.0, lang)
+            muse_lbl = t(
+                "status.muse_stale",
+                lang,
+                ago=muse_ago,
+                source=bidi_ltr(html.escape(pres.last_verified_source)),
+            )
+            muse_bucket = "stale"
+        else:
+            muse_lbl = t("status.muse_unverified", lang)
+            muse_bucket = "unverified"
+
+        items, overflow_n = self.ctx.store.list_queued_items()
+        pending = self.ctx.store.read_pending()
+        active_n = sum(
+            1
+            for start_ts in pending.values()
+            if (current_ts - start_ts) < self.ctx.config.timing.pending_fresh_s
+        )
+        if overflow_n > 0:
+            q_line = t(
+                "dash.line.queue_ovf",
+                lang,
+                queued=format_digits(len(items), lang),
+                overflow=format_digits(overflow_n, lang),
+                active=format_digits(active_n, lang),
+            )
+        else:
+            q_line = t(
+                "dash.line.queue",
+                lang,
+                queued=format_digits(len(items), lang),
+                active=format_digits(active_n, lang),
+            )
+
+        next_rem = self.ctx.reminders.next_pending(now=current_ts)
+        if next_rem is not None:
+            rem_clock = bidi_ltr(format_local_time(float(next_rem["ts"]), zone, "%m/%d %H:%M"))
+            rem_txt = html.escape(str(next_rem.get("text") or "")[:40])
+            rem_summary = f"{rem_clock} — {rem_txt}"
+            rem_basis = f"{next_rem.get('id')}:{next_rem.get('ts')}:{next_rem.get('text')}"
+        else:
+            rem_summary = t("dash.line.reminder_none", lang)
+            rem_basis = "none"
+
+        hb = self._heartbeat_svc()
+        snap = hb.status_snapshot(current_ts)
+        hb_enabled = bool(snap.get("enabled"))
+        hb_state = str(snap.get("state") or "") if hb_enabled else t("dash.hb.off", lang)
+        hb_display = bidi_ltr(html.escape(hb_state)) if hb_enabled else hb_state
+
+        core_lines = [
+            t("dash.title", lang),
+            t("dash.line.presence", lang, listener=listener_lbl, muse=muse_lbl),
+            q_line,
+            t("dash.line.reminder", lang, summary=rem_summary),
+            t("dash.line.heartbeat", lang, state=hb_display),
+        ]
+        # Hash discrete state only (exclude ticking muse_age_s and HH:MM clock).
+        semantic_basis = "|".join(
+            [
+                lang,
+                str(bool(pres.listener_alive)),
+                muse_bucket,
+                pres.last_verified_source,
+                str(len(items)),
+                str(overflow_n),
+                str(active_n),
+                rem_basis,
+                str(hb_enabled),
+                hb_state,
+            ]
+        )
+        sem_hash = hashlib.sha256(semantic_basis.encode("utf-8")).hexdigest()[:16]
+
+        clock = bidi_ltr(format_local_time(current_ts, zone, "%H:%M"))
+        body = "\n".join([*core_lines, t("dash.updated", lang, clock=clock)])
+        buttons: ButtonRows = [
+            [
+                {"text": t("dash.btn.refresh", lang), "data": "dash:refresh"},
+                {"text": t("dash.btn.queue", lang), "data": "cmd:queue"},
+            ],
+            [
+                {"text": t("dash.btn.reminders", lang), "data": "rem:list"},
+                {"text": t("dash.btn.unpin", lang), "data": "dash:unpin"},
+            ],
+        ]
+        return body, buttons, sem_hash
+
+    def pin_or_update_dashboard(
+        self, chat_id: int | str, lang: str, *, now: float | None = None
+    ) -> dict[str, Any]:
+        """Send (and pin) or edit the live dashboard message in place."""
+        current_ts = now if now is not None else time.time()
+        body, buttons, sem_hash = self.render_dashboard(lang, now=current_ts)
+        state = self.ctx.store.read_dict(self.ctx.store.paths.dashboard)
+        existing_mid = state.get("message_id")
+        if (
+            state.get("pinned")
+            and str(state.get("chat_id")) == str(chat_id)
+            and isinstance(existing_mid, int)
+        ):
+            edit_body = (
+                body if state.get("pin_ok", True) else f"{body}\n{t('dash.pin_failed', lang)}"
+            )
+            edit_res = self.ctx.transport.call(
+                "editMessageText",
+                {
+                    "chat_id": chat_id,
+                    "message_id": existing_mid,
+                    "text": edit_body,
+                    "parse_mode": "HTML",
+                    "reply_markup": build_keyboard(buttons),
+                },
+                no_log=True,
+            )
+            edit_desc = str(edit_res.get("description") or "").lower()
+            if edit_res.get("ok") or "not modified" in edit_desc:
+                updated_state = {
+                    **state,
+                    "last_hash": sem_hash,
+                    "last_edit_ts": current_ts,
+                }
+                self.ctx.store.update_dict(self.ctx.store.paths.dashboard, lambda _c: updated_state)
+                return updated_state
+
+        res = self.ctx.send_local(chat_id, body, buttons=buttons)
+        result = res.get("result")
+        mid = result.get("message_id") if isinstance(result, Mapping) else None
+        if not isinstance(mid, int):
+            return {}
+
+        pin_res = self.ctx.transport.call(
+            "pinChatMessage",
+            {"chat_id": chat_id, "message_id": mid, "disable_notification": True},
+            no_log=True,
+        )
+        if not pin_res.get("ok"):
+            body_warn = f"{body}\n{t('dash.pin_failed', lang)}"
+            self.ctx.transport.call(
+                "editMessageText",
+                {
+                    "chat_id": chat_id,
+                    "message_id": mid,
+                    "text": body_warn,
+                    "parse_mode": "HTML",
+                    "reply_markup": build_keyboard(buttons),
+                },
+                no_log=True,
+            )
+        new_state: dict[str, Any] = {
+            "chat_id": chat_id,
+            "message_id": mid,
+            "pinned": True,
+            "last_hash": sem_hash,
+            "last_edit_ts": current_ts,
+            "pin_ok": bool(pin_res.get("ok")),
+        }
+        self.ctx.store.update_dict(self.ctx.store.paths.dashboard, lambda _c: new_state)
+        return new_state
+
+    def unpin_dashboard(self, chat_id: int | str, lang: str) -> bool:
+        """Unpin the active live dashboard and disable automatic refreshes."""
+        state = self.ctx.store.read_dict(self.ctx.store.paths.dashboard)
+        mid = state.get("message_id")
+        if not state.get("pinned") or not isinstance(mid, int):
+            self.ctx.send_local(chat_id, t("dash.not_pinned", lang))
+            return False
+        target_chat = state.get("chat_id", chat_id)
+        self.ctx.transport.call(
+            "unpinChatMessage",
+            {"chat_id": target_chat, "message_id": mid},
+            no_log=True,
+        )
+        self.ctx.transport.call(
+            "editMessageReplyMarkup",
+            {
+                "chat_id": target_chat,
+                "message_id": mid,
+                "reply_markup": build_keyboard([]),
+            },
+            no_log=True,
+        )
+        self.ctx.store.update_dict(
+            self.ctx.store.paths.dashboard,
+            lambda cur: {**cur, "pinned": False},
+        )
+        self.ctx.send_local(chat_id, t("dash.unpinned", lang))
+        return True
+
+    def refresh_pinned_dashboard(
+        self, now: float | None = None, *, timeout: int | None = None
+    ) -> bool:
+        """Edit pinned dashboard in place only when pinned, unthrottled, and content changed."""
+        state = self.ctx.store.read_dict(self.ctx.store.paths.dashboard)
+        if not state.get("pinned"):
+            return False
+        mid = state.get("message_id")
+        chat_id = state.get("chat_id")
+        if not isinstance(mid, int) or chat_id is None:
+            return False
+        current_ts = now if now is not None else time.time()
+        last_edit = float(state.get("last_edit_ts") or 0.0)
+        min_interval = max(1.0, float(self.ctx.config.timing.dashboard_refresh_interval_s))
+        if (current_ts - last_edit) < min_interval:
+            return False
+        lang = self.ctx.language.resolve()
+        body, buttons, sem_hash = self.render_dashboard(lang, now=current_ts)
+        if sem_hash == str(state.get("last_hash") or ""):
+            return False
+        if not state.get("pin_ok", True):
+            body = f"{body}\n{t('dash.pin_failed', lang)}"
+        res = self.ctx.transport.call(
+            "editMessageText",
+            {
+                "chat_id": chat_id,
+                "message_id": mid,
+                "text": body,
+                "parse_mode": "HTML",
+                "reply_markup": build_keyboard(buttons),
+            },
+            timeout=timeout,
+            no_log=True,
+        )
+        if res.get("ok"):
+            self.ctx.store.update_dict(
+                self.ctx.store.paths.dashboard,
+                lambda cur: {**cur, "last_hash": sem_hash, "last_edit_ts": current_ts},
+            )
+            return True
+        desc = str(res.get("description") or "").lower()
+        if any(
+            tok in desc
+            for tok in (
+                "message to edit not found",
+                "message_id_invalid",
+                "message can't be edited",
+            )
+        ):
+            self.ctx.store.update_dict(
+                self.ctx.store.paths.dashboard,
+                lambda cur: {**cur, "pinned": False},
+            )
+        elif "not modified" in desc:
+            self.ctx.store.update_dict(
+                self.ctx.store.paths.dashboard,
+                lambda cur: {**cur, "last_hash": sem_hash, "last_edit_ts": current_ts},
+            )
+        return False
 
     def _cmd_diag(
         self, _msg: Mapping[str, Any], chat_id: int | str, _args: str, lang: str

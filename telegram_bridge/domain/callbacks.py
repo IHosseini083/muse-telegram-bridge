@@ -33,7 +33,11 @@ from telegram_bridge.domain.commands_update import (
     format_update_outcome,
 )
 from telegram_bridge.domain.language import LanguageService
-from telegram_bridge.domain.reminders import ReminderService
+from telegram_bridge.domain.reminders import (
+    VALID_RECURRENCES,
+    ReminderService,
+    format_reminder_when,
+)
 from telegram_bridge.domain.voice import check_voice_delivery_ready
 from telegram_bridge.errors import ValidationError, classify_api_error
 from telegram_bridge.logging_utils import get_logger, log_event
@@ -99,6 +103,7 @@ _PERSISTENT_PREFIXES: tuple[str, ...] = (
     "priv:",
     "menu:",
     "onb:",
+    "dash:",
 )
 
 _PRIVATE_ONLY_CALLBACK_PREFIXES: tuple[str, ...] = (
@@ -130,6 +135,7 @@ _PRIVATE_ONLY_CALLBACK_PREFIXES: tuple[str, ...] = (
     "onb:",
     "qm:",
     "q:",
+    "dash:",
 )
 
 
@@ -414,8 +420,10 @@ class CallbackHandler:
             return self._handle_quick_menu(chat_id, msg_id, data)
         if data.startswith("q:"):
             return self._handle_queue_action(chat_id, msg_id, data)
+        if data.startswith("dash:"):
+            return self._handle_dashboard(chat_id, msg_id, data)
         if data.startswith("rem:"):
-            return self._handle_reminder(chat_id, msg_id, data)
+            return self._handle_reminder(chat_id, msg_id, data, msg=msg)
         if data.startswith("appr:"):
             return self._handle_approval(chat_id, msg_id, data)
         if data.startswith("cred_done:"):
@@ -1591,42 +1599,161 @@ class CallbackHandler:
             }
         ]
 
-    def _handle_reminder(self, chat_id: int | str, msg_id: Any, data: str) -> list[InboxItem]:
+    def _handle_reminder(
+        self,
+        chat_id: int | str,
+        msg_id: Any,
+        data: str,
+        *,
+        msg: Mapping[str, Any] | None = None,
+    ) -> list[InboxItem]:
         lang = self._lang()
-        parts = data.split(":", 2)
-        if len(parts) != 3:
+        if data == "rem:list":
+            body, rows = self.commands.reminder_cmds.render_reminders_view(lang)
+            self._edit_or_send(chat_id, msg_id, body, rows)
+            return []
+
+        parts = data.split(":", 3)
+        if len(parts) < 3:
             self.commands.send_local(chat_id, t("callback.stale", lang))
             return []
-        _, act, rid = parts
+        act = parts[1]
+        snooze_preset: str | None = None
+        if act == "snz" and len(parts) == 4 and parts[2] in ("10", "60", "tom"):
+            snooze_preset = parts[2]
+            rid = parts[3]
+        elif len(parts) == 3:
+            rid = parts[2]
+        else:
+            self.commands.send_local(chat_id, t("callback.stale", lang))
+            return []
+
+        if act == "edit":
+            target = next(
+                (r for r in self.reminders.list_pending() if str(r.get("id")) == rid),
+                None,
+            )
+            if target is None:
+                self.commands.send_local(chat_id, t("reminder.edit.not_found", lang))
+                return []
+            prompt_text = t(
+                "reminder.edit.prompt",
+                lang,
+                text=html.escape(str(target.get("text") or "")[:120]),
+            )
+            prompt_res = self.transport.call(
+                "sendMessage",
+                {
+                    "chat_id": chat_id,
+                    "text": prompt_text,
+                    "parse_mode": "HTML",
+                    "reply_markup": build_keyboard(
+                        [[{"text": t("mode.btn.cancel", lang), "data": "mode:cancel"}]]
+                    ),
+                },
+                no_log=True,
+            )
+            raw_result = prompt_res.get("result")
+            prompt_mid = (
+                raw_result.get("message_id")
+                if isinstance(raw_result, Mapping) and isinstance(raw_result.get("message_id"), int)
+                else None
+            )
+            self.store.update_dict(
+                self.store.paths.modes,
+                lambda cur: {
+                    **cur,
+                    str(chat_id): {
+                        "mode": "rem_edit",
+                        "rid": rid,
+                        "prompt_id": prompt_mid,
+                        "ts": time.time(),
+                    },
+                },
+            )
+            return []
+
+        if act == "snz_menu":
+            target = next(
+                (r for r in self.reminders.list_pending() if str(r.get("id")) == rid),
+                None,
+            )
+            if target is None:
+                self.commands.send_local(chat_id, t("reminder.edit.not_found", lang))
+                return []
+            pick_rows: ButtonRows = [
+                [
+                    {"text": t("reminder.btn.snooze_10", lang), "data": f"rem:snz:10:{rid}"},
+                    {"text": t("reminder.btn.snooze_60", lang), "data": f"rem:snz:60:{rid}"},
+                ],
+                [
+                    {"text": t("reminder.btn.snooze_tom", lang), "data": f"rem:snz:tom:{rid}"},
+                    {"text": t("reminder.btn.back", lang), "data": "rem:list"},
+                ],
+            ]
+            self._edit_or_send(
+                chat_id,
+                msg_id,
+                t(
+                    "reminder.snooze.pick",
+                    lang,
+                    text=html.escape(str(target.get("text") or "")[:120]),
+                ),
+                pick_rows,
+            )
+            return []
+
         if act not in ("done", "snz", "del", "close"):
             self.commands.send_local(chat_id, t("callback.stale", lang))
             return []
-        affected = self.reminders.apply_action(act, rid)
-        if isinstance(msg_id, int):
-            if affected is not None:
-                rem_body = html.escape(str(affected.get("text") or ""))
-                status_text = t(f"reminder.status.{act}", lang)
-                self.transport.call(
-                    "editMessageText",
-                    {
-                        "chat_id": chat_id,
-                        "message_id": msg_id,
-                        "text": f"{status_text}\n<i>{rem_body}</i>",
-                        "parse_mode": "HTML",
-                        "reply_markup": build_keyboard([]),
-                    },
-                    no_log=True,
-                )
-            else:
-                self.transport.call(
-                    "editMessageReplyMarkup",
-                    {
-                        "chat_id": chat_id,
-                        "message_id": msg_id,
-                        "reply_markup": build_keyboard([]),
-                    },
-                    no_log=True,
-                )
+
+        now_ts = time.time()
+        affected = self.reminders.apply_action(act, rid, now=now_ts, snooze_preset=snooze_preset)
+        if not isinstance(msg_id, int):
+            return []
+        if affected is None:
+            self.transport.call(
+                "editMessageReplyMarkup",
+                {
+                    "chat_id": chat_id,
+                    "message_id": msg_id,
+                    "reply_markup": build_keyboard([]),
+                },
+                no_log=True,
+            )
+            return []
+
+        if act == "del" and msg is not None:
+            markup = _as_map(msg.get("reply_markup"))
+            if "rem:edit:" in str(markup.get("inline_keyboard") or ""):
+                body, rows = self.commands.reminder_cmds.render_reminders_view(lang)
+                self._edit_or_send(chat_id, msg_id, body, rows)
+                return []
+
+        rem_body = html.escape(str(affected.get("text") or ""))
+        if act == "snz" and snooze_preset in ("10", "60", "tom"):
+            settings = self.store.get_settings()
+            zone, _tz_name, _ = resolve_owner_timezone(settings, self.config.timezone)
+            when = format_reminder_when(float(affected["ts"]), now_ts, zone, lang)
+            status_text = t(f"reminder.status.snz_{snooze_preset}", lang, when=when)
+        elif act == "done" and affected.get("recurrence") in VALID_RECURRENCES:
+            settings = self.store.get_settings()
+            zone, _tz_name, _ = resolve_owner_timezone(settings, self.config.timezone)
+            when = format_reminder_when(float(affected["ts"]), now_ts, zone, lang)
+            status_text = t("reminder.status.done_next", lang, when=when)
+        else:
+            status_text = t(f"reminder.status.{act}", lang)
+        self.transport.call(
+            "editMessageText",
+            {
+                "chat_id": chat_id,
+                "message_id": msg_id,
+                "text": f"{status_text}\n<i>{rem_body}</i>",
+                "parse_mode": "HTML",
+                "reply_markup": build_keyboard([]),
+            },
+            no_log=True,
+        )
         return []
 
     def _handle_approval(self, chat_id: int | str, msg_id: Any, data: str) -> list[InboxItem]:
@@ -2005,5 +2132,30 @@ class CallbackHandler:
             self._edit_or_send(chat_id, msg_id, f"{notice}\n\n{body}", rows)
             return []
 
+        self.commands.send_local(chat_id, t("callback.stale", lang))
+        return []
+
+    def _handle_dashboard(self, chat_id: int | str, msg_id: Any, data: str) -> list[InboxItem]:
+        lang = self._lang()
+        if data == "dash:refresh":
+            state = self.store.read_dict(self.store.paths.dashboard)
+            if state.get("pinned"):
+                self.commands.status_cmds.pin_or_update_dashboard(chat_id, lang)
+            else:
+                if isinstance(msg_id, int):
+                    self.transport.call(
+                        "editMessageReplyMarkup",
+                        {
+                            "chat_id": chat_id,
+                            "message_id": msg_id,
+                            "reply_markup": build_keyboard([]),
+                        },
+                        no_log=True,
+                    )
+                self.commands.send_local(chat_id, t("dash.not_pinned", lang))
+            return []
+        if data == "dash:unpin":
+            self.commands.status_cmds.unpin_dashboard(chat_id, lang)
+            return []
         self.commands.send_local(chat_id, t("callback.stale", lang))
         return []
