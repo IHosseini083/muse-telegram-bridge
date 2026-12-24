@@ -662,21 +662,46 @@ class UpdateRouter:
             return []
 
         # Record topic service messages only after private-owner or invoked-group verification.
+        ft_created = message.get("forum_topic_created")
+        ft_edited = message.get("forum_topic_edited")
+        ft_closed = message.get("forum_topic_closed")
+        ft_reopened = message.get("forum_topic_reopened")
         if (
-            message.get("forum_topic_created")
-            or message.get("forum_topic_edited")
-            or message.get("forum_topic_closed")
+            ft_created is not None
+            or ft_edited is not None
+            or ft_closed is not None
+            or ft_reopened is not None
         ):
-            self.store.append_jsonl_locked(
-                self.store.paths.topics,
-                [
-                    {
-                        "ts": time.time(),
-                        "thread": message.get("message_thread_id"),
-                        "chat_id": chat_id,
-                    }
-                ],
-            )
+            raw_tid = message.get("message_thread_id")
+            if isinstance(raw_tid, int) and not isinstance(raw_tid, bool) and raw_tid > 0:
+                t_name = ""
+                if isinstance(ft_created, Mapping):
+                    t_name = str(ft_created.get("name") or "").strip()
+                elif isinstance(ft_edited, Mapping):
+                    t_name = str(ft_edited.get("name") or "").strip()
+                t_status: str | None = None
+                if ft_closed is not None:
+                    t_status = "closed"
+                elif ft_created is not None or ft_reopened is not None:
+                    t_status = "open"
+                self.store.record_topic(
+                    raw_tid,
+                    chat_id,
+                    name=t_name,
+                    source="service",
+                    status=t_status,
+                )
+            else:
+                self.store.append_jsonl_locked(
+                    self.store.paths.topics,
+                    [
+                        {
+                            "ts": time.time(),
+                            "thread": raw_tid,
+                            "chat_id": chat_id,
+                        }
+                    ],
+                )
             return []
 
         cmd_head = (

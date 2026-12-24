@@ -27,6 +27,7 @@ from telegram_bridge.config import (
 )
 from telegram_bridge.domain.approvals import ApprovalService
 from telegram_bridge.domain.commands import PRIVATE_ONLY_COMMANDS, CommandHandler
+from telegram_bridge.domain.commands_history import _positive_thread_id, parse_days_token
 from telegram_bridge.domain.commands_settings import next_retention_profile, render_privacy_view
 from telegram_bridge.domain.commands_update import (
     format_update_available_text,
@@ -104,6 +105,7 @@ _PERSISTENT_PREFIXES: tuple[str, ...] = (
     "menu:",
     "onb:",
     "dash:",
+    "topic:",
 )
 
 _PRIVATE_ONLY_CALLBACK_PREFIXES: tuple[str, ...] = (
@@ -136,6 +138,7 @@ _PRIVATE_ONLY_CALLBACK_PREFIXES: tuple[str, ...] = (
     "qm:",
     "q:",
     "dash:",
+    "topic:",
 )
 
 
@@ -398,7 +401,7 @@ class CallbackHandler:
         if data.startswith("files:"):
             return self._handle_files_page(chat_id, msg_id, data[6:])
         if data.startswith("hist:"):
-            return self._handle_history_page(chat_id, msg_id, data[5:])
+            return self._handle_history_page(chat_id, msg_id, data[5:], msg=msg)
         if data.startswith("find:"):
             return self._handle_find_page(chat_id, msg_id, data[5:])
         if data.startswith("file:"):
@@ -422,6 +425,8 @@ class CallbackHandler:
             return self._handle_queue_action(chat_id, msg_id, data)
         if data.startswith("dash:"):
             return self._handle_dashboard(chat_id, msg_id, data)
+        if data.startswith("topic:"):
+            return self._handle_topic_action(chat_id, msg_id, data)
         if data.startswith("rem:"):
             return self._handle_reminder(chat_id, msg_id, data, msg=msg)
         if data.startswith("appr:"):
@@ -1219,38 +1224,151 @@ class CallbackHandler:
         self._edit_or_send(chat_id, msg_id, text, buttons)
         return []
 
-    def _handle_history_page(self, chat_id: int | str, msg_id: Any, tail: str) -> list[InboxItem]:
+    def _handle_history_page(
+        self,
+        chat_id: int | str,
+        msg_id: Any,
+        tail: str,
+        *,
+        msg: Mapping[str, Any] | None = None,
+    ) -> list[InboxItem]:
         lang = self._lang()
-        if not tail.startswith("p:"):
-            self.commands.send_local(chat_id, t("callback.stale", lang))
+        origin_tid = _positive_thread_id(msg.get("message_thread_id")) if msg is not None else None
+        zone, _tz_name, _ = resolve_owner_timezone(self.store.get_settings(), self.config.timezone)
+        if tail.startswith("p:"):
+            parts = tail[2:].split(":")
+            if not parts or len(parts) not in (1, 2, 4):
+                self.commands.send_local(chat_id, t("callback.stale", lang))
+                return []
+            page = _parse_non_negative_int(parts[0])
+            if page is None:
+                self.commands.send_local(chat_id, t("callback.stale", lang))
+                return []
+            tid: int | str | None = parts[1] if len(parts) >= 2 and parts[1] else None
+            role = "all"
+            days = 0
+            since_ts: float | None = None
+            if len(parts) == 4:
+                raw_role, raw_days = parts[2], parts[3]
+                parsed_tok = parse_days_token(raw_days, zone)
+                if raw_role not in ("all", "user", "assistant") or parsed_tok is None:
+                    self.commands.send_local(chat_id, t("callback.stale", lang))
+                    return []
+                role = raw_role
+                days, since_ts = parsed_tok
+            text, buttons = self.commands.history_cmds.render_history_page(
+                tid,
+                lang,
+                page=page,
+                role=role,
+                days=days,
+                since_ts=since_ts,
+                origin_thread_id=origin_tid,
+            )
+            self._edit_or_send(chat_id, msg_id, text, buttons)
             return []
-        parts = tail[2:].split(":", 1)
-        page = _parse_non_negative_int(parts[0])
-        if page is None:
-            self.commands.send_local(chat_id, t("callback.stale", lang))
+        if tail.startswith("f:"):
+            parts = tail[2:].split(":")
+            if len(parts) != 3:
+                self.commands.send_local(chat_id, t("callback.stale", lang))
+                return []
+            raw_tid, raw_role, raw_days = parts
+            parsed_tok = parse_days_token(raw_days, zone)
+            if raw_role not in ("all", "user", "assistant") or parsed_tok is None:
+                self.commands.send_local(chat_id, t("callback.stale", lang))
+                return []
+            days, since_ts = parsed_tok
+            tid = raw_tid if raw_tid else None
+            text, buttons = self.commands.history_cmds.render_history_page(
+                tid,
+                lang,
+                page=0,
+                role=raw_role,
+                days=days,
+                since_ts=since_ts,
+                origin_thread_id=origin_tid,
+            )
+            self._edit_or_send(chat_id, msg_id, text, buttons)
             return []
-        tid: int | str | None = parts[1] if len(parts) == 2 and parts[1] else None
-        text, buttons = self.commands.history_cmds.render_history_page(tid, lang, page=page)
-        self._edit_or_send(chat_id, msg_id, text, buttons)
+        self.commands.send_local(chat_id, t("callback.stale", lang))
         return []
 
     def _handle_find_page(self, chat_id: int | str, msg_id: Any, tail: str) -> list[InboxItem]:
         lang = self._lang()
-        if not tail.startswith("p:"):
-            self.commands.send_local(chat_id, t("callback.stale", lang))
+        if tail.startswith("p:"):
+            parts = tail[2:].split(":", 1)
+            if len(parts) != 2:
+                self.commands.send_local(chat_id, t("callback.stale", lang))
+                return []
+            qid, raw_page = parts
+            page = _parse_non_negative_int(raw_page)
+            state = self.commands.history_cmds.lookup_find_state(qid)
+            if page is None or state is None:
+                self.commands.send_local(chat_id, t("callback.stale", lang))
+                return []
+            text, buttons = self.commands.history_cmds.render_find_page(
+                state.query,
+                lang,
+                page=page,
+                qid=qid,
+                role=state.role,
+                days=state.days,
+                since_ts=state.since_ts,
+                thread_id=state.thread_id,
+                origin_thread_id=state.origin_thread_id,
+            )
+            self._edit_or_send(chat_id, msg_id, text, buttons)
             return []
-        parts = tail[2:].split(":", 1)
-        if len(parts) != 2:
-            self.commands.send_local(chat_id, t("callback.stale", lang))
+        if tail.startswith("f:"):
+            parts = tail[2:].split(":")
+            if len(parts) != 4:
+                self.commands.send_local(chat_id, t("callback.stale", lang))
+                return []
+            qid, raw_role, raw_days, raw_scope = parts
+            parsed_days = _parse_non_negative_int(raw_days)
+            parsed_scope = _parse_non_negative_int(raw_scope)
+            state = self.commands.history_cmds.lookup_find_state(qid)
+            if (
+                state is None
+                or raw_role not in ("all", "user", "assistant")
+                or parsed_days is None
+                or parsed_scope is None
+            ):
+                self.commands.send_local(chat_id, t("callback.stale", lang))
+                return []
+            new_tid: int | None = None if parsed_scope == 0 else parsed_scope
+            new_since = state.since_ts if parsed_days == state.days else None
+            text, buttons = self.commands.history_cmds.render_find_page(
+                state.query,
+                lang,
+                page=0,
+                qid=qid,
+                role=raw_role,
+                days=parsed_days,
+                since_ts=new_since,
+                thread_id=new_tid,
+                origin_thread_id=state.origin_thread_id,
+            )
+            self._edit_or_send(chat_id, msg_id, text, buttons)
             return []
-        qid, raw_page = parts
-        page = _parse_non_negative_int(raw_page)
-        query = self.commands.history_cmds.lookup_find_query(qid)
-        if page is None or query is None:
-            self.commands.send_local(chat_id, t("callback.stale", lang))
+        if tail.startswith("v:"):
+            parts = tail[2:].split(":", 1)
+            if len(parts) != 2:
+                self.commands.send_local(chat_id, t("callback.stale", lang))
+                return []
+            qid, raw_idx = parts
+            hit_idx = _parse_non_negative_int(raw_idx)
+            if hit_idx is None:
+                self.commands.send_local(chat_id, t("callback.stale", lang))
+                return []
+            detail = self.commands.history_cmds.render_find_hit_detail(qid, hit_idx, lang)
+            if detail is None:
+                self.commands.send_local(chat_id, t("callback.stale", lang))
+                return []
+            body, rows = detail
+            self._edit_or_send(chat_id, msg_id, body, rows)
             return []
-        text, buttons = self.commands.history_cmds.render_find_page(query, lang, page=page, qid=qid)
-        self._edit_or_send(chat_id, msg_id, text, buttons)
+        self.commands.send_local(chat_id, t("callback.stale", lang))
         return []
 
     def _handle_action(
@@ -2156,6 +2274,41 @@ class CallbackHandler:
             return []
         if data == "dash:unpin":
             self.commands.status_cmds.unpin_dashboard(chat_id, lang)
+            return []
+        self.commands.send_local(chat_id, t("callback.stale", lang))
+        return []
+
+    def _handle_topic_action(self, chat_id: int | str, msg_id: Any, data: str) -> list[InboxItem]:
+        lang = self._lang()
+        if data == "topic:list":
+            body, rows = self.commands.history_cmds.render_topics_view(chat_id, lang, page=0)
+            self._edit_or_send(chat_id, msg_id, body, rows)
+            return []
+        if data.startswith("topic:p:"):
+            page = _parse_non_negative_int(data[8:])
+            if page is None:
+                self.commands.send_local(chat_id, t("callback.stale", lang))
+                return []
+            body, rows = self.commands.history_cmds.render_topics_view(chat_id, lang, page=page)
+            self._edit_or_send(chat_id, msg_id, body, rows)
+            return []
+        parts = data.split(":")
+        if len(parts) in (3, 4) and parts[1] in ("close", "reopen"):
+            tid = _parse_non_negative_int(parts[2])
+            page = _parse_non_negative_int(parts[3]) if len(parts) == 4 else 0
+            if tid is None or tid <= 0 or page is None:
+                self.commands.send_local(chat_id, t("callback.stale", lang))
+                return []
+            ok = self.commands.history_cmds.close_or_reopen_topic(
+                chat_id,
+                tid,
+                close=(parts[1] == "close"),
+                lang=lang,
+                notify=False,
+            )
+            if ok:
+                body, rows = self.commands.history_cmds.render_topics_view(chat_id, lang, page=page)
+                self._edit_or_send(chat_id, msg_id, body, rows)
             return []
         self.commands.send_local(chat_id, t("callback.stale", lang))
         return []

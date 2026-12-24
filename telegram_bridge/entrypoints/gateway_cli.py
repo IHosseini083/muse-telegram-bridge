@@ -190,6 +190,14 @@ def build_arg_parser(default_owner_id: int) -> argparse.ArgumentParser:
     tr.add_argument("--name", required=True)
     tr.add_argument("--emoji")
 
+    sub.add_parser("topics")
+
+    tclose = sub.add_parser("topic-close")
+    tclose.add_argument("--thread", required=True)
+
+    treopen = sub.add_parser("topic-reopen")
+    treopen.add_argument("--thread", required=True)
+
     rm = sub.add_parser("remind")
     rm.add_argument("--when", required=True)
     rm.add_argument("--text", required=True)
@@ -738,6 +746,33 @@ def dispatch_cli(gateway: TelegramGateway, args: argparse.Namespace) -> ApiRespo
                 "name": args.name,
             },
         )
+
+    if cmd == "topics":
+        return {
+            "ok": True,
+            "topics": gateway.store.list_topics(chat_id=gateway.config.owner_id),
+        }
+
+    if cmd in ("topic-close", "topic-reopen"):
+        raw_tid = str(args.thread).strip()
+        if not raw_tid.isdigit() or int(raw_tid) <= 0:
+            return {"ok": False, "description": "invalid --thread"}
+        tid = int(raw_tid)
+        is_close = cmd == "topic-close"
+        method = "closeForumTopic" if is_close else "reopenForumTopic"
+        res = gateway.transport.call(
+            method,
+            {"chat_id": gateway.config.owner_id, "message_thread_id": tid},
+        )
+        desc_low = str(res.get("description") or "").lower()
+        if res.get("ok") or "topic_not_modified" in desc_low:
+            gateway.store.record_topic(
+                tid,
+                gateway.config.owner_id,
+                source="cli",
+                status="closed" if is_close else "open",
+            )
+        return res
 
     if cmd == "remind":
         if SecretGuard().contains_secret(args.text):

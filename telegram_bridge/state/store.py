@@ -2441,6 +2441,7 @@ class StateStore:
         name: str = "",
         source: str = "service",
         created_at: float | None = None,
+        status: str | None = None,
     ) -> None:
         """Record a created/updated private-chat topic in `topics.jsonl` atomically."""
         ts = float(created_at) if created_at is not None else time.time()
@@ -2453,7 +2454,64 @@ class StateStore:
         }
         if name:
             entry["name"] = name
+        if status in ("open", "closed"):
+            entry["status"] = status
         self.append_jsonl_locked(self.paths.topics, [entry])
+
+    def list_topics(self, chat_id: int | str | None = None) -> list[dict[str, Any]]:
+        """Fold `topics.jsonl` into per-topic metadata sorted open-first, newest-first."""
+        target_chat = str(chat_id) if chat_id is not None else None
+        folded: dict[tuple[str, int], dict[str, Any]] = {}
+        for row in self.read_jsonl(self.paths.topics):
+            raw_tid = row.get("thread")
+            if not isinstance(raw_tid, int) or isinstance(raw_tid, bool) or raw_tid <= 0:
+                continue
+            row_cid = row.get("chat_id", self.config.owner_id)
+            row_cid_str = str(row_cid)
+            if target_chat is not None and row_cid_str != target_chat:
+                continue
+            raw_ts = row.get("ts")
+            row_ts = float(raw_ts) if isinstance(raw_ts, (int, float)) else 0.0
+            raw_created = row.get("created_at")
+            created_ts = float(raw_created) if isinstance(raw_created, (int, float)) else row_ts
+            key = (row_cid_str, raw_tid)
+            existing = folded.get(key)
+            if existing is None:
+                existing = {
+                    "thread": raw_tid,
+                    "chat_id": row_cid,
+                    "name": "",
+                    "status": "open",
+                    "source": str(row.get("source") or "service"),
+                    "created_at": created_ts,
+                    "updated_at": row_ts,
+                }
+                folded[key] = existing
+            else:
+                if created_ts > 0 and (
+                    existing["created_at"] <= 0 or created_ts < existing["created_at"]
+                ):
+                    existing["created_at"] = created_ts
+                if row_ts >= existing["updated_at"]:
+                    existing["updated_at"] = row_ts
+            name_val = str(row.get("name") or "").strip()
+            if name_val:
+                existing["name"] = name_val
+            status_val = row.get("status")
+            if status_val in ("open", "closed"):
+                existing["status"] = status_val
+            src_val = str(row.get("source") or "").strip()
+            if src_val:
+                existing["source"] = src_val
+
+        return sorted(
+            folded.values(),
+            key=lambda item: (
+                0 if item["status"] == "open" else 1,
+                -float(item["updated_at"]),
+                -int(item["thread"]),
+            ),
+        )
 
     def lookup_thread(self, message_id: int | str | None) -> int | None:
         """Look up the private-chat topic thread for a message_id, if known."""

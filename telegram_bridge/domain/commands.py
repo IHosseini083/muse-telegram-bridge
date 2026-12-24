@@ -78,6 +78,7 @@ PRIVATE_ONLY_COMMANDS: frozenset[str] = frozenset(
         "/remind",
         "/reminders",
         "/topic",
+        "/topics",
         "/new",
         "/undo",
         "/privacy",

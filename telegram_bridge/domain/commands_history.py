@@ -9,8 +9,11 @@ import math
 import time
 from collections import OrderedDict
 from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from telegram_bridge.domain.commands_registry import (
     CommandContext,
@@ -29,6 +32,136 @@ from telegram_bridge.tz import format_local_time, resolve_owner_timezone
 
 _LOGGER = get_logger("telegram_bridge.commands.history")
 _FIND_QUERY_CACHE_MAX = 64
+_FILTER_ROLES: tuple[str, ...] = ("all", "user", "assistant")
+_FILTER_DAYS: tuple[int, ...] = (0, 1, 7, 30)
+_PERSIAN_ARABIC_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
+_FORUM_DISABLED_TOKENS: tuple[str, ...] = (
+    "not a forum",
+    "topics_disabled",
+    "forum_not_enabled",
+    "not enabled",
+    "chat_not_forum",
+    "topics are not enabled",
+    "can't create forum topic",
+)
+
+
+def _ascii_digits(text: str) -> str:
+    return text.translate(_PERSIAN_ARABIC_DIGITS)
+
+
+def _parse_topic_int(raw: str) -> int | None:
+    cleaned = _ascii_digits(raw.strip().lstrip("#"))
+    if cleaned.isdigit():
+        val = int(cleaned)
+        if val > 0:
+            return val
+    return None
+
+
+@dataclass(frozen=True, slots=True)
+class FindQueryState:
+    """Cached `/find` query plus active role, date, and topic filters."""
+
+    query: str
+    role: str = "all"
+    days: int = 0
+    since_ts: float | None = None
+    thread_id: int | str | None = None
+    origin_thread_id: int | str | None = None
+
+
+def parse_days_token(raw: str, zone: ZoneInfo) -> tuple[int, float | None] | None:
+    """Parse a serialized history/find days token (non-negative int or `YYYY-MM-DD`)."""
+    cleaned = _ascii_digits(raw.strip())
+    if cleaned.isdigit():
+        return int(cleaned), None
+    try:
+        dt = datetime.strptime(cleaned, "%Y-%m-%d").replace(tzinfo=zone)
+    except ValueError:
+        return None
+    return 0, dt.timestamp()
+
+
+def _encode_days_token(days: int, since_ts: float | None, zone: ZoneInfo) -> str:
+    if days == 0 and since_ts is not None:
+        return format_local_time(since_ts, zone, "%Y-%m-%d")
+    return str(days)
+
+
+def parse_history_filters(
+    raw_args: str,
+    *,
+    default_thread: int | str | None,
+    zone: ZoneInfo,
+    now_ts: float,
+) -> tuple[str, str, int, float | None, int | str | None]:
+    """Extract `from:`/`role:`, `since:`, and `topic:` tokens from query text."""
+    role = "all"
+    days = 0
+    since_ts: float | None = None
+    thread_id: int | str | None = default_thread
+    kept: list[str] = []
+    for tok in raw_args.split():
+        low = tok.lower()
+        if low.startswith(("from:", "role:")):
+            val = low.split(":", 1)[1]
+            if val in ("me", "user", "owner"):
+                role = "user"
+            elif val in ("bot", "muse", "assistant"):
+                role = "assistant"
+            elif val == "all":
+                role = "all"
+            else:
+                kept.append(tok)
+        elif low.startswith("since:"):
+            val = _ascii_digits(low.split(":", 1)[1])
+            if val == "today":
+                local_now = datetime.fromtimestamp(now_ts, zone)
+                since_ts = datetime(
+                    local_now.year, local_now.month, local_now.day, tzinfo=zone
+                ).timestamp()
+                days = 1
+            elif val.endswith("d") and val[:-1].isdigit():
+                n = int(val[:-1])
+                if n > 0:
+                    days = n
+                    since_ts = now_ts - n * 86400.0
+                else:
+                    kept.append(tok)
+            else:
+                try:
+                    dt = datetime.strptime(val, "%Y-%m-%d").replace(tzinfo=zone)
+                    since_ts = dt.timestamp()
+                    days = 0
+                except ValueError:
+                    kept.append(tok)
+        elif low.startswith("topic:"):
+            val = low.split(":", 1)[1]
+            if val == "all":
+                thread_id = None
+            elif val == "here":
+                thread_id = default_thread
+            else:
+                parsed_tid = _parse_topic_int(val)
+                if parsed_tid is not None:
+                    thread_id = parsed_tid
+                else:
+                    kept.append(tok)
+        else:
+            kept.append(tok)
+    return " ".join(kept), role, days, since_ts, thread_id
+
+
+def _days_cutoff(days: int, since_ts: float | None, zone: ZoneInfo, now_ts: float) -> float | None:
+    if since_ts is not None:
+        return since_ts
+    if days == 1:
+        local_now = datetime.fromtimestamp(now_ts, zone)
+        return datetime(local_now.year, local_now.month, local_now.day, tzinfo=zone).timestamp()
+    if days > 1:
+        return now_ts - timedelta(days=days).total_seconds()
+    return None
 
 
 def _positive_thread_id(raw: Any) -> int | None:
@@ -99,7 +232,7 @@ class HistoryCommands:
     def __init__(self, ctx: CommandContext) -> None:
         self.ctx = ctx
         self._topic_retry_until_mono: float = 0.0
-        self._find_queries: OrderedDict[str, str] = OrderedDict()
+        self._find_queries: OrderedDict[str, FindQueryState] = OrderedDict()
 
     def register(self, registry: CommandRegistry) -> None:
         registry.register(("/new",), group="history", handler=self._cmd_new)
@@ -111,23 +244,42 @@ class HistoryCommands:
         registry.register(("/save",), group="history", handler=self._cmd_save_prompt)
         registry.register(("/prompts",), group="history", handler=self._cmd_prompts)
         registry.register(("/undo",), group="history", handler=self._cmd_undo)
-        registry.register(("/topic",), group="history", handler=self._cmd_topic)
+        registry.register(("/topic", "/topics"), group="history", handler=self._cmd_topic)
 
-    def _cache_find_query(self, query: str) -> str:
-        clean = query.strip()
-        qid = hashlib.sha256(clean.encode("utf-8")).hexdigest()[:8]
-        self._find_queries[qid] = clean
-        self._find_queries.move_to_end(qid)
+    def _cache_find_state(self, state: FindQueryState, *, qid: str | None = None) -> str:
+        clean = state.query.strip()
+        if qid is not None:
+            eff_qid = qid
+        else:
+            key_src = (
+                f"{clean}\0{state.role}\0{state.days}\0{state.since_ts}"
+                f"\0{state.thread_id}\0{state.origin_thread_id}"
+            )
+            eff_qid = hashlib.sha256(key_src.encode("utf-8")).hexdigest()[:8]
+        self._find_queries[eff_qid] = FindQueryState(
+            query=clean,
+            role=state.role,
+            days=state.days,
+            since_ts=state.since_ts,
+            thread_id=state.thread_id,
+            origin_thread_id=state.origin_thread_id,
+        )
+        self._find_queries.move_to_end(eff_qid)
         while len(self._find_queries) > _FIND_QUERY_CACHE_MAX:
             self._find_queries.popitem(last=False)
-        return qid
+        return eff_qid
 
-    def lookup_find_query(self, qid: str) -> str | None:
-        """Look up a previously paginated `/find` query token."""
+    def lookup_find_state(self, qid: str) -> FindQueryState | None:
+        """Look up a previously cached `/find` query and filter state."""
         val = self._find_queries.get(qid)
         if val is not None:
             self._find_queries.move_to_end(qid)
         return val
+
+    def lookup_find_query(self, qid: str) -> str | None:
+        """Look up a previously paginated `/find` query token."""
+        state = self.lookup_find_state(qid)
+        return state.query if state is not None else None
 
     def _maybe_create_auto_topic(
         self,
@@ -186,6 +338,7 @@ class HistoryCommands:
                 name=topic_name,
                 source="auto_new",
                 created_at=now,
+                status="open",
             )
             return new_tid, topic_name, None
 
@@ -354,6 +507,72 @@ class HistoryCommands:
         self.ctx.send_local(chat_id, text, buttons=buttons)
         return []
 
+    def _days_chip_label(self, days: int, since_ts: float | None, zone: ZoneInfo, lang: str) -> str:
+        if days in _FILTER_DAYS:
+            return t(f"filter.days.{days}", lang)
+        if days > 0:
+            return f"{format_digits(days, lang)}d"
+        if since_ts is not None:
+            return bidi_ltr(format_local_time(since_ts, zone, "%Y-%m-%d"))
+        return t("filter.days.0", lang)
+
+    def _filter_summary_line(
+        self,
+        *,
+        role: str,
+        days: int,
+        since_ts: float | None,
+        thread_id: int | str | None,
+        zone: ZoneInfo,
+        lang: str,
+        include_scope: bool = False,
+    ) -> str:
+        parts: list[str] = []
+        if role != "all":
+            parts.append(t(f"filter.role.{role}", lang))
+        if days > 0 or since_ts is not None:
+            parts.append(self._days_chip_label(days, since_ts, zone, lang))
+        if include_scope and thread_id is not None:
+            parts.append(f"{t('filter.scope.here', lang)} ({bidi_ltr(f'#{thread_id}')})")
+        if not parts:
+            return ""
+        return t("filter.summary", lang, parts=" · ".join(parts))
+
+    def _matches_filters(
+        self,
+        rec: Mapping[str, Any],
+        *,
+        role: str,
+        cutoff: float | None,
+        thread_id: int | str | None,
+    ) -> bool:
+        if role != "all" and rec.get("role") != role:
+            return False
+        if thread_id is not None and str(rec.get("thread")) != str(thread_id):
+            return False
+        if cutoff is not None:
+            rts = rec.get("ts")
+            if not isinstance(rts, (int, float)) or isinstance(rts, bool) or float(rts) < cutoff:
+                return False
+        return True
+
+    def _find_matching_hits(
+        self, state: FindQueryState, zone: ZoneInfo, current_ts: float
+    ) -> list[dict[str, Any]]:
+        needle = normalize_persian(state.query.strip())
+        cutoff = _days_cutoff(state.days, state.since_ts, zone, current_ts)
+        return [
+            r
+            for r in self.ctx.store.read_jsonl(self.ctx.store.paths.history)
+            if needle in normalize_persian(str(r.get("text") or ""))
+            and self._matches_filters(
+                r,
+                role=state.role if state.role in _FILTER_ROLES else "all",
+                cutoff=cutoff,
+                thread_id=state.thread_id,
+            )
+        ]
+
     def render_history_page(
         self,
         thread_id: int | str | None,
@@ -361,18 +580,79 @@ class HistoryCommands:
         *,
         page: int = 0,
         page_size: int = 8,
+        role: str = "all",
+        days: int = 0,
+        since_ts: float | None = None,
+        origin_thread_id: int | str | None = None,
         now: float | None = None,
     ) -> tuple[str, ButtonRows | None]:
-        """Render a paginated `/history` view with relative timestamps (newest page first)."""
+        """Render a paginated `/history` view with relative timestamps and filters."""
         current_ts = now if now is not None else time.time()
-        rows_raw = self.ctx.store.read_jsonl(self.ctx.store.paths.history, limit=200)
+        eff_role = role if role in _FILTER_ROLES else "all"
+        zone, _tz_name, _ = resolve_owner_timezone(
+            self.ctx.store.get_settings(), self.ctx.config.timezone
+        )
+        cutoff = _days_cutoff(days, since_ts, zone, current_ts)
+        is_filtered = eff_role != "all" or days > 0 or since_ts is not None
+        rows_raw = self.ctx.store.read_jsonl(
+            self.ctx.store.paths.history,
+            limit=None if is_filtered else 200,
+        )
         hist = [
             r
             for r in rows_raw
             if r.get("role") in ("user", "assistant")
-            and (thread_id is None or str(r.get("thread")) == str(thread_id))
+            and self._matches_filters(r, role=eff_role, cutoff=cutoff, thread_id=thread_id)
         ]
+        tid_str = "" if thread_id is None else str(thread_id)
+        days_tok = _encode_days_token(days, since_ts, zone)
+        next_role = _FILTER_ROLES[(_FILTER_ROLES.index(eff_role) + 1) % len(_FILTER_ROLES)]
+        next_days = (
+            _FILTER_DAYS[(_FILTER_DAYS.index(days) + 1) % len(_FILTER_DAYS)]
+            if days in _FILTER_DAYS
+            else 0
+        )
+        filter_row: list[InlineButton] = [
+            {
+                "text": f"👤 {t(f'filter.role.{eff_role}', lang)}",
+                "data": f"hist:f:{tid_str}:{next_role}:{days_tok}",
+            },
+            {
+                "text": f"📅 {self._days_chip_label(days, since_ts, zone, lang)}",
+                "data": f"hist:f:{tid_str}:{eff_role}:{next_days}",
+            },
+        ]
+        if thread_id is not None:
+            filter_row.append(
+                {
+                    "text": f"🗂 {t('filter.scope.here', lang)}",
+                    "data": f"hist:f::{eff_role}:{days_tok}",
+                }
+            )
+        elif origin_thread_id is not None:
+            filter_row.append(
+                {
+                    "text": f"🗂 {t('filter.scope.all', lang)}",
+                    "data": f"hist:f:{origin_thread_id}:{eff_role}:{days_tok}",
+                }
+            )
+        summary = self._filter_summary_line(
+            role=eff_role,
+            days=days,
+            since_ts=since_ts,
+            thread_id=thread_id,
+            zone=zone,
+            lang=lang,
+            include_scope=thread_id is not None,
+        )
         if not hist:
+            if is_filtered or thread_id is not None or origin_thread_id is not None:
+                body = (
+                    f"{summary}\n{t('history.empty', lang)}"
+                    if summary
+                    else t("history.empty", lang)
+                )
+                return body, [filter_row]
             return t("history.empty", lang), None
         total_pages = max(1, math.ceil(len(hist) / page_size))
         cur_page = max(0, min(page, total_pages - 1))
@@ -380,41 +660,88 @@ class HistoryCommands:
         start_idx = max(0, end_idx - page_size)
         chunk = hist[start_idx:end_idx]
 
-        lines: list[str] = []
+        lines: list[str] = [summary] if summary else []
         for rec in chunk:
             icon = "🧑" if rec.get("role") == "user" else "🤖"
             age = format_relative_age(rec.get("ts"), current_ts, lang)
             age_part = f" <i>({age})</i>" if age else ""
             lines.append(f"{icon}{age_part} {html.escape(str(rec.get('text') or '')[:120])}")
 
-        tid_suffix = f":{thread_id}" if thread_id is not None else ""
+        if not is_filtered:
+            p_suffix = f":{thread_id}" if thread_id is not None else ""
+        else:
+            p_suffix = f":{tid_str}:{eff_role}:{days_tok}"
         pager = _pager_row(
             cur_page,
             total_pages,
             lang,
-            older_data=f"hist:p:{cur_page + 1}{tid_suffix}",
-            newer_data=f"hist:p:{cur_page - 1}{tid_suffix}",
+            older_data=f"hist:p:{cur_page + 1}{p_suffix}",
+            newer_data=f"hist:p:{cur_page - 1}{p_suffix}",
         )
-        buttons: ButtonRows | None = [pager] if pager else None
+        btn_rows: ButtonRows = [filter_row]
+        if pager:
+            btn_rows.append(pager)
         text = t(
             "history.title_paged",
             lang,
             page=_page_label(cur_page, total_pages, lang),
             lines="\n".join(lines),
         )
-        return text, buttons
+        return text, btn_rows
 
     def _cmd_history(
-        self, msg: Mapping[str, Any], chat_id: int | str, _args: str, lang: str
+        self, msg: Mapping[str, Any], chat_id: int | str, args: str, lang: str
     ) -> list[InboxItem]:
-        text, buttons = self.render_history_page(msg.get("message_thread_id"), lang, page=0)
+        now_ts = time.time()
+        zone, _tz_name, _ = resolve_owner_timezone(
+            self.ctx.store.get_settings(), self.ctx.config.timezone
+        )
+        origin_tid = _positive_thread_id(msg.get("message_thread_id"))
+        _rest, role, days, since_ts, thread_id = parse_history_filters(
+            args,
+            default_thread=origin_tid,
+            zone=zone,
+            now_ts=now_ts,
+        )
+        text, buttons = self.render_history_page(
+            thread_id,
+            lang,
+            page=0,
+            role=role,
+            days=days,
+            since_ts=since_ts,
+            origin_thread_id=origin_tid,
+            now=now_ts,
+        )
         self.ctx.send_local(chat_id, text, buttons=buttons)
         return []
 
     def _cmd_find(
-        self, _msg: Mapping[str, Any], chat_id: int | str, args: str, _lang: str
+        self, msg: Mapping[str, Any], chat_id: int | str, args: str, lang: str
     ) -> list[InboxItem]:
-        self.find_history(chat_id, args)
+        now_ts = time.time()
+        zone, _tz_name, _ = resolve_owner_timezone(
+            self.ctx.store.get_settings(), self.ctx.config.timezone
+        )
+        origin_tid = _positive_thread_id(msg.get("message_thread_id"))
+        query, role, days, since_ts, thread_id = parse_history_filters(
+            args,
+            default_thread=None,
+            zone=zone,
+            now_ts=now_ts,
+        )
+        text, buttons = self.render_find_page(
+            query,
+            lang,
+            page=0,
+            role=role,
+            days=days,
+            since_ts=since_ts,
+            thread_id=thread_id,
+            origin_thread_id=origin_tid,
+            now=now_ts,
+        )
+        self.ctx.send_local(chat_id, text, buttons=buttons)
         return []
 
     def export_history_with_meta(
@@ -591,11 +918,189 @@ class HistoryCommands:
             self.ctx.send_local(chat_id, t("undo.empty", lang))
         return []
 
+    def _send_topic_api_error(
+        self,
+        chat_id: int | str,
+        res: Mapping[str, Any],
+        lang: str,
+        *,
+        is_create: bool = False,
+    ) -> None:
+        code = res.get("error_code")
+        desc = scrub_secrets(str(res.get("description") or "")).strip()
+        params = res.get("parameters")
+        retry_after_raw = params.get("retry_after") if isinstance(params, Mapping) else None
+        if code == 429 and retry_after_raw is not None:
+            try:
+                wait_s = max(1, math.ceil(float(retry_after_raw)))
+                self.ctx.send_local(chat_id, t("cmd.new.topic_rate_limited", lang, seconds=wait_s))
+                return
+            except (TypeError, ValueError):
+                pass
+        low_desc = desc.lower()
+        if any(tok in low_desc for tok in _FORUM_DISABLED_TOKENS):
+            self.ctx.send_local(chat_id, t("topic.disabled", lang))
+        elif is_create and any(
+            tok in low_desc
+            for tok in ("not enough rights", "permission", "administrator", "forbidden")
+        ):
+            self.ctx.send_local(chat_id, t("topic.no_permission", lang))
+        else:
+            reason_safe = bidi_ltr(html.escape((desc or "unknown error")[:140]))
+            msg_key = "topic.failed_reason" if is_create else "topic.action_failed"
+            self.ctx.send_local(chat_id, t(msg_key, lang, reason=reason_safe))
+
+    def _resolve_topic_ref(self, chat_id: int | str, ref: str) -> int | None:
+        parsed_tid = _parse_topic_int(ref)
+        if parsed_tid is not None:
+            return parsed_tid
+        needle = normalize_persian(ref.strip())
+        if not needle:
+            return None
+        for item in self.ctx.store.list_topics(chat_id=chat_id):
+            name = str(item.get("name") or "").strip()
+            if name and normalize_persian(name) == needle:
+                return int(item["thread"])
+        return None
+
+    def render_topics_view(
+        self,
+        chat_id: int | str,
+        lang: str,
+        *,
+        page: int = 0,
+        page_size: int = 10,
+    ) -> tuple[str, ButtonRows]:
+        """Render recorded topics for a chat with open/closed badges, paging, and action buttons."""
+        topics = self.ctx.store.list_topics(chat_id=chat_id)
+        refresh_row: list[InlineButton] = [
+            {"text": t("topic.btn.refresh", lang), "data": "topic:list"}
+        ]
+        if not topics:
+            return t("topic.list.empty", lang), [refresh_row]
+        total_pages = max(1, math.ceil(len(topics) / page_size))
+        cur_page = max(0, min(page, total_pages - 1))
+        start_idx = cur_page * page_size
+        chunk = topics[start_idx : start_idx + page_size]
+
+        lines: list[str] = []
+        rows: ButtonRows = []
+        pair: list[InlineButton] = []
+        for item in chunk:
+            tid = int(item["thread"])
+            raw_name = str(item.get("name") or "").strip()
+            label = bidi_ltr(html.escape(raw_name)) if raw_name else bidi_ltr(f"#{tid}")
+            short_lbl = _short_button_text(raw_name, 14) if raw_name else f"#{tid}"
+            is_open = item.get("status") != "closed"
+            badge = t("topic.status.open" if is_open else "topic.status.closed", lang)
+            lines.append(f"{badge} — {label} (<code>{bidi_ltr(str(tid))}</code>)")
+            btn_key = "topic.btn.close" if is_open else "topic.btn.reopen"
+            act = "close" if is_open else "reopen"
+            pair.append(
+                {
+                    "text": t(btn_key, lang, label=short_lbl),
+                    "data": f"topic:{act}:{tid}:{cur_page}",
+                }
+            )
+            if len(pair) == 2:
+                rows.append(pair)
+                pair = []
+        if pair:
+            rows.append(pair)
+        pager = _pager_row(
+            cur_page,
+            total_pages,
+            lang,
+            older_data=f"topic:p:{cur_page + 1}",
+            newer_data=f"topic:p:{cur_page - 1}",
+        )
+        if pager:
+            rows.append(pager)
+        rows.append(refresh_row)
+        body = t(
+            "topic.list.title",
+            lang,
+            count=format_digits(len(topics), lang),
+            lines="\n".join(lines),
+        )
+        return body, rows
+
+    def close_or_reopen_topic(
+        self,
+        chat_id: int | str,
+        thread_id: int,
+        *,
+        close: bool,
+        lang: str,
+        notify: bool = True,
+    ) -> bool:
+        """Call closeForumTopic/reopenForumTopic and persist updated topic status."""
+        existing_name = ""
+        for item in self.ctx.store.list_topics(chat_id=chat_id):
+            if int(item["thread"]) == thread_id:
+                existing_name = str(item.get("name") or "")
+                break
+        label = bidi_ltr(html.escape(existing_name)) if existing_name else bidi_ltr(f"#{thread_id}")
+        method = "closeForumTopic" if close else "reopenForumTopic"
+        res = self.ctx.transport.call(method, {"chat_id": chat_id, "message_thread_id": thread_id})
+        target_status = "closed" if close else "open"
+        if not res.get("ok"):
+            desc_low = str(res.get("description") or "").lower()
+            if "topic_not_modified" in desc_low:
+                self.ctx.store.record_topic(
+                    thread_id,
+                    chat_id,
+                    name=existing_name,
+                    source="manual",
+                    status=target_status,
+                )
+                if notify:
+                    already_key = "topic.already_closed" if close else "topic.already_open"
+                    self.ctx.send_local(chat_id, t(already_key, lang, label=label))
+                return True
+            self._send_topic_api_error(chat_id, res, lang, is_create=False)
+            return False
+        self.ctx.store.record_topic(
+            thread_id,
+            chat_id,
+            name=existing_name,
+            source="manual",
+            status=target_status,
+        )
+        if notify:
+            self.ctx.send_local(
+                chat_id,
+                t("topic.closed" if close else "topic.reopened", lang, label=label),
+            )
+        return True
+
     def _cmd_topic(
-        self, _msg: Mapping[str, Any], chat_id: int | str, args: str, lang: str
+        self, msg: Mapping[str, Any], chat_id: int | str, args: str, lang: str
     ) -> list[InboxItem]:
+        raw_text = str(msg.get("text") or "").strip()
+        first_tok = raw_text.split()[0].split("@")[0].lower() if raw_text else ""
+        stripped = args.strip()
+        if first_tok == "/topics" or stripped.lower() == "list":
+            body, rows = self.render_topics_view(chat_id, lang)
+            self.ctx.send_local(chat_id, body, buttons=rows)
+            return []
+
+        parts = stripped.split(None, 1)
+        if parts and parts[0].lower() in ("close", "archive", "reopen"):
+            is_close = parts[0].lower() in ("close", "archive")
+            tid: int | None = None
+            if len(parts) > 1 and parts[1].strip():
+                tid = self._resolve_topic_ref(chat_id, parts[1])
+            else:
+                tid = _positive_thread_id(msg.get("message_thread_id"))
+            if tid is None:
+                self.ctx.send_local(chat_id, t("topic.need_thread", lang))
+                return []
+            self.close_or_reopen_topic(chat_id, tid, close=is_close, lang=lang)
+            return []
+
         max_len = max(1, self.ctx.config.limits.topic_name_max)
-        name = (args.strip() or t("topic.default_name", lang))[:max_len]
+        name = (stripped or t("topic.default_name", lang))[:max_len]
         res = self.ctx.transport.call("createForumTopic", {"chat_id": chat_id, "name": name})
         if res.get("ok"):
             result = res.get("result")
@@ -605,32 +1110,10 @@ class HistoryCommands:
                 else None
             )
             if tid is not None:
-                self.ctx.store.record_topic(tid, chat_id, name=name, source="manual")
+                self.ctx.store.record_topic(tid, chat_id, name=name, source="manual", status="open")
             self.ctx.send_local(chat_id, t("topic.created", lang, name=html.escape(name)))
             return []
-
-        code = res.get("error_code")
-        desc = scrub_secrets(str(res.get("description") or "")).strip()
-        params = res.get("parameters")
-        retry_after_raw = params.get("retry_after") if isinstance(params, Mapping) else None
-        if code == 429 and retry_after_raw is not None:
-            try:
-                wait_s = max(1, math.ceil(float(retry_after_raw)))
-                self.ctx.send_local(chat_id, t("cmd.new.topic_rate_limited", lang, seconds=wait_s))
-                return []
-            except (TypeError, ValueError):
-                pass
-        low_desc = desc.lower()
-        if any(tok in low_desc for tok in ("topic", "forum", "not enabled", "not a forum")):
-            self.ctx.send_local(chat_id, t("topic.disabled", lang))
-        elif any(
-            tok in low_desc
-            for tok in ("not enough rights", "permission", "administrator", "forbidden")
-        ):
-            self.ctx.send_local(chat_id, t("topic.no_permission", lang))
-        else:
-            reason_safe = bidi_ltr(html.escape((desc or "unknown error")[:140]))
-            self.ctx.send_local(chat_id, t("topic.failed_reason", lang, reason=reason_safe))
+        self._send_topic_api_error(chat_id, res, lang, is_create=True)
         return []
 
     def export_history(self, thread_id: int | str | None) -> Path:
@@ -646,21 +1129,78 @@ class HistoryCommands:
         page: int = 0,
         page_size: int = 8,
         qid: str | None = None,
+        role: str = "all",
+        days: int = 0,
+        since_ts: float | None = None,
+        thread_id: int | str | None = None,
+        origin_thread_id: int | str | None = None,
         now: float | None = None,
     ) -> tuple[str, ButtonRows | None]:
-        """Search history with Persian/Arabic normalization, numbered jumps, and pagination."""
+        """Search history with Persian/Arabic normalization, filters, full view, and paging."""
         current_ts = now if now is not None else time.time()
         clean = query.strip()
         if not clean:
             return t("find.usage", lang), None
-        eff_qid = qid or self._cache_find_query(clean)
-        needle = normalize_persian(clean)
-        hits = [
-            r
-            for r in self.ctx.store.read_jsonl(self.ctx.store.paths.history)
-            if needle in normalize_persian(str(r.get("text") or ""))
+        eff_role = role if role in _FILTER_ROLES else "all"
+        state = FindQueryState(
+            query=clean,
+            role=eff_role,
+            days=days,
+            since_ts=since_ts,
+            thread_id=thread_id,
+            origin_thread_id=origin_thread_id,
+        )
+        eff_qid = self._cache_find_state(state, qid=qid)
+        zone, _tz_name, _ = resolve_owner_timezone(
+            self.ctx.store.get_settings(), self.ctx.config.timezone
+        )
+        hits = self._find_matching_hits(state, zone, current_ts)
+
+        scope_val = "0" if thread_id is None else str(thread_id)
+        next_role = _FILTER_ROLES[(_FILTER_ROLES.index(eff_role) + 1) % len(_FILTER_ROLES)]
+        next_days = (
+            _FILTER_DAYS[(_FILTER_DAYS.index(days) + 1) % len(_FILTER_DAYS)]
+            if days in _FILTER_DAYS
+            else 0
+        )
+        filter_row: list[InlineButton] = [
+            {
+                "text": f"👤 {t(f'filter.role.{eff_role}', lang)}",
+                "data": f"find:f:{eff_qid}:{next_role}:{days}:{scope_val}",
+            },
+            {
+                "text": f"📅 {self._days_chip_label(days, since_ts, zone, lang)}",
+                "data": f"find:f:{eff_qid}:{eff_role}:{next_days}:{scope_val}",
+            },
         ]
+        if thread_id is not None:
+            filter_row.append(
+                {
+                    "text": f"🗂 {t('filter.scope.here', lang)}",
+                    "data": f"find:f:{eff_qid}:{eff_role}:{days}:0",
+                }
+            )
+        elif origin_thread_id is not None:
+            filter_row.append(
+                {
+                    "text": f"🗂 {t('filter.scope.all', lang)}",
+                    "data": f"find:f:{eff_qid}:{eff_role}:{days}:{origin_thread_id}",
+                }
+            )
+        is_filtered = eff_role != "all" or days > 0 or since_ts is not None or thread_id is not None
+        summary = self._filter_summary_line(
+            role=eff_role,
+            days=days,
+            since_ts=since_ts,
+            thread_id=thread_id,
+            zone=zone,
+            lang=lang,
+            include_scope=True,
+        )
         if not hits:
+            if is_filtered:
+                body = f"{summary}\n{t('find.empty', lang)}" if summary else t("find.empty", lang)
+                return body, [filter_row]
             return t("find.empty", lang), None
         total_pages = max(1, math.ceil(len(hits) / page_size))
         cur_page = max(0, min(page, total_pages - 1))
@@ -668,19 +1208,21 @@ class HistoryCommands:
         start_idx = max(0, end_idx - page_size)
         chunk = hits[start_idx:end_idx]
 
-        lines: list[str] = []
+        lines: list[str] = [summary] if summary else []
         rows: ButtonRows = []
-        pair: list[InlineButton] = []
-        for idx, row in enumerate(chunk, start=1):
+        for offset, row in enumerate(chunk):
+            global_idx = start_idx + offset
+            idx = offset + 1
             icon = "🧑" if row.get("role") == "user" else "🤖"
             age = format_relative_age(row.get("ts"), current_ts, lang)
             age_part = f" <i>({age})</i>" if age else ""
             raw_text = str(row.get("text") or "")
             num_s = format_digits(idx, lang)
             lines.append(f"{num_s}. {icon}{age_part} {html.escape(raw_text[:100])}")
+            hit_btns: list[InlineButton] = []
             mid = row.get("message_id")
-            if isinstance(mid, int):
-                pair.append(
+            if isinstance(mid, int) and not isinstance(mid, bool):
+                hit_btns.append(
                     {
                         "text": t(
                             "find.btn.jump_num",
@@ -691,11 +1233,15 @@ class HistoryCommands:
                         "data": f"jump:{mid}",
                     }
                 )
-                if len(pair) == 2:
-                    rows.append(pair)
-                    pair = []
-        if pair:
-            rows.append(pair)
+            hit_btns.append(
+                {
+                    "text": t("find.btn.full", lang, idx=num_s),
+                    "data": f"find:v:{eff_qid}:{global_idx}",
+                }
+            )
+            rows.append(hit_btns)
+        # Keep filter chips above pager so the final row stays the pagination controls.
+        rows.append(filter_row)
         pager = _pager_row(
             cur_page,
             total_pages,
@@ -712,6 +1258,78 @@ class HistoryCommands:
             lines="\n".join(lines),
         )
         return text, rows or None
+
+    def _truncate_html_safe(self, raw_text: str, max_escaped_len: int) -> str:
+        escaped = html.escape(raw_text)
+        if len(escaped) <= max_escaped_len:
+            return escaped
+        lo, hi = 0, len(raw_text)
+        budget = max(1, max_escaped_len - 1)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if len(html.escape(raw_text[:mid].rstrip())) <= budget:
+                lo = mid
+            else:
+                hi = mid - 1
+        return html.escape(raw_text[:lo].rstrip()) + "…"
+
+    def render_find_hit_detail(
+        self,
+        qid: str,
+        hit_index: int,
+        lang: str,
+        *,
+        page_size: int = 8,
+        now: float | None = None,
+    ) -> tuple[str, ButtonRows] | None:
+        """Render the full HTML-escaped text of one cached `/find` hit with a back button."""
+        state = self.lookup_find_state(qid)
+        if state is None:
+            return None
+        current_ts = now if now is not None else time.time()
+        zone, _tz_name, _ = resolve_owner_timezone(
+            self.ctx.store.get_settings(), self.ctx.config.timezone
+        )
+        hits = self._find_matching_hits(state, zone, current_ts)
+        if hit_index < 0 or hit_index >= len(hits):
+            return None
+        row = hits[hit_index]
+        page = max(0, (len(hits) - 1 - hit_index) // page_size)
+        role_key = "filter.role.user" if row.get("role") == "user" else "filter.role.assistant"
+        raw_ts = row.get("ts")
+        when = (
+            bidi_ltr(format_local_time(float(raw_ts), zone, "%Y-%m-%d %H:%M"))
+            if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool) and raw_ts > 0
+            else "—"
+        )
+        age = format_relative_age(raw_ts, current_ts, lang) or "—"
+        raw_tid = row.get("thread")
+        topic_tag = ""
+        if raw_tid is not None:
+            topic_name = ""
+            for item in self.ctx.store.list_topics():
+                if str(item["thread"]) == str(raw_tid) and str(item.get("name") or "").strip():
+                    topic_name = str(item["name"]).strip()
+                    break
+            topic_disp = topic_name if topic_name else f"#{raw_tid}"
+            topic_tag = t("find.hit.topic_tag", lang, topic=bidi_ltr(html.escape(topic_disp)))
+        max_chars = max(200, int(self.ctx.config.limits.text_limit) - 300)
+        safe_text = self._truncate_html_safe(str(row.get("text") or ""), max_chars)
+        body = t(
+            "find.hit.title",
+            lang,
+            role=t(role_key, lang),
+            when=when,
+            age=age,
+            topic=topic_tag,
+            text=safe_text,
+        )
+        nav_row: list[InlineButton] = []
+        mid = row.get("message_id")
+        if isinstance(mid, int) and not isinstance(mid, bool):
+            nav_row.append({"text": t("find.btn.jump", lang), "data": f"jump:{mid}"})
+        nav_row.append({"text": t("find.hit.back", lang), "data": f"find:p:{qid}:{page}"})
+        return body, [nav_row]
 
     def find_history(self, chat_id: int | str, query: str) -> None:
         """Search conversation history with Persian/Arabic normalization."""

@@ -81,6 +81,11 @@ $TG secure-link --chat "$CHAT_ID" --url "https://..." --service "GitHub" --provi
 # Zero-token reminders (one-off or recurring; exempt from quiet hours by default)
 $TG remind --when "10m" --text "Check build" --reply-to "$MSG_ID"
 $TG remind --when "daily 09:00" --text "Daily check-in" --reply-to "$MSG_ID"
+
+# Private-chat topic lifecycle
+$TG topics
+$TG topic-close --thread "$THREAD_ID"
+$TG topic-reopen --thread "$THREAD_ID"
 ```
 
 ### Topics, Heartbeat Probe Provisioning, & History
