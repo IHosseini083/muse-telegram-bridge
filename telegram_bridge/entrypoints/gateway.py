@@ -161,6 +161,7 @@ class TelegramGateway:
         idempotency_key: str | None = None,
         failed: bool = False,
         fail_reason: str | None = None,
+        force_ring: bool = False,
     ) -> ApiResponse:
         """Deliver an HTML message with auto-splitting, thinking cleanup, and clean finish."""
         return self.sender.send_text(
@@ -188,6 +189,7 @@ class TelegramGateway:
             idempotency_key=idempotency_key,
             failed=failed,
             fail_reason=fail_reason,
+            force_ring=force_ring,
         )
 
     def send_media(

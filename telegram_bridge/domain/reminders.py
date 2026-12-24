@@ -10,17 +10,41 @@ import uuid
 from collections.abc import Callable
 from datetime import datetime, timedelta
 from typing import Any, cast
+from zoneinfo import ZoneInfo
 
-from telegram_bridge.config import DEFAULT_TIMEZONE, BridgeConfig
+from telegram_bridge.config import (
+    DEFAULT_NOTIFY_REMINDERS,
+    DEFAULT_REMINDER_QUIET_HOURS,
+    DEFAULT_TIMEZONE,
+    BridgeConfig,
+)
 from telegram_bridge.logging_utils import get_logger, log_event
 from telegram_bridge.models import ReminderRecord
-from telegram_bridge.presentation.i18n import t
+from telegram_bridge.presentation.i18n import bidi_ltr, t
 from telegram_bridge.state.store import StateStore
+from telegram_bridge.transport.client import is_quiet_time
 from telegram_bridge.transport.protocol import ApiResponse
 from telegram_bridge.tz import resolve_owner_timezone, validate_timezone
 
 _LOGGER = get_logger("telegram_bridge.reminders")
 FA_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
+
+
+def format_reminder_when(ts: float, now_ts: float, zone: ZoneInfo, lang: str) -> str:
+    """Format a reminder timestamp with day label, ISO date, and clock (`HH:MM`)."""
+    target_dt = datetime.fromtimestamp(float(ts), zone)
+    now_dt = datetime.fromtimestamp(float(now_ts), zone)
+    clock = target_dt.strftime("%H:%M")
+    date_iso = target_dt.strftime("%Y-%m-%d")
+    delta_days = (target_dt.date() - now_dt.date()).days
+    if delta_days == 0:
+        day_lbl = t("reminder.day.today", lang)
+        return f"{day_lbl} {bidi_ltr(clock)} ({bidi_ltr(date_iso)})"
+    if delta_days == 1:
+        day_lbl = t("reminder.day.tomorrow", lang)
+        return f"{day_lbl} {bidi_ltr(clock)} ({bidi_ltr(date_iso)})"
+    return bidi_ltr(f"{target_dt.strftime('%a')} {date_iso} {clock}")
+
 
 _REL_MIN_RE = re.compile(
     r"^(?:in\s+)?(\d+)\s*(?:m|min|mins|minute|minutes|دقیقه|دقيقه)(?=$|[\s:：,])",
@@ -273,6 +297,15 @@ class ReminderService:
 
         delivered_count = 0
         ui_lang = self.store.resolve_language()
+        settings = self.store.get_settings()
+        zone, _tz_name, _ = resolve_owner_timezone(settings, self.config.timezone)
+        notify_rem = bool(settings.get("notify_reminders", DEFAULT_NOTIFY_REMINDERS))
+        respect_quiet = bool(settings.get("reminder_quiet_hours", DEFAULT_REMINDER_QUIET_HOURS))
+        now_dt = datetime.fromtimestamp(now, zone)
+        silent_rem = (not notify_rem) or (
+            respect_quiet
+            and is_quiet_time(settings, default_tz=self.config.timezone, now_dt=now_dt)
+        )
         for rid, rec, token, claim_ts in claimed:
             late = (
                 t("reminder.late_note", ui_lang)
@@ -285,12 +318,11 @@ class ReminderService:
                 text=html.escape(str(rec.get("text") or "")),
                 late=late,
             )
-            # Reminders always ring normally (disable_notification=False overrides quiet hours).
             res = send_fn(
                 self.config.owner_id,
                 body,
                 reply_to=rec.get("reply_to"),
-                disable_notification=False,
+                disable_notification=silent_rem,
                 buttons=[
                     [
                         {"text": t("reminder.btn.done", ui_lang), "data": f"rem:done:{rid}"},

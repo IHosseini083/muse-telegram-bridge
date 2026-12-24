@@ -46,14 +46,26 @@ class ModeCommands:
         return self.mode_prompt(chat_id, mode, t(f"mode.{mode}", lang))
 
     def _cmd_summary(
-        self, msg: Mapping[str, Any], _chat_id: int | str, args: str, _lang: str
+        self, msg: Mapping[str, Any], chat_id: int | str, args: str, lang: str
     ) -> list[InboxItem]:
         raw_text = str(msg.get("text") or "")
         cmd = raw_text.split(None, 1)[0].split("@")[0].lower()
-        item = message_to_item(msg)
-        item["mode"] = cmd[1:]
-        item["text"] = args.strip() or cmd
-        return [item]
+        if args.strip() or isinstance(msg.get("reply_to_message"), Mapping):
+            item = message_to_item(msg)
+            item["mode"] = "summary"
+            item["text"] = args.strip() or cmd
+            return [item]
+        hist_rows = self.ctx.store.read_jsonl(self.ctx.store.paths.history, limit=40)
+        has_recent = any(r.get("role") in ("user", "assistant") for r in hist_rows)
+        rows = []
+        if has_recent:
+            rows.append([{"text": t("summary.btn.recent", lang), "data": "sum:recent"}])
+        rows.append([{"text": t("mode.btn.cancel", lang), "data": "mode:cancel"}])
+        res = self.ctx.send_local(chat_id, t("summary.prompt", lang), buttons=rows)
+        result = res.get("result")
+        prompt_id = result.get("message_id") if isinstance(result, dict) else None
+        self._replace_active_mode(chat_id, "summary", prompt_id, lang)
+        return []
 
     def _cmd_cancel(
         self, _msg: Mapping[str, Any], chat_id: int | str, _args: str, _lang: str
@@ -79,6 +91,35 @@ class ModeCommands:
         self.ctx.send_local(chat_id, t("cmd.retry.empty", lang))
         return []
 
+    def _replace_active_mode(
+        self, chat_id: int | str, mode: str, prompt_id: Any, lang: str
+    ) -> None:
+        prev: list[Any] = [None]
+
+        def _store(cur: dict[str, Any]) -> dict[str, Any]:
+            old = cur.get(str(chat_id))
+            if isinstance(old, dict):
+                prev[0] = old.get("prompt_id")
+            return {
+                **cur,
+                str(chat_id): {"mode": mode, "prompt_id": prompt_id, "ts": time.time()},
+            }
+
+        self.ctx.store.update_dict(self.ctx.store.paths.modes, _store)
+        old_pid = prev[0]
+        if isinstance(old_pid, int) and old_pid != prompt_id:
+            self.ctx.transport.call(
+                "editMessageText",
+                {
+                    "chat_id": chat_id,
+                    "message_id": old_pid,
+                    "text": t("mode.cancelled", lang),
+                    "parse_mode": "HTML",
+                    "reply_markup": build_keyboard([]),
+                },
+                no_log=True,
+            )
+
     def mode_prompt(self, chat_id: int | str, mode: str, label: str) -> list[InboxItem]:
         """Display a cancellable mode prompt (never ForceReply) with 10-minute expiry."""
         lang = self.ctx.language.resolve()
@@ -89,13 +130,7 @@ class ModeCommands:
         )
         result = res.get("result")
         prompt_id = result.get("message_id") if isinstance(result, dict) else None
-        self.ctx.store.update_dict(
-            self.ctx.store.paths.modes,
-            lambda cur: {
-                **cur,
-                str(chat_id): {"mode": mode, "prompt_id": prompt_id, "ts": time.time()},
-            },
-        )
+        self._replace_active_mode(chat_id, mode, prompt_id, lang)
         return []
 
     def expire_mode_prompts(self, now: float | None = None) -> int:

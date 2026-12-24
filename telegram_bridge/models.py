@@ -152,6 +152,7 @@ class ThinkingRecord(TypedDict, total=False):
     busy_ack_shown: bool
     retry_until: float
     lang: str
+    context_note: str
 
 
 class ReminderRecord(TypedDict, total=False):
@@ -210,6 +211,10 @@ class UserSettings(TypedDict, total=False):
     quiet: bool
     quiet_from: str
     quiet_to: str
+    notify_answers: bool
+    notify_approvals: bool
+    notify_reminders: bool
+    reminder_quiet_hours: bool
     timezone: str
     auto_topic: bool
     max_dispatch_attempts: int

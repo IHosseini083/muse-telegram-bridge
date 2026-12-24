@@ -616,11 +616,19 @@ def dispatch_cli(gateway: TelegramGateway, args: argparse.Namespace) -> ApiRespo
             risk=html.escape(risk_label),
             expires=expires_hhmm,
         )
+        appr_settings = gateway.store.get_settings()
+        notify_appr = bool(appr_settings.get("notify_approvals", True))
+        short_scope = " ".join(str(appr_rec.get("scope_label") or args.category).split())
+        if len(short_scope) > 22:
+            short_scope = short_scope[:21].rstrip() + "…"
         buttons = (
             [
                 [
                     {"text": t("approval.btn.once", ui_lang), "data": f"appr:once:{aid}"},
-                    {"text": t("approval.btn.session", ui_lang), "data": f"appr:session:{aid}"},
+                    {
+                        "text": t("approval.btn.session_scoped", ui_lang, scope=short_scope),
+                        "data": f"appr:session:{aid}",
+                    },
                 ],
                 [{"text": t("approval.btn.deny", ui_lang), "data": f"appr:deny:{aid}"}],
             ]
@@ -637,7 +645,8 @@ def dispatch_cli(gateway: TelegramGateway, args: argparse.Namespace) -> ApiRespo
             body,
             reply_to=args.reply_to,
             no_thinking=True,
-            silent=False,
+            silent=not notify_appr,
+            force_ring=notify_appr,
             buttons=buttons,
         )
         result = res.get("result")

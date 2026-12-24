@@ -2,6 +2,10 @@
 
 All user-facing bot strings live here so zero hardcoded UI strings remain in domain,
 gateway, or daemon modules. Missing keys fall back to Persian (`fa`) and log once.
+
+Digit convention: Persian prose counts and relative ages use Persian digits (`۰-۹`)
+via `format_digits()`; LTR technical tokens wrapped in `bidi_ltr(...)` (ISO dates,
+`HH:MM`, versions, slash commands, byte sizes, IDs) keep ASCII digits.
 """
 
 from __future__ import annotations
@@ -26,8 +30,21 @@ LRI = "\u2066"  # Left-to-Right Isolate
 RLI = "\u2067"  # Right-to-Left Isolate
 PDI = "\u2069"  # Pop Directional Isolate
 
+_ASCII_TO_FA_DIGITS = {ord("0") + d: 0x06F0 + d for d in range(10)}
+
 _LOGGER = get_logger("telegram_bridge.i18n")
 _MISSING_LOGGED: set[tuple[str, str]] = set()
+
+
+def to_persian_digits(text: str) -> str:
+    """Convert ASCII digits (`0-9`) to Persian digits (`۰-۹`)."""
+    return text.translate(_ASCII_TO_FA_DIGITS)
+
+
+def format_digits(value: int | str, lang: str) -> str:
+    """Format prose numbers/counts using Persian digits in `fa` and ASCII digits in `en`."""
+    raw = str(value)
+    return to_persian_digits(raw) if normalize_locale(lang) == "fa" else raw
 
 
 def bidi_ltr(text: str) -> str:
@@ -502,7 +519,7 @@ FA_CATALOG: dict[str, str] = {
     "prompts.deleted": "🗑 حذف شد.",
     "prompts.missing": "این قالب دیگر موجود نیست.",
     # Undo
-    "undo.confirm": "↩️ آخرین پاسخ حذف شود؟",
+    "undo.confirm": "↩️ آخرین پاسخ حذف شود؟\n<blockquote>{preview}</blockquote>",
     "undo.btn.yes": "✅ بله",
     "undo.btn.no": "❌ نه",
     "undo.empty": "پاسخی برای حذف نیست.",
@@ -839,6 +856,100 @@ FA_CATALOG: dict[str, str] = {
     "cmd.unknown.btn.try": "▶️ {cmd}",
     "cmd.unknown.btn.help": "❓ راهنما",
     "status.phase.working": "در حال انجام",
+    # Phase 5B: timezone picker, voice buttons, reminder ergonomics
+    "tz.picker_title": (
+        "🌍 <b>منطقه زمانی</b>\n"
+        f"الان: {LRI}{{tz}}{PDI} ({LRI}{{local_time}}{PDI})\n"
+        f"یک شهر را انتخاب کن یا دستی بفرست: <code>{LRI}/timezone Area/City{PDI}</code>"
+    ),
+    "tz.city.asia_tehran": "تهران",
+    "tz.city.europe_istanbul": "استانبول",
+    "tz.city.asia_dubai": "دبی",
+    "tz.city.europe_london": "لندن",
+    "tz.city.europe_berlin": "برلین",
+    "tz.city.america_new_york": "نیویورک",
+    "tz.city.america_los_angeles": "لس‌آنجلس",
+    "tz.city.asia_tokyo": "توکیو",
+    "tz.city.australia_sydney": "سیدنی",
+    "tz.city.utc": f"{LRI}UTC{PDI}",
+    "settings.timezone": f"🌍 منطقه زمانی: {LRI}{{tz}}{PDI}",
+    "voice.btn.enable": "🎙 فعال کردن صوت",
+    "voice.btn.disable": "🔒 قفل کردن صوت",
+    "reminder.parse_error": (
+        "⏰ زمان «{bad}» را متوجه نشدم.\n"
+        f"مثال‌های نزدیک: <code>{LRI}/later 10m{PDI} متن</code>، "
+        f"<code>{LRI}/later 2h{PDI} تماس</code>، "
+        f"<code>{LRI}/later{PDI} فردا ساعت ۹ جلسه</code>"
+    ),
+    "reminder.missing_text": (
+        "⏰ زمان ({when}) را فهمیدم، ولی متن یادآوری را ننوشتی.\n"
+        f"مثال: <code>{LRI}/later 10m{PDI} تماس با علی</code>"
+    ),
+    "reminder.registered_full": "⏰ یادآوری ثبت شد: {when} — {text}",
+    "reminder.day.today": "امروز",
+    "reminder.day.tomorrow": "فردا",
+    # Phase 5B: relative time, pagination, delete confirmation
+    "rel.just_now": "الان",
+    "rel.min_ago": "{n} دقیقه پیش",
+    "rel.hr_ago": "{n} ساعت پیش",
+    "rel.day_ago": "{n} روز پیش",
+    "pager.older": "⬅️ قدیمی‌تر",
+    "pager.newer": "تازه‌تر ➡️",
+    "pager.page": "صفحه {page} از {total}",
+    "files.kind.document": "سند",
+    "files.kind.photo": "عکس",
+    "files.kind.video": "ویدیو",
+    "files.kind.animation": "انیمیشن",
+    "files.row": "{idx}. <b>{name}</b>\n<i>{meta}</i>",
+    "files.title_paged": "📁 <b>فایل‌های اخیر</b> ({page})\n{lines}",
+    "find.btn.jump_num": "↗️ {idx}. {label}",
+    "find.title_paged": "<b>🔍 نتایج</b> ({page})\n{lines}",
+    "history.title_paged": "<b>🕘 تاریخچه</b> ({page})\n{lines}",
+    "saved.del_confirm": "🗑 این مورد ذخیره‌شده حذف شود؟\n<blockquote>{preview}</blockquote>",
+    "saved.del_btn_yes": "✅ بله، حذف شود",
+    "saved.del_btn_no": "↩️ انصراف",
+    "saved.del_cancelled": "حذف لغو شد.",
+    "prompts.del_confirm": "🗑 قالب «{name}» حذف شود؟",
+    "prompts.del_btn_yes": "✅ بله، حذف شود",
+    "prompts.del_btn_no": "↩️ انصراف",
+    "prompts.del_cancelled": "حذف قالب لغو شد.",
+    # Phase 5B: approval scope label, notification tiers
+    "approval.btn.session_scoped": "✅ نشست: {scope}",
+    "settings.notify_answers": "{on} زنگ پاسخ نهایی",
+    "settings.notify_approvals": "{on} زنگ کارت تأیید",
+    "settings.notify_reminders": "{on} زنگ یادآوری‌ها",
+    "settings.reminder_quiet_hours": "{on} سکوت یادآوری در ساعات سکوت",
+    # Phase 5B: modes, summary prompt, photo quick menu
+    "mode.received_labeled": "✅ {label} — دریافت شد، در حال انجام…",
+    "mode.summary": "📋 خلاصه‌سازی",
+    "summary.prompt": "📋 چه چیزی را خلاصه کنم؟ متن را بفرست یا گفت‌وگوی اخیر را انتخاب کن:",
+    "summary.btn.recent": "📄 گفت‌وگوی اخیر",
+    "summary.recent_queued": "📋 در حال خلاصه‌سازی گفت‌وگوی اخیر…",
+    "photo.menu.send": "📤 همین‌طوری بفرست",
+    "photo.menu.cancel": "✖️ کاری نکن",
+    "photo.menu.sent": "📤 عکس برای Muse فرستاده شد.",
+    "photo.attached_note": "📷 به عکس اخیر پیوست شد",
+    # Phase 5B: /new, /topic, inline, export, /test plain labels, doctor mode strings
+    "cmd.new.grants_revoked_n": "🔐 {count} مجوز نشست قبلی لغو شد.",
+    "cmd.new.grants_reset": "🔐 مجوزهای نشست قبلی پاک شدند.",
+    "topic.no_permission": "🗂 ربات اجازه ساخت موضوع در این چت را ندارد.",
+    "topic.failed_reason": "🗂 ساخت موضوع انجام نشد: {reason}",
+    "inline.placeholder": "⏳ {mode} — در حال انجام…",
+    "export.caption_detail": "📤 <b>خروجی گفت‌وگو</b> · {count} پیام ({date_range})",
+    "export.date_empty": "بدون پیام",
+    "selftest.chk.getMe": "اتصال به تلگرام",
+    "selftest.chk.send": "ارسال پیام",
+    "selftest.chk.edit": "ویرایش پیام",
+    "selftest.chk.reaction": "ثبت واکنش",
+    "selftest.chk.typing": "نمایش در حال نوشتن",
+    "selftest.chk.html_fallback": f"پشتیبان متن ساده ({LRI}HTML{PDI})",
+    "selftest.chk.html_split": "تقسیم پیام طولانی",
+    "selftest.chk.heartbeat": "ضربان شنونده",
+    "doctor.update.mode.auto_apply": "نصب خودکار",
+    "doctor.update.mode.notify": "فقط اعلان",
+    "doctor.update.mode.off": "خاموش",
+    "doctor.update.backup.confirmed": "تأییدشده",
+    "doctor.update.backup.held": "نگه‌داری‌شده",
 }
 
 EN_CATALOG: dict[str, str] = {
@@ -1284,7 +1395,7 @@ EN_CATALOG: dict[str, str] = {
     "prompts.deleted": "🗑 Deleted.",
     "prompts.missing": "That template no longer exists.",
     # Undo
-    "undo.confirm": "↩️ Delete the last assistant answer?",
+    "undo.confirm": "↩️ Delete the last assistant answer?\n<blockquote>{preview}</blockquote>",
     "undo.btn.yes": "✅ Yes",
     "undo.btn.no": "❌ No",
     "undo.empty": "No assistant answer to delete.",
@@ -1617,6 +1728,100 @@ EN_CATALOG: dict[str, str] = {
     "cmd.unknown.btn.try": "▶️ {cmd}",
     "cmd.unknown.btn.help": "❓ Help",
     "status.phase.working": "Working",
+    # Phase 5B: timezone picker, voice buttons, reminder ergonomics
+    "tz.picker_title": (
+        "🌍 <b>Timezone</b>\n"
+        "Current: {tz} ({local_time})\n"
+        "Pick a city or send manually: <code>/timezone Area/City</code>"
+    ),
+    "tz.city.asia_tehran": "Tehran",
+    "tz.city.europe_istanbul": "Istanbul",
+    "tz.city.asia_dubai": "Dubai",
+    "tz.city.europe_london": "London",
+    "tz.city.europe_berlin": "Berlin",
+    "tz.city.america_new_york": "New York",
+    "tz.city.america_los_angeles": "Los Angeles",
+    "tz.city.asia_tokyo": "Tokyo",
+    "tz.city.australia_sydney": "Sydney",
+    "tz.city.utc": "UTC",
+    "settings.timezone": "🌍 Timezone: {tz}",
+    "voice.btn.enable": "🎙 Enable voice",
+    "voice.btn.disable": "🔒 Lock voice",
+    "reminder.parse_error": (
+        "⏰ Couldn't parse time “{bad}”.\n"
+        "Examples: <code>/later 10m text</code>, "
+        "<code>/later 2h call</code>, "
+        "<code>/later tomorrow 9 meeting</code>"
+    ),
+    "reminder.missing_text": (
+        "⏰ Understood time ({when}), but the reminder text is missing.\n"
+        "Example: <code>/later 10m call Ali</code>"
+    ),
+    "reminder.registered_full": "⏰ Reminder set: {when} — {text}",
+    "reminder.day.today": "Today",
+    "reminder.day.tomorrow": "Tomorrow",
+    # Phase 5B: relative time, pagination, delete confirmation
+    "rel.just_now": "now",
+    "rel.min_ago": "{n}m ago",
+    "rel.hr_ago": "{n}h ago",
+    "rel.day_ago": "{n}d ago",
+    "pager.older": "⬅️ Older",
+    "pager.newer": "Newer ➡️",
+    "pager.page": "page {page}/{total}",
+    "files.kind.document": "Document",
+    "files.kind.photo": "Photo",
+    "files.kind.video": "Video",
+    "files.kind.animation": "Animation",
+    "files.row": "{idx}. <b>{name}</b>\n<i>{meta}</i>",
+    "files.title_paged": "📁 <b>Recent files</b> ({page})\n{lines}",
+    "find.btn.jump_num": "↗️ {idx}. {label}",
+    "find.title_paged": "<b>🔍 Results</b> ({page})\n{lines}",
+    "history.title_paged": "<b>🕘 History</b> ({page})\n{lines}",
+    "saved.del_confirm": "🗑 Delete this saved bookmark?\n<blockquote>{preview}</blockquote>",
+    "saved.del_btn_yes": "✅ Yes, delete",
+    "saved.del_btn_no": "↩️ Cancel",
+    "saved.del_cancelled": "Delete cancelled.",
+    "prompts.del_confirm": "🗑 Delete prompt template “{name}”?",
+    "prompts.del_btn_yes": "✅ Yes, delete",
+    "prompts.del_btn_no": "↩️ Cancel",
+    "prompts.del_cancelled": "Template delete cancelled.",
+    # Phase 5B: approval scope label, notification tiers
+    "approval.btn.session_scoped": "✅ Session: {scope}",
+    "settings.notify_answers": "{on} Ring on final answers",
+    "settings.notify_approvals": "{on} Ring on approvals",
+    "settings.notify_reminders": "{on} Ring on reminders",
+    "settings.reminder_quiet_hours": "{on} Respect quiet hours for reminders",
+    # Phase 5B: modes, summary prompt, photo quick menu
+    "mode.received_labeled": "✅ {label} — received, working on it…",
+    "mode.summary": "📋 Summary",
+    "summary.prompt": "📋 What should I summarize? Send text or pick recent conversation:",
+    "summary.btn.recent": "📄 Recent conversation",
+    "summary.recent_queued": "📋 Summarizing recent conversation…",
+    "photo.menu.send": "📤 Just send",
+    "photo.menu.cancel": "✖️ Do nothing",
+    "photo.menu.sent": "📤 Photo sent to Muse.",
+    "photo.attached_note": "📷 Attached to your photo",
+    # Phase 5B: /new, /topic, inline, export, /test plain labels, doctor mode strings
+    "cmd.new.grants_revoked_n": "🔐 Revoked {count} previous session grant(s).",
+    "cmd.new.grants_reset": "🔐 Previous session grants cleared.",
+    "topic.no_permission": "🗂 The bot doesn't have permission to create topics in this chat.",
+    "topic.failed_reason": "🗂 Topic creation failed: {reason}",
+    "inline.placeholder": "⏳ {mode} — working on it…",
+    "export.caption_detail": "📤 <b>Conversation Export</b> · {count} messages ({date_range})",
+    "export.date_empty": "no messages",
+    "selftest.chk.getMe": "Telegram API connection",
+    "selftest.chk.send": "Send message",
+    "selftest.chk.edit": "Edit message",
+    "selftest.chk.reaction": "Set reaction",
+    "selftest.chk.typing": "Typing indicator",
+    "selftest.chk.html_fallback": "Plain-text HTML fallback",
+    "selftest.chk.html_split": "Long message splitting",
+    "selftest.chk.heartbeat": "Listener heartbeat",
+    "doctor.update.mode.auto_apply": "auto-apply",
+    "doctor.update.mode.notify": "notify",
+    "doctor.update.mode.off": "off",
+    "doctor.update.backup.confirmed": "confirmed",
+    "doctor.update.backup.held": "held",
 }
 
 CATALOGS: dict[Locale, dict[str, str]] = {

@@ -56,9 +56,27 @@ DEFAULT_STREAM: bool = False
 DEFAULT_RICH: bool = True
 DEFAULT_EPHEMERAL: bool = True
 DEFAULT_VOICE_LOCK: bool = True
+DEFAULT_ACTIONS: bool = True
+DEFAULT_SUGGEST: bool = False
+DEFAULT_NOTIFY_ANSWERS: bool = True
+DEFAULT_NOTIFY_APPROVALS: bool = True
+DEFAULT_NOTIFY_REMINDERS: bool = True
+DEFAULT_REMINDER_QUIET_HOURS: bool = False
 DEFAULT_STATUS_VERBOSITY: Literal["quiet", "normal", "verbose", "log"] = "normal"
 DEFAULT_QUIET_FROM: str = "23:00"
 DEFAULT_QUIET_TO: str = "07:30"
+COMMON_TIMEZONES: tuple[tuple[str, str], ...] = (
+    ("Asia/Tehran", "Tehran"),
+    ("Europe/Istanbul", "Istanbul"),
+    ("Asia/Dubai", "Dubai"),
+    ("Europe/London", "London"),
+    ("Europe/Berlin", "Berlin"),
+    ("America/New_York", "New York"),
+    ("America/Los_Angeles", "Los Angeles"),
+    ("Asia/Tokyo", "Tokyo"),
+    ("Australia/Sydney", "Sydney"),
+    ("UTC", "UTC"),
+)
 QUIET_HOUR_CHOICES: tuple[str, ...] = (
     "21:00",
     "22:00",
@@ -236,9 +254,10 @@ class BridgeTiming:
     approval_min_ttl_s: int = 30
     approval_max_ttl_s: int = 900  # 15 min hard cap on approval cards
     session_grant_ttl_s: float = 7200.0  # 2h max; visible/revocable in /panel
-    suggestion_ttl_s: float = 7 * 86400.0
+    suggestion_ttl_s: float = 86400.0  # 24h TTL for reply suggestion buttons
     mode_prompt_ttl_s: float = 600.0
-    photo_menu_ttl_s: float = 600.0
+    photo_menu_ttl_s: float = 120.0  # Short 2 min implicit follow-up photo attach window
+    photo_menu_reply_ttl_s: float = 600.0  # 10 min window for explicit reply-to-photo attach
     reminder_late_s: float = 300.0
     reminder_retry_s: float = 30.0
     reminder_retry_cap_s: float = 1800.0
@@ -657,9 +676,9 @@ class BridgeConfig:
         return {
             "length": "normal",
             "language": "auto",
-            "actions": True,
+            "actions": DEFAULT_ACTIONS,
             "effects": True,
-            "suggest": True,
+            "suggest": DEFAULT_SUGGEST,
             "timer": True,
             "stream": DEFAULT_STREAM,
             "rich": DEFAULT_RICH,
@@ -667,6 +686,10 @@ class BridgeConfig:
             "quiet": False,
             "quiet_from": DEFAULT_QUIET_FROM,
             "quiet_to": DEFAULT_QUIET_TO,
+            "notify_answers": DEFAULT_NOTIFY_ANSWERS,
+            "notify_approvals": DEFAULT_NOTIFY_APPROVALS,
+            "notify_reminders": DEFAULT_NOTIFY_REMINDERS,
+            "reminder_quiet_hours": DEFAULT_REMINDER_QUIET_HOURS,
             "timezone": self.timezone,
             "auto_topic": False,
             "max_dispatch_attempts": DEFAULT_MAX_DISPATCH_ATTEMPTS,

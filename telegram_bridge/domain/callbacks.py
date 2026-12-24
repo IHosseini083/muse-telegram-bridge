@@ -19,6 +19,7 @@ from telegram_bridge.config import (
     STATUS_VERBOSITY_LEVELS,
     UPDATE_CHECK_INTERVAL_CHOICES,
     BridgeConfig,
+    is_voice_env_disabled,
     normalize_bool_setting,
     normalize_status_verbosity,
     normalize_update_check_interval_hours,
@@ -33,7 +34,7 @@ from telegram_bridge.domain.commands_update import (
 from telegram_bridge.domain.language import LanguageService
 from telegram_bridge.domain.reminders import ReminderService
 from telegram_bridge.domain.voice import check_voice_delivery_ready
-from telegram_bridge.errors import classify_api_error
+from telegram_bridge.errors import ValidationError, classify_api_error
 from telegram_bridge.logging_utils import get_logger, log_event
 from telegram_bridge.models import ButtonRows, CallbackContext, InboxItem
 from telegram_bridge.presentation.error_ui import format_user_error
@@ -53,23 +54,31 @@ from telegram_bridge.presentation.keyboards import (
     build_panel_buttons,
     build_quiet_time_picker_buttons,
     build_settings_buttons,
+    build_timezone_buttons,
     build_update_buttons,
     build_verbosity_buttons,
+    build_voice_buttons,
     render_settings_text,
 )
 from telegram_bridge.state.store import StateStore
 from telegram_bridge.transport.protocol import TelegramTransport
-from telegram_bridge.tz import format_local_time, resolve_owner_timezone
+from telegram_bridge.tz import format_local_time, resolve_owner_timezone, validate_timezone
 
 _LOGGER = get_logger("telegram_bridge.callbacks")
 
 _PERSISTENT_PREFIXES: tuple[str, ...] = (
     "act:",
     "file:",
+    "files:",
+    "hist:",
+    "find:",
     "stop:",
     "sug:",
     "set:",
     "lang:",
+    "tz:",
+    "voice:",
+    "sum:",
     "save:",
     "appr:",
     "rem:",
@@ -97,6 +106,9 @@ _PRIVATE_ONLY_CALLBACK_PREFIXES: tuple[str, ...] = (
     "grant:",
     "grp:",
     "file:",
+    "files:",
+    "hist:",
+    "find:",
     "svd:",
     "sv:",
     "prd:",
@@ -104,6 +116,8 @@ _PRIVATE_ONLY_CALLBACK_PREFIXES: tuple[str, ...] = (
     "rem:",
     "undo:",
     "lang:",
+    "tz:",
+    "voice:",
     "verb:",
     "cred_done:",
     "save:",
@@ -345,8 +359,14 @@ class CallbackHandler:
             return self._handle_diag_bundle(chat_id)
         if data.startswith("lang:"):
             return self._handle_language_pick(chat_id, msg_id, data[5:])
+        if data.startswith("tz:"):
+            return self._handle_timezone_pick(chat_id, msg_id, data[3:], ctx.keyboard_rows)
+        if data.startswith("voice:"):
+            return self._handle_voice_toggle(chat_id, msg_id, data[6:])
         if data.startswith("verb:"):
             return self._handle_verbosity_pick(chat_id, msg_id, data[5:])
+        if data == "sum:recent":
+            return self._handle_summary_recent(chat_id, msg_id)
         if data.startswith("stop:"):
             self.commands.stop_flow(chat_id, data[5:] or None)
             return []
@@ -357,9 +377,15 @@ class CallbackHandler:
         if data == "save:0":
             return self._handle_save_bookmark(chat_id, msg)
         if data.startswith(("svd:", "sv:")):
-            return self._handle_saved_action(chat_id, data)
+            return self._handle_saved_action(chat_id, msg_id, data)
         if data.startswith(("prd:", "pr:")):
             return self._handle_prompt_action(chat_id, msg_id, data)
+        if data.startswith("files:"):
+            return self._handle_files_page(chat_id, msg_id, data[6:])
+        if data.startswith("hist:"):
+            return self._handle_history_page(chat_id, msg_id, data[5:])
+        if data.startswith("find:"):
+            return self._handle_find_page(chat_id, msg_id, data[5:])
         if data.startswith("file:"):
             return self._handle_file_resend(chat_id, data[5:])
         if data.startswith("jump:"):
@@ -813,13 +839,17 @@ class CallbackHandler:
             "timer": "display",
             "stream": "display",
             "rich": "display",
+            "actions": "display",
+            "suggest": "display",
             "quiet": "notifications",
+            "notify_answers": "notifications",
+            "notify_approvals": "notifications",
+            "notify_reminders": "notifications",
+            "reminder_quiet_hours": "notifications",
             "effects": "notifications",
             "auto_update": "system",
             "auto_apply": "system",
             "auto_topic": "system",
-            "actions": "advanced",
-            "suggest": "advanced",
             "wake_notice": "advanced",
             "ephemeral": "advanced",
         }
@@ -879,6 +909,21 @@ class CallbackHandler:
                     msg_id,
                     t("settings.pick.interval.title", lang),
                     build_interval_picker_buttons(cur_h, lang),
+                )
+                return []
+            if pick_kind == "timezone":
+                now = time.time()
+                zone, cur_tz, _ = resolve_owner_timezone(current, self.config.timezone)
+                self._edit_or_send(
+                    chat_id,
+                    msg_id,
+                    t(
+                        "tz.picker_title",
+                        lang,
+                        tz=bidi_ltr(html.escape(cur_tz)),
+                        local_time=bidi_ltr(format_local_time(now, zone, "%Y-%m-%d %H:%M")),
+                    ),
+                    build_timezone_buttons(cur_tz, lang, back_data="set:sec:system"),
                 )
                 return []
             if pick_kind in ("quiet_from", "quiet_to"):
@@ -1060,6 +1105,131 @@ class CallbackHandler:
             self.commands.send_local(chat_id, t("verbose.updated", lang, value=cur_label))
         return []
 
+    def _handle_timezone_pick(
+        self,
+        chat_id: int | str,
+        msg_id: Any,
+        candidate: str,
+        keyboard_rows: tuple[tuple[Mapping[str, Any], ...], ...],
+    ) -> list[InboxItem]:
+        lang = self._lang()
+        tz_clean = candidate.strip()
+        try:
+            validate_timezone(tz_clean)
+        except ValidationError:
+            self.commands.send_local(chat_id, t("callback.stale", lang))
+            return []
+        self.store.update_settings({"timezone": tz_clean})
+        now = time.time()
+        back_data: str | None = None
+        for row in keyboard_rows:
+            for btn in row:
+                if btn.get("callback_data") == "set:sec:system":
+                    back_data = "set:sec:system"
+        text = t(
+            "tz.picker_title",
+            lang,
+            tz=bidi_ltr(html.escape(tz_clean)),
+            local_time=bidi_ltr(format_local_time(now, tz_clean, "%Y-%m-%d %H:%M")),
+        )
+        self._edit_or_send(
+            chat_id, msg_id, text, build_timezone_buttons(tz_clean, lang, back_data=back_data)
+        )
+        return []
+
+    def _handle_voice_toggle(self, chat_id: int | str, msg_id: Any, action: str) -> list[InboxItem]:
+        lang = self._lang()
+        if action == "off":
+            self.store.update_settings({"voice_lock": True})
+            self._edit_or_send(
+                chat_id, msg_id, t("voice.locked_set", lang), build_voice_buttons(True, lang)
+            )
+            return []
+        if action == "on":
+            if is_voice_env_disabled():
+                self.commands.send_local(chat_id, t("voice.locked", lang))
+                return []
+            ready, reason = check_voice_delivery_ready(self.config, self.store, self.transport)
+            if not ready:
+                self.store.update_settings({"voice_lock": True})
+                self.commands.send_local(
+                    chat_id,
+                    t("voice.unlock_failed", lang, reason=bidi_ltr(html.escape(reason))),
+                )
+                return []
+            self.store.update_settings({"voice_lock": False})
+            self._edit_or_send(
+                chat_id, msg_id, t("voice.unlocked", lang), build_voice_buttons(False, lang)
+            )
+            return []
+        self.commands.send_local(chat_id, t("callback.stale", lang))
+        return []
+
+    def _handle_summary_recent(self, chat_id: int | str, msg_id: Any) -> list[InboxItem]:
+        lang = self._lang()
+        self.store.update_dict(
+            self.store.paths.modes,
+            lambda cur: {k: v for k, v in cur.items() if k != str(chat_id)},
+        )
+        self._edit_or_send(chat_id, msg_id, t("summary.recent_queued", lang), [])
+        return [
+            {
+                "type": None,
+                "chat_id": chat_id,
+                "message_id": msg_id if isinstance(msg_id, int) else None,
+                "mode": "summary",
+                "text": "/summary",
+                "thinking": "bubble",
+            }
+        ]
+
+    def _handle_files_page(self, chat_id: int | str, msg_id: Any, tail: str) -> list[InboxItem]:
+        lang = self._lang()
+        if not tail.startswith("p:"):
+            self.commands.send_local(chat_id, t("callback.stale", lang))
+            return []
+        page = _parse_non_negative_int(tail[2:])
+        if page is None:
+            self.commands.send_local(chat_id, t("callback.stale", lang))
+            return []
+        text, buttons = self.commands.history_cmds.render_files_page(lang, page=page)
+        self._edit_or_send(chat_id, msg_id, text, buttons)
+        return []
+
+    def _handle_history_page(self, chat_id: int | str, msg_id: Any, tail: str) -> list[InboxItem]:
+        lang = self._lang()
+        if not tail.startswith("p:"):
+            self.commands.send_local(chat_id, t("callback.stale", lang))
+            return []
+        parts = tail[2:].split(":", 1)
+        page = _parse_non_negative_int(parts[0])
+        if page is None:
+            self.commands.send_local(chat_id, t("callback.stale", lang))
+            return []
+        tid: int | str | None = parts[1] if len(parts) == 2 and parts[1] else None
+        text, buttons = self.commands.history_cmds.render_history_page(tid, lang, page=page)
+        self._edit_or_send(chat_id, msg_id, text, buttons)
+        return []
+
+    def _handle_find_page(self, chat_id: int | str, msg_id: Any, tail: str) -> list[InboxItem]:
+        lang = self._lang()
+        if not tail.startswith("p:"):
+            self.commands.send_local(chat_id, t("callback.stale", lang))
+            return []
+        parts = tail[2:].split(":", 1)
+        if len(parts) != 2:
+            self.commands.send_local(chat_id, t("callback.stale", lang))
+            return []
+        qid, raw_page = parts
+        page = _parse_non_negative_int(raw_page)
+        query = self.commands.history_cmds.lookup_find_query(qid)
+        if page is None or query is None:
+            self.commands.send_local(chat_id, t("callback.stale", lang))
+            return []
+        text, buttons = self.commands.history_cmds.render_find_page(query, lang, page=page, qid=qid)
+        self._edit_or_send(chat_id, msg_id, text, buttons)
+        return []
+
     def _handle_action(
         self, chat_id: int | str, msg: Mapping[str, Any], data: str
     ) -> list[InboxItem]:
@@ -1121,20 +1291,37 @@ class CallbackHandler:
         self.commands.send_local(chat_id, t("saved.added", self._lang()))
         return []
 
-    def _handle_saved_action(self, chat_id: int | str, data: str) -> list[InboxItem]:
+    def _handle_saved_action(self, chat_id: int | str, msg_id: Any, data: str) -> list[InboxItem]:
         lang = self._lang()
-        prefix, token = data.split(":", 1)
-        is_delete = prefix == "svd"
+        prefix, saved_id = data.split(":", 1)
+        if prefix == "svd" and saved_id == "no":
+            body, rows = self.commands.history_cmds.render_saved_view(lang)
+            self._edit_or_send(chat_id, msg_id, f"{t('saved.del_cancelled', lang)}\n\n{body}", rows)
+            return []
+
+        is_delete_confirm = False
+        is_ask_delete = False
+        if prefix == "svd":
+            if saved_id.startswith("ok:"):
+                saved_id = saved_id[3:]
+                is_delete_confirm = True
+            elif saved_id.startswith("ask:"):
+                saved_id = saved_id[4:]
+                is_ask_delete = True
+            else:
+                # Legacy unconfirmed svd:<id> routes through confirmation prompt.
+                is_ask_delete = True
+
         found: list[dict[str, Any] | None] = [None]
 
-        def _mutate(cur: list[Any]) -> list[Any]:
+        def _mutate(cur: list[Any], *, do_delete: bool = False) -> list[Any]:
             target_idx: int | None = None
             for i, item in enumerate(cur):
-                if isinstance(item, Mapping) and str(item.get("id") or "") == token:
+                if isinstance(item, Mapping) and str(item.get("id") or "") == saved_id:
                     target_idx = i
                     break
             if target_idx is None:
-                parsed = _parse_non_negative_int(token)
+                parsed = _parse_non_negative_int(saved_id)
                 if parsed is not None and parsed < len(cur):
                     target_idx = parsed
             if target_idx is None:
@@ -1142,18 +1329,44 @@ class CallbackHandler:
             entry = cur[target_idx]
             if isinstance(entry, Mapping):
                 found[0] = dict(entry)
-            if is_delete:
+            if do_delete:
                 return [item for i, item in enumerate(cur) if i != target_idx]
             return cur
 
-        if is_delete:
-            self.store.update_list(self.store.paths.saved, _mutate)
-            key = "saved.deleted" if found[0] is not None else "saved.missing"
-            self.commands.send_local(chat_id, t(key, lang))
+        if is_ask_delete:
+            saved = self.store.read_list(self.store.paths.saved)
+            _mutate(saved, do_delete=False)
+            rec = found[0]
+            if rec is None:
+                self.commands.send_local(chat_id, t("saved.missing", lang))
+                return []
+            raw_prev = " ".join(str(rec.get("text") or "").split())[:100]
+            ok_data = f"svd:ok:{saved_id}"
+            if len(ok_data.encode("utf-8")) > self.config.limits.callback_data_limit:
+                self.commands.send_local(chat_id, t("callback.stale", lang))
+                return []
+            self._edit_or_send(
+                chat_id,
+                msg_id,
+                t("saved.del_confirm", lang, preview=html.escape(raw_prev or "—")),
+                [
+                    [
+                        {"text": t("saved.del_btn_yes", lang), "data": ok_data, "style": "danger"},
+                        {"text": t("saved.del_btn_no", lang), "data": "svd:no"},
+                    ]
+                ],
+            )
+            return []
+
+        if is_delete_confirm:
+            self.store.update_list(self.store.paths.saved, lambda cur: _mutate(cur, do_delete=True))
+            notice = t("saved.deleted" if found[0] is not None else "saved.missing", lang)
+            body, rows = self.commands.history_cmds.render_saved_view(lang)
+            self._edit_or_send(chat_id, msg_id, f"{notice}\n\n{body}", rows)
             return []
 
         saved = self.store.read_list(self.store.paths.saved)
-        _mutate(saved)
+        _mutate(saved, do_delete=False)
         rec = found[0]
         if rec is None:
             self.commands.send_local(chat_id, t("saved.missing", lang))
@@ -1173,12 +1386,56 @@ class CallbackHandler:
 
     def _handle_prompt_action(self, chat_id: int | str, msg_id: Any, data: str) -> list[InboxItem]:
         lang = self._lang()
-        prefix, raw_idx = data.split(":", 1)
+        prefix, raw_tail = data.split(":", 1)
+        if prefix == "prd" and raw_tail == "no":
+            body, rows = self.commands.history_cmds.render_prompts_view(lang)
+            self._edit_or_send(
+                chat_id, msg_id, f"{t('prompts.del_cancelled', lang)}\n\n{body}", rows
+            )
+            return []
+
+        is_ask_delete = False
+        is_delete_confirm = False
+        raw_idx = raw_tail
+        if prefix == "prd":
+            if raw_tail.startswith("ok:"):
+                raw_idx = raw_tail[3:]
+                is_delete_confirm = True
+            elif raw_tail.startswith("ask:"):
+                raw_idx = raw_tail[4:]
+                is_ask_delete = True
+            else:
+                is_ask_delete = True
+
         idx = _parse_non_negative_int(raw_idx)
         if idx is None:
             self.commands.send_local(chat_id, t("callback.stale", lang))
             return []
-        if prefix == "prd":
+
+        if is_ask_delete:
+            prompts = self.store.read_list(self.store.paths.prompts)
+            if idx >= len(prompts) or not isinstance(prompts[idx], Mapping):
+                self.commands.send_local(chat_id, t("prompts.missing", lang))
+                return []
+            name_safe = html.escape(str(prompts[idx].get("name") or ""))
+            self._edit_or_send(
+                chat_id,
+                msg_id,
+                t("prompts.del_confirm", lang, name=name_safe),
+                [
+                    [
+                        {
+                            "text": t("prompts.del_btn_yes", lang),
+                            "data": f"prd:ok:{idx}",
+                            "style": "danger",
+                        },
+                        {"text": t("prompts.del_btn_no", lang), "data": "prd:no"},
+                    ]
+                ],
+            )
+            return []
+
+        if is_delete_confirm:
             deleted = [False]
 
             def _drop(cur: list[Any]) -> list[Any]:
@@ -1188,8 +1445,9 @@ class CallbackHandler:
                 return cur
 
             self.store.update_list(self.store.paths.prompts, _drop)
-            key = "prompts.deleted" if deleted[0] else "prompts.missing"
-            self.commands.send_local(chat_id, t(key, lang))
+            notice = t("prompts.deleted" if deleted[0] else "prompts.missing", lang)
+            body, rows = self.commands.history_cmds.render_prompts_view(lang)
+            self._edit_or_send(chat_id, msg_id, f"{notice}\n\n{body}", rows)
             return []
 
         prompts = self.store.read_list(self.store.paths.prompts)
@@ -1211,7 +1469,7 @@ class CallbackHandler:
     def _handle_file_resend(self, chat_id: int | str, raw_idx: str) -> list[InboxItem]:
         lang = self._lang()
         idx = _parse_non_negative_int(raw_idx)
-        files = self.store.read_jsonl(self.store.paths.sent_files, limit=10)
+        files = self.store.read_jsonl(self.store.paths.sent_files, limit=100)
         rev = list(reversed(files))
         if idx is None or idx >= len(rev):
             self.commands.send_local(chat_id, t("files.missing", lang))
@@ -1277,7 +1535,7 @@ class CallbackHandler:
             return []
         _, action, raw_mid = parts
         target_mid = _parse_non_negative_int(raw_mid)
-        if target_mid is None or action not in ("desc", "ocr", "edit", "like", "no"):
+        if target_mid is None or action not in ("desc", "ocr", "edit", "like", "send", "no"):
             self.commands.send_local(chat_id, t("callback.stale", lang))
             return []
 
@@ -1290,7 +1548,12 @@ class CallbackHandler:
             return {k: v for k, v in cur.items() if k != raw_mid}
 
         self.store.update_dict(self.store.paths.photo_menu, _pop)
-        if isinstance(msg_id, int):
+        if action == "no":
+            self._edit_or_send(chat_id, msg_id, t("photo.menu.no", lang), [])
+            return []
+        if action == "send":
+            self._edit_or_send(chat_id, msg_id, t("photo.menu.sent", lang), [])
+        elif isinstance(msg_id, int):
             self.transport.call(
                 "editMessageReplyMarkup",
                 {
@@ -1300,9 +1563,6 @@ class CallbackHandler:
                 },
                 no_log=True,
             )
-        if action == "no":
-            self.commands.send_local(chat_id, t("photo.menu.no", lang))
-            return []
         rec = popped[0] or {}
         return [
             {

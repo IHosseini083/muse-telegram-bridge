@@ -701,11 +701,11 @@ class StatusCommands:
             settings.get("update_check_interval_hours")
         )
         if auto_upd and auto_app:
-            auto_mode = "auto-apply" if lang == "en" else "نصب خودکار"
+            auto_mode = t("doctor.update.mode.auto_apply", lang)
         elif auto_upd:
-            auto_mode = "notify" if lang == "en" else "فقط اعلان"
+            auto_mode = t("doctor.update.mode.notify", lang)
         else:
-            auto_mode = "off" if lang == "en" else "خاموش"
+            auto_mode = t("doctor.update.mode.off", lang)
 
         lc = upd_state.get("last_check") if isinstance(upd_state.get("last_check"), dict) else {}
         if lc:
@@ -741,7 +741,11 @@ class StatusCommands:
         confirmed = bool(upd_state.get("backup_owner_confirmed", False))
         if retained:
             backup_name = bidi_ltr(html.escape(Path(retained).name))
-            backup_state = f"{backup_name} ({'confirmed' if confirmed else 'held'})"
+            status_lbl = t(
+                "doctor.update.backup.confirmed" if confirmed else "doctor.update.backup.held",
+                lang,
+            )
+            backup_state = f"{backup_name} ({status_lbl})"
         else:
             backup_state = "—"
 
@@ -861,8 +865,22 @@ class StatusCommands:
         for mid in tmp_ids:
             self.ctx.transport.call("deleteMessage", {"chat_id": chat_id, "message_id": mid})
 
+        label_keys = {
+            "getMe": "selftest.chk.getMe",
+            "send": "selftest.chk.send",
+            "edit": "selftest.chk.edit",
+            "reaction": "selftest.chk.reaction",
+            "typing": "selftest.chk.typing",
+            "html fallback": "selftest.chk.html_fallback",
+            "html_split": "selftest.chk.html_split",
+            "heartbeat": "selftest.chk.heartbeat",
+        }
         passed = sum(1 for _, ok in results if ok)
-        lines = "\n".join(f"{'✅' if ok else '❌'} {bidi_ltr(name)}" for name, ok in results)
+        lines = "\n".join(
+            f"{'✅' if ok else '❌'} "
+            f"{t(label_keys[name], lang) if name in label_keys else bidi_ltr(name)}"
+            for name, ok in results
+        )
         ratio = bidi_ltr(f"{passed} / {len(results)}")
         if isinstance(sid, int):
             self.ctx.transport.call(
