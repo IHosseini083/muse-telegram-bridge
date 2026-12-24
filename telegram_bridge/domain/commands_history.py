@@ -21,6 +21,7 @@ from telegram_bridge.domain.commands_registry import (
     _as_map,
     normalize_persian,
 )
+from telegram_bridge.domain.muse_continuity import extract_file_id
 from telegram_bridge.errors import classify_api_error
 from telegram_bridge.logging_utils import get_logger, log_event, scrub_secrets
 from telegram_bridge.models import ButtonRows, InboxItem, InlineButton
@@ -32,8 +33,24 @@ from telegram_bridge.tz import format_local_time, resolve_owner_timezone
 
 _LOGGER = get_logger("telegram_bridge.commands.history")
 _FIND_QUERY_CACHE_MAX = 64
+_FILES_QUERY_CACHE_MAX = 64
 _FILTER_ROLES: tuple[str, ...] = ("all", "user", "assistant")
 _FILTER_DAYS: tuple[int, ...] = (0, 1, 7, 30)
+_FILES_KINDS: tuple[str, ...] = ("all", "document", "photo", "video", "audio", "voice")
+_FILES_KIND_ALIASES: dict[str, str] = {
+    "all": "all",
+    "doc": "document",
+    "docs": "document",
+    "document": "document",
+    "photo": "photo",
+    "img": "photo",
+    "image": "photo",
+    "pic": "photo",
+    "video": "video",
+    "vid": "video",
+    "audio": "audio",
+    "voice": "voice",
+}
 _PERSIAN_ARABIC_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
 _FORUM_DISABLED_TOKENS: tuple[str, ...] = (
     "not a forum",
@@ -69,6 +86,30 @@ class FindQueryState:
     since_ts: float | None = None
     thread_id: int | str | None = None
     origin_thread_id: int | str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class FilesQueryState:
+    """Cached `/files` search query and kind filter."""
+
+    query: str = ""
+    kind: str = "all"
+
+
+def parse_files_filters(raw_args: str) -> tuple[str, str]:
+    """Extract optional `type:`/`kind:` filter token and remaining search query for `/files`."""
+    kind = "all"
+    kept: list[str] = []
+    for tok in raw_args.split():
+        low = tok.lower()
+        if low.startswith(("type:", "kind:")):
+            val = low.split(":", 1)[1].strip()
+            mapped = _FILES_KIND_ALIASES.get(val)
+            if mapped is not None:
+                kind = mapped
+                continue
+        kept.append(tok)
+    return kind, " ".join(kept)
 
 
 def parse_days_token(raw: str, zone: ZoneInfo) -> tuple[int, float | None] | None:
@@ -237,6 +278,7 @@ class HistoryCommands:
         self.ctx = ctx
         self._topic_retry_until_mono: float = 0.0
         self._find_queries: OrderedDict[str, FindQueryState] = OrderedDict()
+        self._files_queries: OrderedDict[str, FilesQueryState] = OrderedDict()
 
     def register(self, registry: CommandRegistry) -> None:
         registry.register(("/new",), group="history", handler=self._cmd_new)
@@ -250,6 +292,27 @@ class HistoryCommands:
         registry.register(("/undo",), group="history", handler=self._cmd_undo)
         registry.register(("/topic", "/topics"), group="history", handler=self._cmd_topic)
         registry.register(("/private",), group="history", handler=self._cmd_private)
+        registry.register(("/muse",), group="history", handler=self._cmd_muse)
+
+    def _cache_files_state(self, state: FilesQueryState, *, qid: str | None = None) -> str:
+        clean = state.query.strip()
+        if qid is not None:
+            eff_qid = qid
+        else:
+            key_src = f"{clean}\0{state.kind}"
+            eff_qid = hashlib.sha256(key_src.encode("utf-8")).hexdigest()[:8]
+        self._files_queries[eff_qid] = FilesQueryState(query=clean, kind=state.kind)
+        self._files_queries.move_to_end(eff_qid)
+        while len(self._files_queries) > _FILES_QUERY_CACHE_MAX:
+            self._files_queries.popitem(last=False)
+        return eff_qid
+
+    def lookup_files_state(self, qid: str) -> FilesQueryState | None:
+        """Look up a previously cached `/files` search/filter state."""
+        val = self._files_queries.get(qid)
+        if val is not None:
+            self._files_queries.move_to_end(qid)
+        return val
 
     def _cache_find_state(self, state: FindQueryState, *, qid: str | None = None) -> str:
         clean = state.query.strip()
@@ -423,39 +486,112 @@ class HistoryCommands:
                 self.ctx.store.record_thread(sent_mid, new_tid)
         return []
 
+    def _files_meta_maps(self) -> tuple[dict[str, dict[str, Any]], dict[int, str]]:
+        prov_raw = self.ctx.muse_continuity.get_file_provenance_map()
+        prov_map: dict[str, dict[str, Any]] = {k: dict(v) for k, v in prov_raw.items()}
+        topic_names: dict[int, str] = {}
+        for item in self.ctx.store.list_topics():
+            t_name = str(item.get("name") or "").strip()
+            if t_name:
+                topic_names[int(item["thread"])] = t_name
+        return prov_map, topic_names
+
     def render_files_page(
         self,
         lang: str,
         *,
         page: int = 0,
         page_size: int = 8,
+        kind: str = "all",
+        query: str = "",
+        qid: str | None = None,
         now: float | None = None,
     ) -> tuple[str, ButtonRows | None]:
-        """Render paginated `/files` view with full filename, type/size/date, and short buttons."""
+        """Render paginated `/files` library with search, type filter, and provenance."""
         current_ts = now if now is not None else time.time()
-        files = self.ctx.store.read_jsonl(self.ctx.store.paths.sent_files, limit=100)
+        files = self.ctx.store.read_jsonl(self.ctx.store.paths.sent_files, limit=200)
         if not files:
             return t("files.empty", lang), None
+        eff_kind = kind if kind in _FILES_KINDS else "all"
+        clean_q = query.strip()
+        needle = normalize_persian(clean_q)
+        prov_map, topic_names = self._files_meta_maps()
         rev = list(reversed(files))
-        total_pages = max(1, math.ceil(len(rev) / page_size))
+        default_name = t("files.default_name", lang)
+
+        matched: list[tuple[int, dict[str, Any], dict[str, Any]]] = []
+        for rev_idx, rec in enumerate(rev):
+            rec_kind = str(rec.get("kind") or "document")
+            if eff_kind != "all" and rec_kind != eff_kind:
+                continue
+            fid = str(rec.get("file_id") or "")
+            prov = prov_map.get(fid, {})
+            if needle:
+                raw_tid = prov.get("thread_id")
+                t_name = (
+                    topic_names.get(int(raw_tid), "")
+                    if isinstance(raw_tid, int) and raw_tid > 0
+                    else ""
+                )
+                haystack = " ".join(
+                    str(x)
+                    for x in (
+                        rec.get("name") or "",
+                        rec.get("caption") or "",
+                        prov.get("source") or "",
+                        prov.get("space") or "",
+                        prov.get("workspace_path") or "",
+                        t_name,
+                    )
+                    if x
+                )
+                if needle not in normalize_persian(haystack):
+                    continue
+            matched.append((rev_idx, rec, prov))
+
+        is_filtered = eff_kind != "all" or bool(clean_q)
+        eff_qid = self._cache_files_state(FilesQueryState(query=clean_q, kind=eff_kind), qid=qid)
+        next_kind = _FILES_KINDS[(_FILES_KINDS.index(eff_kind) + 1) % len(_FILES_KINDS)]
+        filter_row: list[InlineButton] = [
+            {
+                "text": f"📂 {t(f'files.kind.{eff_kind}', lang)}",
+                "data": f"files:f:{eff_qid}:{next_kind}:0",
+            }
+        ]
+        summary = ""
+        if is_filtered:
+            parts: list[str] = []
+            if eff_kind != "all":
+                parts.append(t(f"files.kind.{eff_kind}", lang))
+            if clean_q:
+                parts.append(f"“{html.escape(clean_q[:40])}”")
+            summary = t("files.filter_summary", lang, parts=" · ".join(parts))
+
+        if not matched:
+            body = (
+                f"{summary}\n{t('files.filter_empty', lang)}"
+                if summary
+                else t("files.filter_empty", lang)
+            )
+            return body, [filter_row]
+
+        total_pages = max(1, math.ceil(len(matched) / page_size))
         cur_page = max(0, min(page, total_pages - 1))
         start = cur_page * page_size
-        chunk = rev[start : start + page_size]
+        chunk = matched[start : start + page_size]
 
         settings = self.ctx.store.get_settings()
         zone, _tz_name, _ = resolve_owner_timezone(settings, self.ctx.config.timezone)
-        default_name = t("files.default_name", lang)
-        lines: list[str] = []
+        lines: list[str] = [summary] if summary else []
         rows: ButtonRows = []
-        pair: list[InlineButton] = []
-        for offset, rec in enumerate(chunk):
-            global_idx = start + offset
-            num = global_idx + 1
+        for offset, (rev_idx, rec, prov) in enumerate(chunk):
+            num = start + offset + 1
             raw_name = str(rec.get("name") or default_name)
-            kind = str(rec.get("kind") or "document")
+            rec_kind = str(rec.get("kind") or "document")
             kind_key = (
-                f"files.kind.{kind}"
-                if kind in ("document", "photo", "video", "animation")
+                f"files.kind.{rec_kind}"
+                if rec_kind
+                in ("document", "photo", "video", "animation", "audio", "voice", "video_note")
                 else "files.kind.document"
             )
             meta_parts = [t(kind_key, lang)]
@@ -468,6 +604,19 @@ class HistoryCommands:
                 age = format_relative_age(rec_ts, current_ts, lang)
                 if age:
                     meta_parts.append(age)
+            prov_src = str(prov.get("source") or "").strip().lower()
+            if prov_src in ("worker", "auto_file", "export", "artifact", "cli"):
+                meta_parts.append(t(f"files.source.{prov_src}", lang))
+            raw_tid = prov.get("thread_id")
+            if isinstance(raw_tid, int) and raw_tid > 0:
+                t_disp = topic_names.get(raw_tid) or f"#{raw_tid}"
+                meta_parts.append(bidi_ltr(html.escape(t_disp)))
+            if prov.get("space"):
+                meta_parts.append(html.escape(str(prov["space"])[:30]))
+            ws_path = str(prov.get("workspace_path") or "").strip()
+            if ws_path:
+                meta_parts.append(f"<code>{bidi_ltr(html.escape(ws_path[:48]))}</code>")
+
             lines.append(
                 t(
                     "files.row",
@@ -477,23 +626,33 @@ class HistoryCommands:
                     meta=" · ".join(meta_parts),
                 )
             )
-            pair.append(
-                {
-                    "text": f"📄 {format_digits(num, lang)}. {_short_button_text(raw_name, 16)}",
-                    "data": f"file:{global_idx}",
-                }
+            short_btn = _short_button_text(raw_name, 16)
+            rows.append(
+                [
+                    {
+                        "text": f"📄 {format_digits(num, lang)}. {short_btn}",
+                        "data": f"file:{rev_idx}",
+                    },
+                    {"text": "ℹ️", "data": f"file:info:{rev_idx}"},
+                ]
             )
-            if len(pair) == 2:
-                rows.append(pair)
-                pair = []
-        if pair:
-            rows.append(pair)
+        rows.append(filter_row)
+        older_data = (
+            f"files:f:{eff_qid}:{eff_kind}:{cur_page + 1}"
+            if is_filtered
+            else f"files:p:{cur_page + 1}"
+        )
+        newer_data = (
+            f"files:f:{eff_qid}:{eff_kind}:{cur_page - 1}"
+            if is_filtered
+            else f"files:p:{cur_page - 1}"
+        )
         pager = _pager_row(
             cur_page,
             total_pages,
             lang,
-            older_data=f"files:p:{cur_page + 1}",
-            newer_data=f"files:p:{cur_page - 1}",
+            older_data=older_data,
+            newer_data=newer_data,
         )
         if pager:
             rows.append(pager)
@@ -505,11 +664,126 @@ class HistoryCommands:
         )
         return text, rows or None
 
+    def render_file_detail(
+        self,
+        rev_idx: int,
+        lang: str,
+        *,
+        now: float | None = None,
+    ) -> tuple[str, ButtonRows] | None:
+        """Render full metadata/provenance card for one `/files` library item."""
+        files = self.ctx.store.read_jsonl(self.ctx.store.paths.sent_files, limit=200)
+        rev = list(reversed(files))
+        if rev_idx < 0 or rev_idx >= len(rev):
+            return None
+        current_ts = now if now is not None else time.time()
+        rec = rev[rev_idx]
+        prov_map, topic_names = self._files_meta_maps()
+        fid = str(rec.get("file_id") or "")
+        prov = prov_map.get(fid, {})
+        settings = self.ctx.store.get_settings()
+        zone, _tz_name, _ = resolve_owner_timezone(settings, self.ctx.config.timezone)
+
+        raw_name = str(rec.get("name") or t("files.default_name", lang))
+        rec_kind = str(rec.get("kind") or "document")
+        kind_key = (
+            f"files.kind.{rec_kind}"
+            if rec_kind
+            in ("document", "photo", "video", "animation", "audio", "voice", "video_note")
+            else "files.kind.document"
+        )
+        meta_parts = [t(kind_key, lang)]
+        sz_str = _format_file_size(rec.get("size"))
+        if sz_str:
+            meta_parts.append(bidi_ltr(sz_str))
+        rec_ts = rec.get("ts")
+        if isinstance(rec_ts, (int, float)) and not isinstance(rec_ts, bool) and rec_ts > 0:
+            meta_parts.append(bidi_ltr(format_local_time(float(rec_ts), zone, "%Y-%m-%d %H:%M")))
+            age = format_relative_age(rec_ts, current_ts, lang)
+            if age:
+                meta_parts.append(age)
+
+        lines: list[str] = [
+            t("files.detail.title", lang, name=html.escape(raw_name[:120])),
+            " · ".join(meta_parts),
+        ]
+        prov_src = str(prov.get("source") or "").strip().lower()
+        if prov_src in ("worker", "auto_file", "export", "artifact", "cli"):
+            lines.append(t("files.detail.source", lang, source=t(f"files.source.{prov_src}", lang)))
+        raw_tid = prov.get("thread_id")
+        if isinstance(raw_tid, int) and raw_tid > 0:
+            t_disp = topic_names.get(raw_tid) or f"#{raw_tid}"
+            lines.append(t("files.detail.topic", lang, topic=bidi_ltr(html.escape(t_disp))))
+        if prov.get("space"):
+            lines.append(t("files.detail.space", lang, space=html.escape(str(prov["space"]))))
+        if prov.get("workspace_path"):
+            lines.append(
+                t(
+                    "files.detail.path",
+                    lang,
+                    path=f"<code>{bidi_ltr(html.escape(str(prov['workspace_path'])))}</code>",
+                )
+            )
+        caption = str(rec.get("caption") or "").strip()
+        if caption:
+            lines.append(t("files.detail.caption", lang, caption=html.escape(caption[:200])))
+
+        action_row: list[InlineButton] = [
+            {"text": t("files.btn.resend", lang), "data": f"file:{rev_idx}"}
+        ]
+        app_url = str(prov.get("app_url") or "").strip()
+        if app_url:
+            action_row.append({"text": t("files.btn.open", lang), "url": app_url})
+        rows: ButtonRows = [
+            action_row,
+            [{"text": t("files.btn.back", lang), "data": "files:p:0"}],
+        ]
+        return "\n".join(lines), rows
+
     def _cmd_files(
-        self, _msg: Mapping[str, Any], chat_id: int | str, _args: str, lang: str
+        self, _msg: Mapping[str, Any], chat_id: int | str, args: str, lang: str
     ) -> list[InboxItem]:
-        text, buttons = self.render_files_page(lang, page=0)
+        kind, query = parse_files_filters(args)
+        text, buttons = self.render_files_page(lang, page=0, kind=kind, query=query)
         self.ctx.send_local(chat_id, text, buttons=buttons)
+        return []
+
+    def _cmd_muse(
+        self, msg: Mapping[str, Any], chat_id: int | str, args: str, lang: str
+    ) -> list[InboxItem]:
+        """Handle `/muse [spaces|goals|artifacts|thread [ref]|sync]`."""
+        parts = args.strip().split(None, 1)
+        sub = parts[0].lower() if parts else ""
+        rest = parts[1].strip() if len(parts) > 1 else ""
+        mc = self.ctx.muse_continuity
+        if sub in ("spaces", "goals", "artifacts"):
+            body, rows = mc.render_tab(sub, lang, page=0)
+            self.ctx.send_local(chat_id, body, buttons=rows)
+            return []
+        if sub == "sync":
+            self.ctx.send_local(chat_id, t("muse.sync.queued", lang))
+            return [
+                {
+                    "type": "muse_sync",
+                    "chat_id": self.ctx.config.owner_id,
+                    "message_id": None,
+                    "text": "Sync Muse spaces, goals, and artifacts using tg.py muse-sync",
+                    "muse_action": {"action": "sync"},
+                    "thinking": "bubble",
+                }
+            ]
+        if sub == "thread":
+            tid = (
+                self._resolve_topic_ref(chat_id, rest)
+                if rest
+                else _positive_thread_id(msg.get("message_thread_id"))
+            )
+            t_name = self.ctx.topic_projects.topic_name(chat_id, tid) if tid else ""
+            body, rows = mc.render_thread_continuity(tid, lang, topic_name=t_name)
+            self.ctx.send_local(chat_id, body, buttons=rows)
+            return []
+        body, rows = mc.render_home(lang)
+        self.ctx.send_local(chat_id, body, buttons=rows)
         return []
 
     def _days_chip_label(self, days: int, since_ts: float | None, zone: ZoneInfo, lang: str) -> str:
@@ -823,10 +1097,20 @@ class HistoryCommands:
                 err_cls, lang, message_safe=True, retry_data="cmd:export"
             )
             self.ctx.send_local(chat_id, body, buttons=btns)
+        else:
+            exp_fid = extract_file_id(res)
+            if exp_fid:
+                self.ctx.muse_continuity.record_file_provenance(
+                    exp_fid,
+                    source="export",
+                    workspace_path=export_path.name,
+                    thread_id=_positive_thread_id(msg.get("message_thread_id")),
+                    name=export_path.name,
+                )
         return []
 
     def render_saved_view(self, lang: str) -> tuple[str, ButtonRows | None]:
-        """Render `/saved` list with confirmation-gated delete buttons."""
+        """Render `/saved` list with promote-to-Muse and confirmation-gated delete buttons."""
         saved = self.ctx.store.read_list(self.ctx.store.paths.saved)
         if not saved:
             return t("saved.empty", lang), None
@@ -846,6 +1130,7 @@ class HistoryCommands:
                 [
                     {"text": f"⭐ {num_s}. {short}", "data": f"sv:{token}"},
                     {"text": "🗑", "data": f"svd:ask:{token}"},
+                    {"text": "📝", "data": f"muse:sv:{token}"},
                 ]
             )
         body = t("saved.title", lang) + ("\n" + "\n".join(lines) if lines else "")

@@ -124,6 +124,7 @@ _PERSISTENT_PREFIXES: tuple[str, ...] = (
     "dash:",
     "topic:",
     "dig:",
+    "muse:",
 )
 
 _PRIVATE_ONLY_CALLBACK_PREFIXES: tuple[str, ...] = (
@@ -158,6 +159,7 @@ _PRIVATE_ONLY_CALLBACK_PREFIXES: tuple[str, ...] = (
     "dash:",
     "topic:",
     "dig:",
+    "muse:",
 )
 
 
@@ -424,7 +426,7 @@ class CallbackHandler:
         if data.startswith("find:"):
             return self._handle_find_page(chat_id, msg_id, data[5:])
         if data.startswith("file:"):
-            return self._handle_file_resend(chat_id, data[5:])
+            return self._handle_file_resend(chat_id, data[5:], msg_id=msg_id)
         if data.startswith("jump:"):
             target = _parse_non_negative_int(data[5:])
             if target is not None:
@@ -448,6 +450,8 @@ class CallbackHandler:
             return self._handle_topic_action(chat_id, msg_id, data)
         if data.startswith("dig:"):
             return self._handle_digest_action(chat_id, msg_id, data)
+        if data.startswith("muse:"):
+            return self._handle_muse_action(chat_id, msg_id, data, thread_id=ctx.thread_id)
         if data.startswith("rem:"):
             return self._handle_reminder(chat_id, msg_id, data, msg=msg)
         if data.startswith("appr:"):
@@ -1277,15 +1281,32 @@ class CallbackHandler:
 
     def _handle_files_page(self, chat_id: int | str, msg_id: Any, tail: str) -> list[InboxItem]:
         lang = self._lang()
-        if not tail.startswith("p:"):
-            self.commands.send_local(chat_id, t("callback.stale", lang))
+        if tail.startswith("p:"):
+            page = _parse_non_negative_int(tail[2:])
+            if page is None:
+                self.commands.send_local(chat_id, t("callback.stale", lang))
+                return []
+            text, buttons = self.commands.history_cmds.render_files_page(lang, page=page)
+            self._edit_or_send(chat_id, msg_id, text, buttons)
             return []
-        page = _parse_non_negative_int(tail[2:])
-        if page is None:
-            self.commands.send_local(chat_id, t("callback.stale", lang))
+        if tail.startswith("f:"):
+            parts = tail[2:].split(":")
+            if len(parts) != 3:
+                self.commands.send_local(chat_id, t("callback.stale", lang))
+                return []
+            qid, kind, raw_page = parts
+            page = _parse_non_negative_int(raw_page)
+            if page is None or kind not in ("all", "document", "photo", "video", "audio", "voice"):
+                self.commands.send_local(chat_id, t("callback.stale", lang))
+                return []
+            cached = self.commands.history_cmds.lookup_files_state(qid)
+            query = cached.query if cached is not None else ""
+            text, buttons = self.commands.history_cmds.render_files_page(
+                lang, page=page, kind=kind, query=query, qid=qid
+            )
+            self._edit_or_send(chat_id, msg_id, text, buttons)
             return []
-        text, buttons = self.commands.history_cmds.render_files_page(lang, page=page)
-        self._edit_or_send(chat_id, msg_id, text, buttons)
+        self.commands.send_local(chat_id, t("callback.stale", lang))
         return []
 
     def _handle_history_page(
@@ -1617,7 +1638,16 @@ class CallbackHandler:
                 },
             )
         else:
-            self.commands.send_local(chat_id, html.escape(str(rec.get("text") or "")))
+            self.commands.send_local(
+                chat_id,
+                html.escape(str(rec.get("text") or "")),
+                buttons=[
+                    [
+                        {"text": t("muse.btn.to_note", lang), "data": f"muse:svnote:{saved_id}"},
+                        {"text": t("muse.btn.to_space", lang), "data": f"muse:svspace:{saved_id}"},
+                    ]
+                ],
+            )
         return []
 
     def _handle_prompt_action(self, chat_id: int | str, msg_id: Any, data: str) -> list[InboxItem]:
@@ -1702,10 +1732,24 @@ class CallbackHandler:
         self.commands.send_local(chat_id, t("prompts.missing", lang))
         return []
 
-    def _handle_file_resend(self, chat_id: int | str, raw_idx: str) -> list[InboxItem]:
+    def _handle_file_resend(
+        self, chat_id: int | str, raw_idx: str, *, msg_id: Any = None
+    ) -> list[InboxItem]:
         lang = self._lang()
+        if raw_idx.startswith("info:"):
+            info_idx = _parse_non_negative_int(raw_idx[5:])
+            if info_idx is None:
+                self.commands.send_local(chat_id, t("callback.stale", lang))
+                return []
+            detail = self.commands.history_cmds.render_file_detail(info_idx, lang)
+            if detail is None:
+                self.commands.send_local(chat_id, t("files.missing", lang))
+                return []
+            body, rows = detail
+            self._edit_or_send(chat_id, msg_id, body, rows)
+            return []
         idx = _parse_non_negative_int(raw_idx)
-        files = self.store.read_jsonl(self.store.paths.sent_files, limit=100)
+        files = self.store.read_jsonl(self.store.paths.sent_files, limit=200)
         rev = list(reversed(files))
         if idx is None or idx >= len(rev):
             self.commands.send_local(chat_id, t("files.missing", lang))
@@ -2552,5 +2596,126 @@ class CallbackHandler:
             digest.mute_today()
             self._edit_or_send(chat_id, msg_id, t("digest.muted_today", lang), [])
             return []
+        self.commands.send_local(chat_id, t("callback.stale", lang))
+        return []
+
+    def _lookup_saved_record(self, saved_id: str) -> dict[str, Any] | None:
+        saved = self.store.read_list(self.store.paths.saved)
+        for item in saved:
+            if isinstance(item, Mapping) and str(item.get("id") or "") == saved_id:
+                return dict(item)
+        parsed = _parse_non_negative_int(saved_id)
+        if parsed is not None and parsed < len(saved) and isinstance(saved[parsed], Mapping):
+            return dict(saved[parsed])
+        return None
+
+    def _handle_muse_action(
+        self,
+        chat_id: int | str,
+        msg_id: Any,
+        data: str,
+        *,
+        thread_id: int | None = None,
+    ) -> list[InboxItem]:
+        lang = self._lang()
+        mc = self.commands.muse_continuity
+        if data == "muse:home":
+            body, rows = mc.render_home(lang)
+            self._edit_or_send(chat_id, msg_id, body, rows)
+            return []
+        if data == "muse:sync":
+            self.commands.send_local(chat_id, t("muse.sync.queued", lang))
+            return [
+                {
+                    "type": "muse_sync",
+                    "chat_id": self.config.owner_id,
+                    "message_id": None,
+                    "text": "Sync Muse spaces, goals, and artifacts using tg.py muse-sync",
+                    "muse_action": {"action": "sync"},
+                    "thinking": "bubble",
+                }
+            ]
+        parts = data.split(":")
+        if len(parts) == 4 and parts[1] == "tab" and parts[2] in ("spaces", "goals", "artifacts"):
+            page = _parse_non_negative_int(parts[3])
+            if page is None:
+                self.commands.send_local(chat_id, t("callback.stale", lang))
+                return []
+            body, rows = mc.render_tab(parts[2], lang, page=page)
+            self._edit_or_send(chat_id, msg_id, body, rows)
+            return []
+        if len(parts) == 3 and parts[1] == "send" and parts[2]:
+            notice, items = mc.send_artifact_to_telegram(
+                chat_id,
+                parts[2],
+                lang,
+                send_media_fn=self.commands.ctx.send_media_fn,
+            )
+            if notice:
+                self.commands.send_local(chat_id, notice)
+            return items
+        if len(parts) == 3 and parts[1] == "thread":
+            raw_tid = _parse_non_negative_int(parts[2])
+            if raw_tid is None:
+                self.commands.send_local(chat_id, t("callback.stale", lang))
+                return []
+            eff_tid = raw_tid if raw_tid > 0 else thread_id
+            t_name = self.commands.topic_projects.topic_name(chat_id, eff_tid) if eff_tid else ""
+            body, rows = mc.render_thread_continuity(eff_tid, lang, topic_name=t_name)
+            self._edit_or_send(chat_id, msg_id, body, rows)
+            return []
+        if len(parts) == 3 and parts[1] == "handoff":
+            raw_tid = _parse_non_negative_int(parts[2])
+            if raw_tid is None:
+                self.commands.send_local(chat_id, t("callback.stale", lang))
+                return []
+            eff_tid = raw_tid if raw_tid > 0 else thread_id
+            self.commands.send_local(chat_id, t("muse.thread.handoff_queued", lang))
+            return [
+                {
+                    "type": "continue_in_app",
+                    "chat_id": self.config.owner_id,
+                    "message_id": None,
+                    "message_thread_id": eff_tid,
+                    "text": "Continue this Telegram thread in the Muse app and link it back",
+                    "muse_action": {"action": "continue_in_app", "thread_id": eff_tid},
+                    "thinking": "bubble",
+                }
+            ]
+        if len(parts) == 3 and parts[1] == "sv" and parts[2]:
+            rec = self._lookup_saved_record(parts[2])
+            if rec is None:
+                self.commands.send_local(chat_id, t("saved.missing", lang))
+                return []
+            preview = " ".join(str(rec.get("text") or "").split())[:100]
+            body, rows = mc.build_saved_promote_prompt(parts[2], preview, lang)
+            self._edit_or_send(chat_id, msg_id, body, rows)
+            return []
+        if len(parts) == 3 and parts[1] == "svnote" and parts[2]:
+            rec = self._lookup_saved_record(parts[2])
+            if rec is None:
+                self.commands.send_local(chat_id, t("saved.missing", lang))
+                return []
+            notice, items = mc.promote_saved_to_muse(rec, parts[2], target_kind="note", lang=lang)
+            self.commands.send_local(chat_id, notice)
+            return items
+        if len(parts) == 3 and parts[1] == "svspace" and parts[2]:
+            rec = self._lookup_saved_record(parts[2])
+            if rec is None:
+                self.commands.send_local(chat_id, t("saved.missing", lang))
+                return []
+            body, rows = mc.build_saved_space_picker(parts[2], lang)
+            self._edit_or_send(chat_id, msg_id, body, rows)
+            return []
+        if len(parts) == 4 and parts[1] == "svsp" and parts[2] and parts[3]:
+            rec = self._lookup_saved_record(parts[2])
+            if rec is None:
+                self.commands.send_local(chat_id, t("saved.missing", lang))
+                return []
+            notice, items = mc.promote_saved_to_muse(
+                rec, parts[2], target_kind="space", space_id=parts[3], lang=lang
+            )
+            self.commands.send_local(chat_id, notice)
+            return items
         self.commands.send_local(chat_id, t("callback.stale", lang))
         return []
