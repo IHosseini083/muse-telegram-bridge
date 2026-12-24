@@ -13,6 +13,7 @@ from __future__ import annotations
 import contextlib
 import copy
 import gzip
+import hashlib
 import json
 import logging
 import os
@@ -2710,6 +2711,101 @@ class StateStore:
         """Return True if `chat_id:message_id` is still waiting in inbox or overflow queue."""
         return task_key(chat_id, message_id) in self.inbox_key_set()
 
+    @staticmethod
+    def queued_item_token(item: Mapping[str, Any]) -> str:
+        """Return a deterministic short token (<= 48 ASCII bytes) identifying a queued item."""
+        cid = item.get("chat_id")
+        mid = item.get("message_id")
+        if cid is not None and mid is not None:
+            tk = task_key(cid, mid)
+            if len(tk.encode("utf-8")) <= 48 and "\n" not in tk and " " not in tk:
+                return tk
+        raw_idem = item.get("idempotency_key")
+        if isinstance(raw_idem, str) and raw_idem.strip():
+            basis = raw_idem.strip()
+        else:
+            basis = json.dumps(dict(item), ensure_ascii=False, sort_keys=True)
+        return "h_" + hashlib.sha256(basis.encode("utf-8", errors="replace")).hexdigest()[:16]
+
+    def _read_queue_file_unlocked(self, path: Path) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        for raw in self._read_jsonl_lines_unlocked(path):
+            try:
+                parsed = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(parsed, dict):
+                rows.append(parsed)
+        return rows
+
+    def list_queued_items(self) -> tuple[list[dict[str, Any]], int]:
+        """Return `(fifo_items, overflow_count)` atomically under `inbox.lock`."""
+        with file_lock(self._lock_for(self.paths.inbox, self.paths.inbox_lock)):
+            primary = self._read_queue_file_unlocked(self.paths.inbox)
+            overflow = self._read_queue_file_unlocked(self.paths.inbox_overflow)
+        return primary + overflow, len(overflow)
+
+    def remove_queued_item(self, target_token: str) -> dict[str, Any] | None:
+        """Atomically remove one queued item from inbox or overflow; promote overflow if needed."""
+        token = str(target_token or "").strip()
+        if not token:
+            return None
+        cap = max(1, self.config.limits.inbox_max_items)
+        with file_lock(self._lock_for(self.paths.inbox, self.paths.inbox_lock)):
+            for is_primary, path in (
+                (True, self.paths.inbox),
+                (False, self.paths.inbox_overflow),
+            ):
+                lines = self._read_jsonl_lines_unlocked(path)
+                if not lines:
+                    continue
+                kept: list[str] = []
+                removed: dict[str, Any] | None = None
+                for line in lines:
+                    if removed is None:
+                        try:
+                            parsed = json.loads(line)
+                        except json.JSONDecodeError:
+                            kept.append(line)
+                            continue
+                        if isinstance(parsed, dict):
+                            cid = parsed.get("chat_id")
+                            mid = parsed.get("message_id")
+                            tk = task_key(cid, mid) if cid is not None and mid is not None else ""
+                            idem = self._extract_item_idem_key(parsed) or ""
+                            if token in (self.queued_item_token(parsed), tk, idem):
+                                removed = parsed
+                                continue
+                    kept.append(line)
+                if removed is not None:
+                    if kept:
+                        self.atomic_write_text(path, "\n".join(kept) + "\n")
+                    elif is_primary:
+                        self.atomic_write_text(path, "")
+                    else:
+                        with contextlib.suppress(OSError):
+                            path.unlink()
+                    self.invalidate_cache(path)
+                    if is_primary:
+                        self._promote_overflow_unlocked(cap)
+                        self.invalidate_cache(self.paths.inbox)
+                        self.invalidate_cache(self.paths.inbox_overflow)
+                    return removed
+        return None
+
+    def clear_queued_items(self) -> list[dict[str, Any]]:
+        """Atomically clear all waiting items from `inbox.jsonl` and `inbox.overflow.jsonl`."""
+        with file_lock(self._lock_for(self.paths.inbox, self.paths.inbox_lock)):
+            removed = self._read_queue_file_unlocked(self.paths.inbox)
+            removed.extend(self._read_queue_file_unlocked(self.paths.inbox_overflow))
+            if self.paths.inbox.exists():
+                self.atomic_write_text(self.paths.inbox, "")
+            with contextlib.suppress(OSError):
+                self.paths.inbox_overflow.unlink()
+            self.invalidate_cache(self.paths.inbox)
+            self.invalidate_cache(self.paths.inbox_overflow)
+        return removed
+
     def read_muse_presence(self) -> dict[str, Any]:
         """Read verified Muse-side presence metadata from `muse_presence.json`."""
         return self.read_dict(self.paths.muse_presence)
@@ -2740,6 +2836,100 @@ class StateStore:
 
         self.update_dict(self.paths.muse_presence, _apply)
         return shown_now[0]
+
+    def record_wake_batch(
+        self,
+        count: int,
+        *,
+        asleep_count: int = 0,
+        now: float | None = None,
+        window_s: float = 600.0,
+    ) -> dict[str, Any]:
+        """Accumulate a wake batch notice in `muse_presence.json` within `window_s`."""
+        current_ts = float(now) if now is not None else time.time()
+        add_n = max(0, int(count))
+        add_asleep = max(0, int(asleep_count))
+        result_box: list[dict[str, Any]] = []
+
+        def _apply(cur: dict[str, Any]) -> dict[str, Any]:
+            prev = cur.get("pending_wake_batch")
+            if isinstance(prev, Mapping):
+                last_ts = float(prev.get("last_ts") or 0.0)
+                if (current_ts - last_ts) <= window_s:
+                    batch = {
+                        "first_ts": float(prev.get("first_ts") or current_ts),
+                        "last_ts": current_ts,
+                        "count": int(prev.get("count") or 0) + add_n,
+                        "asleep_count": int(prev.get("asleep_count") or 0) + add_asleep,
+                    }
+                    result_box.append(batch)
+                    return {**cur, "pending_wake_batch": batch}
+            batch = {
+                "first_ts": current_ts,
+                "last_ts": current_ts,
+                "count": add_n,
+                "asleep_count": add_asleep,
+            }
+            result_box.append(batch)
+            return {**cur, "pending_wake_batch": batch}
+
+        self.update_dict(self.paths.muse_presence, _apply)
+        return result_box[0] if result_box else {}
+
+    def pop_wake_batch(
+        self, *, now: float | None = None, max_age_s: float = 600.0
+    ) -> dict[str, Any] | None:
+        """Pop any pending wake batch notice; returns None with zero disk writes when absent."""
+        cached = self.read_muse_presence()
+        if not cached.get("pending_wake_batch"):
+            return None
+        current_ts = float(now) if now is not None else time.time()
+        popped_box: list[dict[str, Any] | None] = [None]
+
+        def _apply(cur: dict[str, Any]) -> dict[str, Any]:
+            raw = cur.get("pending_wake_batch")
+            if not raw:
+                return cur
+            out = dict(cur)
+            out.pop("pending_wake_batch", None)
+            if isinstance(raw, Mapping):
+                last_ts = float(raw.get("last_ts") or 0.0)
+                if (current_ts - last_ts) <= max_age_s:
+                    popped_box[0] = dict(raw)
+            return out
+
+        self.update_dict(self.paths.muse_presence, _apply)
+        return popped_box[0]
+
+    def claim_asleep_ack(self, cooldown_s: float, *, now: float | None = None) -> bool:
+        """Rate-limit quiet-mode asleep acks; returns True and stamps timestamp if allowed."""
+        current_ts = float(now) if now is not None else time.time()
+        allowed = [False]
+
+        def _apply(cur: dict[str, Any]) -> dict[str, Any]:
+            prev_ts = float(cur.get("last_asleep_ack_ts") or 0.0)
+            if prev_ts > 0.0 and (current_ts - prev_ts) < cooldown_s:
+                return cur
+            allowed[0] = True
+            return {**cur, "last_asleep_ack_ts": current_ts}
+
+        self.update_dict(self.paths.muse_presence, _apply)
+        return allowed[0]
+
+    def clear_asleep_ack(self) -> None:
+        """Reset asleep-ack cooldown after verified Muse activity (no-op when absent)."""
+        cached = self.read_muse_presence()
+        if "last_asleep_ack_ts" not in cached:
+            return
+
+        def _apply(cur: dict[str, Any]) -> dict[str, Any]:
+            if "last_asleep_ack_ts" not in cur:
+                return cur
+            out = dict(cur)
+            out.pop("last_asleep_ack_ts", None)
+            return out
+
+        self.update_dict(self.paths.muse_presence, _apply)
 
     def _prune_ttl_map(self, path: Path, ttl: float, now: float) -> None:
         if not path.exists():

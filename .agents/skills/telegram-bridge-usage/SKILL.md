@@ -55,7 +55,14 @@ $TG code --chat "$CHAT_ID" --path ./script.py --title "script.py" --reply-to "$M
 $TG photo --chat "$CHAT_ID" --path /tmp/out.png --caption "<b>Preview</b>" --reply-to "$MSG_ID"
 $TG album --chat "$CHAT_ID" --paths /tmp/a.png /tmp/b.png --caption "<b>Results</b>" --reply-to "$MSG_ID"
 $TG download --file-id "$FILE_ID" --out /tmp/tg_in.pdf
+printf 'Transcribed voice text' | $TG transcript --chat "$CHAT_ID" --text - --reply-to "$MSG_ID" --duration 42
 ```
+
+### Phase 6A-1 Inbox Fields & Wake Batching
+- `quick_action`: `"summarize" | "extract" | "translate" | "send"` from document/forward quick menus (`qm:`).
+- `quick_menu_attached`: `true` when follow-up text attached to a recent document (`reply_document`) or forwarded message (`attached_forward_text`, optional `forwarded_from`).
+- `transcript_action`: `"summarize" | "reply"` from a voice transcript echo button (`trn:`).
+- `queued_while_asleep`: `true` when the item was queued while Muse was not verified online; draining ≥ 2 queued user messages on wake emits one silent wake-batch notice via `health_tick()`.
 
 ### Non-blocking Approvals, Secure Links, & Reminders
 ```bash

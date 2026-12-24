@@ -45,6 +45,8 @@ class MusePresenceState(TypedDict, total=False):
     last_short_desc_state: str
     last_short_desc_ts: float
     busy_tip_shown: bool
+    pending_wake_batch: dict[str, Any]
+    last_asleep_ack_ts: float
 
 
 class WorkerPrefs(TypedDict, total=False):
@@ -123,6 +125,11 @@ class InboxItem(TypedDict, total=False):
     suggested: bool
     image_action: str
     photo_attached: bool
+    quick_action: str
+    quick_menu_attached: bool
+    attached_forward_text: str
+    transcript_action: str
+    queued_while_asleep: bool
     template: str
     concurrent: bool
     active_task_id: str

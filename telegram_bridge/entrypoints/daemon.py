@@ -425,6 +425,28 @@ class ListenerDaemon:
                 )
             self._stop_event.wait(self.config.timing.watchdog_notify_interval_s)
 
+    def flush_wake_batch_notice(
+        self, now: float | None = None, *, timeout: int | None = None
+    ) -> bool:
+        """Send one silent summary notice when >=2 queued messages were drained together on wake."""
+        current_ts = now if now is not None else time.time()
+        batch = self.store.pop_wake_batch(now=current_ts, max_age_s=600.0)
+        if not isinstance(batch, Mapping):
+            return False
+        count = int(batch.get("count") or 0)
+        if count < 2:
+            return False
+        from telegram_bridge.presentation.i18n import format_digits
+
+        ui_lang = self.language.resolve()
+        self.commands.send_local(
+            self.config.owner_id,
+            t("queue.wake_batch", ui_lang, count=format_digits(count, ui_lang)),
+            silent=True,
+            timeout=timeout,
+        )
+        return True
+
     def health_tick(self, now: float | None = None) -> None:
         """Run one maintenance cycle with short bounded timeouts on non-critical API calls."""
         current_ts = now if now is not None else time.time()
@@ -483,6 +505,9 @@ class ListenerDaemon:
         # Opt-in auto-update check on verified wake (off by default, interval-gated, quiet errors).
         if presence_snap.muse_verified_online:
             self._maybe_auto_update(current_ts)
+
+        # Deliver at most one silent wake-batch notice when >=2 queued messages were picked up.
+        self.flush_wake_batch_notice(current_ts, timeout=api_timeout)
 
         if current_ts - self._last_rotate_ts > self.config.timing.rotate_interval_s:
             self._last_rotate_ts = current_ts

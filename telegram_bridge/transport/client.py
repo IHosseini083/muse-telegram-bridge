@@ -273,14 +273,16 @@ class _HTTPSConnectionPool:
                     timeout=timeout,
                     context=self._ssl_ctx,
                 )
-                headers = {}
+                headers: dict[str, str] = {}
                 if parsed.username:
                     import base64
 
-                    raw = f"{urllib.parse.unquote(parsed.username)}:{urllib.parse.unquote(parsed.password or '')}"
-                    headers["Proxy-Authorization"] = "Basic " + base64.b64encode(
-                        raw.encode()
-                    ).decode()
+                    user = urllib.parse.unquote(parsed.username)
+                    password = urllib.parse.unquote(parsed.password or "")
+                    raw = f"{user}:{password}"
+                    headers["Proxy-Authorization"] = (
+                        "Basic " + base64.b64encode(raw.encode()).decode()
+                    )
                 conn.set_tunnel(host, port=port, headers=headers)
                 return conn
         return http.client.HTTPSConnection(host, port=port, timeout=timeout, context=self._ssl_ctx)

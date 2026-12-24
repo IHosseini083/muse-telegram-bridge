@@ -23,6 +23,7 @@ from telegram_bridge.config import (
     normalize_bool_setting,
     normalize_status_verbosity,
     normalize_update_check_interval_hours,
+    task_key,
 )
 from telegram_bridge.domain.approvals import ApprovalService
 from telegram_bridge.domain.commands import PRIVATE_ONLY_COMMANDS, CommandHandler
@@ -36,11 +37,12 @@ from telegram_bridge.domain.reminders import ReminderService
 from telegram_bridge.domain.voice import check_voice_delivery_ready
 from telegram_bridge.errors import ValidationError, classify_api_error
 from telegram_bridge.logging_utils import get_logger, log_event
-from telegram_bridge.models import ButtonRows, CallbackContext, InboxItem
+from telegram_bridge.models import ButtonRows, CallbackContext, DocumentMeta, InboxItem
 from telegram_bridge.presentation.error_ui import format_user_error
 from telegram_bridge.presentation.i18n import (
     LANGUAGE_MODES,
     bidi_ltr,
+    format_digits,
     format_language_mode_label,
     t,
 )
@@ -84,6 +86,9 @@ _PERSISTENT_PREFIXES: tuple[str, ...] = (
     "rem:",
     "undo:",
     "img:",
+    "trn:",
+    "qm:",
+    "q:",
     "mode:",
     "panel:",
     "hb:",
@@ -123,6 +128,8 @@ _PRIVATE_ONLY_CALLBACK_PREFIXES: tuple[str, ...] = (
     "save:",
     "priv:",
     "onb:",
+    "qm:",
+    "q:",
 )
 
 
@@ -180,6 +187,8 @@ class CallbackHandler:
 
     def _is_private_only_callback(self, data: str) -> bool:
         if data.startswith(_PRIVATE_ONLY_CALLBACK_PREFIXES):
+            return True
+        if data.startswith("trn:save:"):
             return True
         if data.startswith("cmd:"):
             cmd = "/" + data[4:].split(None, 1)[0].split("@")[0].lower()
@@ -399,6 +408,12 @@ class CallbackHandler:
             return self._handle_undo(chat_id, msg_id, data[5:])
         if data.startswith("img:"):
             return self._handle_photo_menu(chat_id, msg_id, data)
+        if data.startswith("trn:"):
+            return self._handle_transcript_action(chat_id, msg_id, data)
+        if data.startswith("qm:"):
+            return self._handle_quick_menu(chat_id, msg_id, data)
+        if data.startswith("q:"):
+            return self._handle_queue_action(chat_id, msg_id, data)
         if data.startswith("rem:"):
             return self._handle_reminder(chat_id, msg_id, data)
         if data.startswith("appr:"):
@@ -1775,6 +1790,219 @@ class CallbackHandler:
             )
             text, buttons = render_privacy_view(self.store, self.config.timezone, lang)
             _render_or_edit(f"{notice}\n\n{text}", buttons)
+            return []
+
+        self.commands.send_local(chat_id, t("callback.stale", lang))
+        return []
+
+    def _handle_transcript_action(
+        self, chat_id: int | str, msg_id: Any, data: str
+    ) -> list[InboxItem]:
+        lang = self._lang()
+        parts = data.split(":", 2)
+        if len(parts) != 3:
+            self.commands.send_local(chat_id, t("callback.stale", lang))
+            return []
+        _, act, tid = parts
+        if act not in ("sum", "reply", "save") or not tid:
+            self.commands.send_local(chat_id, t("callback.stale", lang))
+            return []
+
+        rec = self.store.read_dict(self.store.paths.transcripts).get(tid)
+        now = time.time()
+        if (
+            not isinstance(rec, Mapping)
+            or str(rec.get("chat_id", "")) != str(chat_id)
+            or (now - float(rec.get("ts") or 0.0)) >= self.config.timing.transcript_ttl_s
+        ):
+            self.commands.send_local(chat_id, t("callback.stale", lang))
+            return []
+        transcript_text = str(rec.get("text") or "").strip()
+        if not transcript_text:
+            self.commands.send_local(chat_id, t("callback.stale", lang))
+            return []
+
+        if act == "save":
+            entry = {
+                "id": uuid.uuid4().hex[:8],
+                "text": transcript_text,
+                "message_id": rec.get("reply_to") or msg_id,
+                "chat_id": chat_id,
+                "ts": now,
+            }
+            cap = self.config.limits.saved_max_items
+            self.store.update_list(
+                self.store.paths.saved,
+                lambda cur: [*cur, entry][-cap:],
+            )
+            self.commands.send_local(chat_id, t("saved.added", lang))
+            return []
+
+        action_name = "summarize" if act == "sum" else "reply"
+        self.commands.send_local(chat_id, t(f"transcript.queued.{act}", lang), reply_to=msg_id)
+        item: InboxItem = {
+            "type": None if str(chat_id) == str(self.config.owner_id) else "group",
+            "chat_id": chat_id,
+            "message_id": msg_id if isinstance(msg_id, int) else rec.get("reply_to"),
+            "text": transcript_text[:4000],
+            "transcript_action": action_name,
+            "thinking": "bubble",
+        }
+        reply_to_mid = rec.get("reply_to")
+        if isinstance(reply_to_mid, int):
+            item["reply_to_message_id"] = reply_to_mid
+        thread_id = rec.get("thread_id")
+        if isinstance(thread_id, int):
+            item["message_thread_id"] = thread_id
+        return [item]
+
+    def _handle_quick_menu(self, chat_id: int | str, msg_id: Any, data: str) -> list[InboxItem]:
+        lang = self._lang()
+        parts = data.split(":", 2)
+        if len(parts) != 3:
+            self.commands.send_local(chat_id, t("callback.stale", lang))
+            return []
+        _, act, raw_mid = parts
+        target_mid = _parse_non_negative_int(raw_mid)
+        if target_mid is None or act not in ("sum", "ext", "tr", "save", "send", "no"):
+            self.commands.send_local(chat_id, t("callback.stale", lang))
+            return []
+
+        now = time.time()
+        reply_ttl = self.config.timing.photo_menu_reply_ttl_s
+        popped: list[dict[str, Any] | None] = [None]
+
+        def _pop(cur: dict[str, Any]) -> dict[str, Any]:
+            rec_raw = cur.get(raw_mid)
+            if isinstance(rec_raw, Mapping):
+                if (
+                    str(rec_raw.get("chat_id", self.config.owner_id)) == str(chat_id)
+                    and (now - float(rec_raw.get("ts") or 0.0)) < reply_ttl
+                ):
+                    popped[0] = dict(rec_raw)
+                return {k: v for k, v in cur.items() if k != raw_mid}
+            return cur
+
+        self.store.update_dict(self.store.paths.quick_menu, _pop)
+        if act == "no":
+            self._edit_or_send(chat_id, msg_id, t("qm.no", lang), [])
+            return []
+        rec = popped[0]
+        if rec is None:
+            self._edit_or_send(chat_id, msg_id, t("callback.stale", lang), [])
+            return []
+
+        kind = str(rec.get("kind") or "")
+        if act == "save":
+            origin = str(rec.get("forwarded_from") or "").strip()
+            if kind == "doc" and isinstance(rec.get("document"), Mapping):
+                doc_name = str(rec["document"].get("file_name") or "file").strip()
+                saved_text = f"📄 {doc_name}" + (f" ({origin})" if origin else "")
+            else:
+                fwd_body = str(rec.get("text") or "").strip()
+                saved_text = fwd_body + (f"\n— {origin}" if origin and fwd_body else origin)
+            entry: dict[str, Any] = {
+                "id": uuid.uuid4().hex[:8],
+                "text": saved_text,
+                "message_id": target_mid,
+                "chat_id": chat_id,
+                "ts": now,
+            }
+            if kind == "doc" and isinstance(rec.get("document"), Mapping):
+                entry["document"] = dict(rec["document"])
+            cap = self.config.limits.saved_max_items
+            self.store.update_list(
+                self.store.paths.saved,
+                lambda cur: [*cur, entry][-cap:],
+            )
+            self._edit_or_send(chat_id, msg_id, t("saved.added", lang), [])
+            return []
+
+        action_map = {
+            "sum": "summarize",
+            "ext": "extract",
+            "tr": "translate",
+            "send": "send",
+        }
+        self._edit_or_send(chat_id, msg_id, t(f"qm.queued.{act}", lang), [])
+        item: InboxItem = {
+            "type": None,
+            "chat_id": chat_id,
+            "message_id": target_mid,
+            "quick_action": action_map[act],
+            "text": str(rec.get("text") or "")[:4000] if kind == "fwd" else "",
+            "thinking": "bubble",
+        }
+        if kind == "doc" and isinstance(rec.get("document"), Mapping):
+            doc_raw = rec["document"]
+            doc_meta: DocumentMeta = {
+                "file_id": str(doc_raw.get("file_id") or ""),
+                "file_name": doc_raw.get("file_name"),
+                "mime_type": doc_raw.get("mime_type"),
+            }
+            item["document"] = doc_meta
+        if rec.get("forwarded_from"):
+            item["forwarded_from"] = str(rec["forwarded_from"])[:200]
+        return [item]
+
+    def _cancel_removed_queued_item(self, item: Mapping[str, Any], lang: str) -> None:
+        rcid = item.get("chat_id")
+        rmid = item.get("message_id")
+        if rcid is None or rmid is None:
+            return
+        self.store.record_cancel(task_key(rcid, rmid))
+        th_state = self.commands.thinking.consume_state(rcid, rmid)
+        self.commands.thinking.finalize_bubble(
+            rcid,
+            th_state,
+            outcome="cancelled",
+            reason=t("status.reason.cancelled_by_owner", lang),
+        )
+        self.store.clear_pending(rcid, rmid)
+
+    def _handle_queue_action(self, chat_id: int | str, msg_id: Any, data: str) -> list[InboxItem]:
+        lang = self._lang()
+        if data == "q:refresh":
+            body, rows = self.commands.status_cmds.render_queue_view(lang)
+            self._edit_or_send(chat_id, msg_id, body, rows)
+            return []
+        if data.startswith("q:c:"):
+            token = data[4:]
+            removed = self.store.remove_queued_item(token)
+            if removed is None:
+                prefix = t("queue.already_drained", lang)
+            else:
+                self._cancel_removed_queued_item(removed, lang)
+                prefix = t("queue.cancelled_one", lang)
+            body, rows = self.commands.status_cmds.render_queue_view(lang)
+            self._edit_or_send(chat_id, msg_id, f"{prefix}\n\n{body}", rows)
+            return []
+        if data == "q:clear_ask":
+            items, _overflow = self.store.list_queued_items()
+            if not items:
+                body, rows = self.commands.status_cmds.render_queue_view(lang)
+                self._edit_or_send(chat_id, msg_id, body, rows)
+                return []
+            confirm_rows: ButtonRows = [
+                [
+                    {"text": t("queue.clear_btn_yes", lang), "data": "q:clear_ok"},
+                    {"text": t("queue.clear_btn_no", lang), "data": "q:refresh"},
+                ]
+            ]
+            self._edit_or_send(
+                chat_id,
+                msg_id,
+                t("queue.clear_confirm", lang, count=format_digits(len(items), lang)),
+                confirm_rows,
+            )
+            return []
+        if data == "q:clear_ok":
+            removed_items = self.store.clear_queued_items()
+            for item in removed_items:
+                self._cancel_removed_queued_item(item, lang)
+            notice = t("queue.cleared_all", lang, count=format_digits(len(removed_items), lang))
+            body, rows = self.commands.status_cmds.render_queue_view(lang)
+            self._edit_or_send(chat_id, msg_id, f"{notice}\n\n{body}", rows)
             return []
 
         self.commands.send_local(chat_id, t("callback.stale", lang))

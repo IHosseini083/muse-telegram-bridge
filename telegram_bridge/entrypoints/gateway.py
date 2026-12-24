@@ -266,6 +266,26 @@ class TelegramGateway:
             rich=rich,
         )
 
+    def send_transcript_echo(
+        self,
+        chat_id: int | str,
+        text: str,
+        *,
+        reply_to: int | str | None = None,
+        thread: int | str | None = None,
+        duration: int | None = None,
+        ring: bool = False,
+    ) -> ApiResponse:
+        """Deliver a voice transcript echo with quick-action buttons."""
+        return self.sender.send_transcript_echo(
+            chat_id,
+            text,
+            reply_to=reply_to,
+            thread=thread,
+            duration=duration,
+            ring=ring,
+        )
+
     def get_commands(self, language_code: str | None = None) -> ApiResponse:
         """Query Telegram `getMyCommands` for a specific `language_code` (or default)."""
         payload: dict[str, Any] = {}

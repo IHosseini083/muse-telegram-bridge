@@ -31,6 +31,8 @@ from telegram_bridge.domain.thinking import ThinkingManager
 from telegram_bridge.domain.voice import (
     download_voice_media,
     extract_voice_media,
+    format_forward_origin,
+    is_forwarded_message,
     precheck_voice_media,
 )
 from telegram_bridge.logging_utils import (
@@ -262,6 +264,8 @@ class UpdateRouter:
         self._voice_queue: queue.Queue[str | None] = queue.Queue()
         self._voice_thread: threading.Thread | None = None
         self._voice_lock = threading.Lock()
+        self._known_asleep_keys: set[str] = set()
+        self._known_asleep_lock = threading.Lock()
 
     def _emit_drop_summary(self, summary: Mapping[str, Any]) -> None:
         suppressed = int(summary.get("suppressed_count") or 0)
@@ -369,6 +373,7 @@ class UpdateRouter:
         msg_id = msg_obj.get("message_id") if isinstance(msg_obj, Mapping) else None
         with correlation_scope(drop_chat_id, msg_id):
             log_event(_LOGGER, logging.INFO, "update_received", update_id=uid, kind=kind)
+            pre_asleep = self.thinking.is_known_asleep()
             out: list[InboxItem] = []
             if kind == "message":
                 msg = update.get("message")
@@ -452,6 +457,15 @@ class UpdateRouter:
             if isinstance(uid, int):
                 for item in out:
                     item.setdefault("update_id", uid)
+            if pre_asleep and out:
+                with self._known_asleep_lock:
+                    if len(self._known_asleep_keys) > 200:
+                        self._known_asleep_keys.clear()
+                    for item in out:
+                        cid = item.get("chat_id")
+                        mid = item.get("message_id")
+                        if cid is not None and mid is not None:
+                            self._known_asleep_keys.add(task_key(cid, mid))
             return out
 
     def _redact_secret_message(self, message: Mapping[str, Any]) -> list[InboxItem]:
@@ -855,13 +869,153 @@ class UpdateRouter:
                 )
                 return []
 
+        # Document without caption (single doc, not part of an album) -> quick menu
+        if (
+            message.get("document")
+            and not caption
+            and not message.get("media_group_id")
+            and not message.get("photo")
+            and chat.get("type") == "private"
+        ):
+            mid = message.get("message_id")
+            doc = message.get("document")
+            if isinstance(mid, int) and isinstance(doc, Mapping):
+                doc_name = str(doc.get("file_name") or "file").strip()[:80]
+                if not self.secret_guard.contains_secret(doc_name):
+                    safe_name = html.escape(doc_name)
+                    if lang == "fa":
+                        safe_name = bidi_ltr(safe_name)
+                    menu_res = self.commands.send_local(
+                        chat_id,
+                        t("doc.menu.prompt", lang, name=safe_name),
+                        reply_to=mid,
+                        buttons=[
+                            [
+                                {"text": t("qm.btn.sum", lang), "data": f"qm:sum:{mid}"},
+                                {"text": t("qm.btn.ext", lang), "data": f"qm:ext:{mid}"},
+                            ],
+                            [
+                                {"text": t("qm.btn.tr", lang), "data": f"qm:tr:{mid}"},
+                                {"text": t("qm.btn.save", lang), "data": f"qm:save:{mid}"},
+                            ],
+                            [
+                                {"text": t("qm.btn.send", lang), "data": f"qm:send:{mid}"},
+                                {"text": t("qm.btn.no", lang), "data": f"qm:no:{mid}"},
+                            ],
+                        ],
+                    )
+                    menu_res_obj = menu_res.get("result")
+                    menu_msg_id = (
+                        menu_res_obj.get("message_id") if isinstance(menu_res_obj, dict) else None
+                    )
+                    now_qm = time.time()
+                    reply_ttl = self.config.timing.photo_menu_reply_ttl_s
+                    doc_meta: dict[str, Any] = {
+                        "file_id": doc.get("file_id"),
+                        "file_name": doc.get("file_name"),
+                        "mime_type": doc.get("mime_type"),
+                    }
+                    rec: dict[str, Any] = {
+                        "kind": "doc",
+                        "document": doc_meta,
+                        "menu_msg_id": menu_msg_id,
+                        "chat_id": chat_id,
+                        "ts": now_qm,
+                    }
+                    if is_forwarded_message(message):
+                        fwd_label = self._format_fwd_label(message)
+                        if fwd_label and not self.secret_guard.contains_secret(fwd_label):
+                            rec["forwarded_from"] = fwd_label[:200]
+                    self.store.update_dict(
+                        self.store.paths.quick_menu,
+                        lambda cur: {
+                            **{
+                                k: v
+                                for k, v in cur.items()
+                                if isinstance(v, Mapping)
+                                and now_qm - float(v.get("ts", 0)) < reply_ttl
+                            },
+                            str(mid): rec,
+                        },
+                    )
+                    return []
+
+        # Standalone forwarded message (private, non-voice/photo/doc/video/album) -> quick menu
+        if (
+            is_forwarded_message(message)
+            and chat.get("type") == "private"
+            and not message.get("media_group_id")
+            and not message.get("photo")
+            and not message.get("document")
+            and not message.get("video")
+            and bool(combined_text.strip())
+        ):
+            mid = message.get("message_id")
+            origin_label = self._format_fwd_label(message)
+            if (
+                isinstance(mid, int)
+                and not self.secret_guard.contains_secret(combined_text)
+                and not self.secret_guard.contains_secret(origin_label)
+            ):
+                if origin_label:
+                    safe_origin = html.escape(origin_label[:80])
+                    if lang == "fa":
+                        safe_origin = bidi_ltr(safe_origin)
+                    prompt_text = t("fwd.menu.prompt", lang, origin=safe_origin)
+                else:
+                    prompt_text = t("fwd.menu.prompt_plain", lang)
+                menu_res = self.commands.send_local(
+                    chat_id,
+                    prompt_text,
+                    reply_to=mid,
+                    buttons=[
+                        [
+                            {"text": t("qm.btn.sum", lang), "data": f"qm:sum:{mid}"},
+                            {"text": t("qm.btn.ext", lang), "data": f"qm:ext:{mid}"},
+                        ],
+                        [
+                            {"text": t("qm.btn.tr", lang), "data": f"qm:tr:{mid}"},
+                            {"text": t("qm.btn.save", lang), "data": f"qm:save:{mid}"},
+                        ],
+                        [
+                            {"text": t("qm.btn.send", lang), "data": f"qm:send:{mid}"},
+                            {"text": t("qm.btn.no", lang), "data": f"qm:no:{mid}"},
+                        ],
+                    ],
+                )
+                menu_res_obj = menu_res.get("result")
+                menu_msg_id = (
+                    menu_res_obj.get("message_id") if isinstance(menu_res_obj, dict) else None
+                )
+                now_qm = time.time()
+                reply_ttl = self.config.timing.photo_menu_reply_ttl_s
+                fwd_rec: dict[str, Any] = {
+                    "kind": "fwd",
+                    "text": combined_text[:4000],
+                    "forwarded_from": origin_label[:200],
+                    "menu_msg_id": menu_msg_id,
+                    "chat_id": chat_id,
+                    "ts": now_qm,
+                }
+                self.store.update_dict(
+                    self.store.paths.quick_menu,
+                    lambda cur: {
+                        **{
+                            k: v
+                            for k, v in cur.items()
+                            if isinstance(v, Mapping) and now_qm - float(v.get("ts", 0)) < reply_ttl
+                        },
+                        str(mid): fwd_rec,
+                    },
+                )
+                return []
+
         # Text replying to a captionless photo (10m) or sent shortly after it (2m) attaches.
         reply_to = message.get("reply_to_message")
         if text and chat.get("type") == "private":
             reply_mid = reply_to.get("message_id") if isinstance(reply_to, Mapping) else None
-            attached = self._pop_recent_photo(
-                chat_id, reply_to_message_id=reply_mid if isinstance(reply_mid, int) else None
-            )
+            reply_mid_int = reply_mid if isinstance(reply_mid, int) else None
+            attached = self._pop_recent_photo(chat_id, reply_to_message_id=reply_mid_int)
             if attached is not None:
                 menu_msg_id = attached.get("menu_msg_id")
                 if isinstance(menu_msg_id, int):
@@ -879,6 +1033,34 @@ class UpdateRouter:
                 item = message_to_item(message)
                 item["photo_file_id"] = attached.get("file_id")
                 item["photo_attached"] = True
+                return [item]
+            attached_qm = self._pop_recent_quick_menu(chat_id, reply_to_message_id=reply_mid_int)
+            if attached_qm is not None:
+                menu_msg_id = attached_qm.get("menu_msg_id")
+                if isinstance(menu_msg_id, int):
+                    self.transport.call(
+                        "editMessageText",
+                        {
+                            "chat_id": chat_id,
+                            "message_id": menu_msg_id,
+                            "text": t("qm.attached_note", lang),
+                            "parse_mode": "HTML",
+                            "reply_markup": build_keyboard([]),
+                        },
+                        no_log=True,
+                    )
+                item = message_to_item(message)
+                item["quick_menu_attached"] = True
+                if attached_qm.get("kind") == "doc" and isinstance(
+                    attached_qm.get("document"), Mapping
+                ):
+                    item["reply_document"] = dict(attached_qm["document"])  # type: ignore[typeddict-item]
+                elif attached_qm.get("kind") == "fwd":
+                    fwd_text = str(attached_qm.get("text") or "")[:4000]
+                    if fwd_text:
+                        item["attached_forward_text"] = fwd_text
+                if attached_qm.get("forwarded_from"):
+                    item["forwarded_from"] = str(attached_qm["forwarded_from"])[:200]
                 return [item]
 
         # Reply with just a time expression -> quick reminder
@@ -910,6 +1092,27 @@ class UpdateRouter:
 
         return [message_to_item(message)]
 
+    @staticmethod
+    def _format_fwd_label(message: Mapping[str, Any]) -> str:
+        origin_obj = message.get("forward_origin")
+        if isinstance(origin_obj, Mapping):
+            sender_user = origin_obj.get("sender_user")
+            if isinstance(sender_user, Mapping):
+                name = str(
+                    sender_user.get("first_name") or sender_user.get("username") or ""
+                ).strip()
+                if name:
+                    return name[:200]
+            chat_obj = origin_obj.get("chat") or origin_obj.get("sender_chat")
+            if isinstance(chat_obj, Mapping):
+                title = str(chat_obj.get("title") or chat_obj.get("username") or "").strip()
+                if title:
+                    return title[:200]
+            hidden = str(origin_obj.get("sender_user_name") or "").strip()
+            if hidden:
+                return hidden[:200]
+        return format_forward_origin(message)
+
     def _pop_active_mode(self, chat_id: int | str) -> dict[str, Any] | None:
         now = time.time()
         ttl = self.config.timing.mode_prompt_ttl_s
@@ -929,6 +1132,24 @@ class UpdateRouter:
 
     def _pop_recent_photo(
         self, chat_id: int | str, *, reply_to_message_id: int | None = None
+    ) -> dict[str, Any] | None:
+        return self._pop_recent_menu_entry(
+            self.store.paths.photo_menu,
+            chat_id,
+            reply_to_message_id=reply_to_message_id,
+        )
+
+    def _pop_recent_quick_menu(
+        self, chat_id: int | str, *, reply_to_message_id: int | None = None
+    ) -> dict[str, Any] | None:
+        return self._pop_recent_menu_entry(
+            self.store.paths.quick_menu,
+            chat_id,
+            reply_to_message_id=reply_to_message_id,
+        )
+
+    def _pop_recent_menu_entry(
+        self, path: Any, chat_id: int | str, *, reply_to_message_id: int | None = None
     ) -> dict[str, Any] | None:
         now = time.time()
         implicit_ttl = self.config.timing.photo_menu_ttl_s
@@ -968,7 +1189,7 @@ class UpdateRouter:
             popped[0] = dict(cur[best_key])
             return {k: v for k, v in cur.items() if k != best_key}
 
-        self.store.update_dict(self.store.paths.photo_menu, _extract)
+        self.store.update_dict(path, _extract)
         return popped[0]
 
     def _handle_inline_query(self, query_obj: Mapping[str, Any]) -> None:
@@ -1098,10 +1319,13 @@ class UpdateRouter:
         prefs = self.settings_subset()
         probe_action = self.heartbeat.pending_probe_action() if self.heartbeat is not None else None
         now = time.time()
+        pres = self.thinking.presence.snapshot(now)
         for item in tagged:
             item["prefs"] = prefs
             if probe_action is not None:
                 item["probe_action"] = probe_action
+            if not pres.muse_verified_online:
+                item.setdefault("queued_while_asleep", True)
             item.setdefault("queued_at", now)
             cid = item.get("chat_id")
             mid = item.get("message_id")
@@ -1219,6 +1443,15 @@ class UpdateRouter:
             notes.append(t(f"mode.{mode_val}", ui_lang))
         if item.get("photo_attached"):
             notes.append(t("photo.attached_note", ui_lang))
+        if item.get("quick_menu_attached"):
+            notes.append(t("qm.attached_note", ui_lang))
+        tk = task_key(cid, mid)
+        with self._known_asleep_lock:
+            was_known_asleep = tk in self._known_asleep_keys
+            self._known_asleep_keys.discard(tk)
+        is_asleep_now = bool(item.get("queued_while_asleep")) and (
+            was_known_asleep or self.thinking.is_known_asleep()
+        )
         self.thinking.start(
             cid,
             mid,
@@ -1226,6 +1459,7 @@ class UpdateRouter:
             lang=ui_lang,
             thread_id=thread_id,
             concurrent=bool(item.get("concurrent")),
+            asleep_queued=is_asleep_now,
             context_note=" · ".join(notes),
         )
         if not self.thinking.has_visible_indicator(cid, mid):
@@ -1241,5 +1475,16 @@ class UpdateRouter:
                         "reaction": [{"type": "emoji", "emoji": "👀"}],
                     },
                 )
+                if (
+                    is_asleep_now
+                    and str(cid) == str(self.config.owner_id)
+                    and self.store.claim_asleep_ack(self.config.timing.asleep_ack_cooldown_s)
+                ):
+                    self.commands.send_local(
+                        cid,
+                        t("queue.asleep_ack", ui_lang),
+                        silent=True,
+                        buttons=[[{"text": t("queue.btn.view", ui_lang), "data": "cmd:queue"}]],
+                    )
             if self.approvals.get_pending_for(cid, mid) is None:
                 self.transport.call("sendChatAction", {"chat_id": cid, "action": "typing"})

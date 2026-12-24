@@ -21,13 +21,14 @@ from telegram_bridge.domain.heartbeat import (
 from telegram_bridge.domain.presence import PresenceService
 from telegram_bridge.errors import ErrorClass, ValidationError
 from telegram_bridge.logging_utils import scrub_secrets
-from telegram_bridge.models import ButtonRows, InboxItem
+from telegram_bridge.models import ButtonRows, InboxItem, InlineButton
 from telegram_bridge.presentation.html_render import html_split, visible_len
 from telegram_bridge.presentation.i18n import (
     COMMANDS_BY_LOCALE,
     DEFAULT_LOCALE,
     SUPPORTED_LOCALES,
     bidi_ltr,
+    format_digits,
     render_help,
     t,
 )
@@ -47,7 +48,7 @@ from telegram_bridge.tz import (
 
 
 class StatusCommands:
-    """Handles `/start`, `/menu`, `/help`, `/panel`, `/status`, `/diag`, `/doctor`, `/test`."""
+    """Handles `/start`, `/menu`, `/help`, `/panel`, `/status`, `/queue`, `/diag`, `/test`."""
 
     def __init__(self, ctx: CommandContext) -> None:
         self.ctx = ctx
@@ -58,6 +59,7 @@ class StatusCommands:
         registry.register(("/help",), group="status", handler=self._cmd_help)
         registry.register(("/panel",), group="status", handler=self._cmd_panel)
         registry.register(("/status",), group="status", handler=self._cmd_status)
+        registry.register(("/queue",), group="status", handler=self._cmd_queue)
         registry.register(("/diag",), group="status", handler=self._cmd_diag)
         registry.register(("/doctor",), group="status", handler=self._cmd_doctor)
         registry.register(("/heartbeat",), group="status", handler=self._cmd_heartbeat)
@@ -125,6 +127,78 @@ class StatusCommands:
         ]
         self.ctx.send_local(chat_id, self.status_text(), buttons=rows)
         return []
+
+    def _cmd_queue(
+        self, _msg: Mapping[str, Any], chat_id: int | str, _args: str, lang: str
+    ) -> list[InboxItem]:
+        body, rows = self.render_queue_view(lang)
+        self.ctx.send_local(chat_id, body, buttons=rows)
+        return []
+
+    def render_queue_view(self, lang: str, *, now: float | None = None) -> tuple[str, ButtonRows]:
+        """Render the localized `/queue` status view with per-item cancel buttons."""
+        current_ts = now if now is not None else time.time()
+        items, overflow_n = self.ctx.store.list_queued_items()
+        pending = self.ctx.store.read_pending()
+        active_n = sum(
+            1
+            for start_ts in pending.values()
+            if (current_ts - start_ts) < self.ctx.config.timing.pending_fresh_s
+        )
+        pres = self._presence_svc().snapshot(current_ts)
+
+        lines: list[str] = []
+        rows: ButtonRows = []
+        if not items:
+            lines.append(t("queue.empty", lang))
+            if active_n > 0:
+                lines.append(t("queue.active_note", lang, count=format_digits(active_n, lang)))
+            if not pres.muse_verified_online:
+                lines.append(t("queue.asleep_hint", lang))
+            rows.append([{"text": t("queue.btn.refresh", lang), "data": "q:refresh"}])
+            return "\n".join(lines), rows
+
+        lines.append(t("queue.title", lang, count=format_digits(len(items), lang)))
+        if overflow_n > 0:
+            lines.append(t("queue.overflow_note", lang, count=format_digits(overflow_n, lang)))
+        if active_n > 0:
+            lines.append(t("queue.active_note", lang, count=format_digits(active_n, lang)))
+        if not pres.muse_verified_online:
+            lines.append(t("queue.asleep_hint", lang))
+
+        max_shown = 8
+        cancel_btns: list[InlineButton] = []
+        for idx, item in enumerate(items[:max_shown], start=1):
+            raw_preview = str(
+                item.get("text") or item.get("attached_forward_text") or item.get("title") or ""
+            ).strip()
+            preview = " ".join(raw_preview.split())
+            if not preview:
+                preview = t("queue.item_no_text", lang)
+            elif len(preview) > 56:
+                preview = preview[:55].rstrip() + "…"
+            idx_str = format_digits(idx, lang)
+            lines.append(f"{idx_str}. {html.escape(preview)}")
+            tok = self.ctx.store.queued_item_token(item)
+            cb_data = f"q:c:{tok}"
+            if len(cb_data.encode("utf-8")) <= self.ctx.config.limits.callback_data_limit:
+                cancel_btns.append(
+                    {"text": t("queue.btn.cancel_item", lang, idx=idx_str), "data": cb_data}
+                )
+
+        if len(items) > max_shown:
+            extra = len(items) - max_shown
+            lines.append(t("queue.more_note", lang, count=format_digits(extra, lang)))
+
+        for i in range(0, len(cancel_btns), 2):
+            rows.append(cancel_btns[i : i + 2])
+        rows.append(
+            [
+                {"text": t("queue.btn.refresh", lang), "data": "q:refresh"},
+                {"text": t("queue.btn.clear_all", lang), "data": "q:clear_ask"},
+            ]
+        )
+        return "\n".join(lines), rows
 
     def _cmd_diag(
         self, _msg: Mapping[str, Any], chat_id: int | str, _args: str, lang: str
