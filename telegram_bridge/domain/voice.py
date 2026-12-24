@@ -12,7 +12,14 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
-from telegram_bridge.config import BridgeConfig, is_voice_env_disabled
+from telegram_bridge.config import (
+    DEFAULT_VOICE_LOCK,
+    DEFAULT_VOICE_REPLY_MODE,
+    VOICE_REPLY_MODES,
+    BridgeConfig,
+    is_voice_env_disabled,
+    normalize_voice_reply_mode,
+)
 from telegram_bridge.logging_utils import get_logger, log_event, scrub_secrets
 from telegram_bridge.models import VoiceMeta
 from telegram_bridge.state.locking import ensure_private_dir
@@ -269,3 +276,45 @@ def download_voice_media(
         bytes=res.get("bytes"),
     )
     return updated
+
+
+def is_voice_locked(settings: Mapping[str, Any]) -> bool:
+    """Return True when voice input/replies are locked by settings or TG_NO_VOICE=1."""
+    return bool(settings.get("voice_lock", DEFAULT_VOICE_LOCK)) or is_voice_env_disabled()
+
+
+def resolve_voice_reply_mode(
+    settings: Mapping[str, Any],
+    chat_id: int | str | None,
+    *,
+    owner_id: int | str,
+) -> str:
+    """Resolve effective voice reply mode (`off|auto|always`) honoring voice_lock."""
+    if is_voice_locked(settings):
+        return "off"
+    raw_chats = settings.get("voice_reply_chats")
+    if chat_id is not None and isinstance(raw_chats, Mapping):
+        raw_override = raw_chats.get(str(chat_id))
+        if isinstance(raw_override, str) and raw_override.strip().lower() in VOICE_REPLY_MODES:
+            return normalize_voice_reply_mode(raw_override)
+    if chat_id is None or str(chat_id) == str(owner_id):
+        return normalize_voice_reply_mode(
+            settings.get("voice_reply_mode", DEFAULT_VOICE_REPLY_MODE)
+        )
+    return "off"
+
+
+def should_reply_with_voice(
+    settings: Mapping[str, Any],
+    chat_id: int | str | None,
+    *,
+    owner_id: int | str,
+    inbound_is_voice: bool,
+) -> bool:
+    """Return True when the worker should synthesize and deliver a voice reply."""
+    mode = resolve_voice_reply_mode(settings, chat_id, owner_id=owner_id)
+    if mode == "always":
+        return True
+    if mode == "auto":
+        return bool(inbound_is_voice)
+    return False

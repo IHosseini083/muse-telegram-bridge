@@ -20,10 +20,12 @@ from telegram_bridge.config import (
     DEFAULT_STREAM,
     DEFAULT_SUGGEST,
     DEFAULT_VOICE_LOCK,
+    DEFAULT_VOICE_REPLY_MODE,
     LENGTH_CHOICES,
     QUIET_HOUR_CHOICES,
     STATUS_VERBOSITY_LEVELS,
     UPDATE_CHECK_INTERVAL_CHOICES,
+    VOICE_REPLY_MODES,
     TelegramLimits,
     is_ephemeral_env_disabled,
     is_rich_env_disabled,
@@ -32,10 +34,11 @@ from telegram_bridge.config import (
     normalize_bool_setting,
     normalize_status_verbosity,
     normalize_update_check_interval_hours,
+    normalize_voice_reply_mode,
     validate_https_url,
 )
 from telegram_bridge.errors import ValidationError
-from telegram_bridge.models import ButtonRows
+from telegram_bridge.models import ButtonRows, InlineButton
 from telegram_bridge.presentation.i18n import (
     DEFAULT_LOCALE,
     format_language_mode_label,
@@ -300,13 +303,48 @@ def build_timezone_buttons(
 def build_voice_buttons(
     locked: bool,
     lang: str = DEFAULT_LOCALE,
+    *,
+    reply_mode: str = DEFAULT_VOICE_REPLY_MODE,
 ) -> ButtonRows:
-    """Build inline lock/enable button for `/voice` status replies."""
+    """Build inline lock/enable and voice-reply mode buttons for `/voice` status replies."""
     if locked:
         if is_voice_env_disabled():
             return []
         return [[{"text": t("voice.btn.enable", lang), "data": "voice:on", "style": "success"}]]
-    return [[{"text": t("voice.btn.disable", lang), "data": "voice:off", "style": "danger"}]]
+    eff = normalize_voice_reply_mode(reply_mode)
+    mode_row: list[InlineButton] = [
+        {
+            "text": ("✅ " if eff == m else "") + t(f"voice.btn.reply_{m}", lang),
+            "data": f"voice:reply:{m}",
+        }
+        for m in VOICE_REPLY_MODES
+    ]
+    return [
+        [{"text": t("voice.btn.disable", lang), "data": "voice:off", "style": "danger"}],
+        mode_row,
+    ]
+
+
+def build_voice_reply_picker_buttons(
+    current_mode: str,
+    lang: str = DEFAULT_LOCALE,
+    *,
+    back_data: str | None = "set:sec:conversation",
+) -> ButtonRows:
+    """Build picker keyboard for default voice reply mode inside `/settings`."""
+    cur = normalize_voice_reply_mode(current_mode)
+    rows: ButtonRows = [
+        [
+            {
+                "text": ("✅ " if cur == m else "") + t(f"voice.reply_mode.{m}", lang),
+                "data": f"set:val:voice_reply_mode:{m}",
+            }
+        ]
+        for m in VOICE_REPLY_MODES
+    ]
+    if back_data:
+        rows.append([{"text": t("settings.btn.back", lang), "data": back_data}])
+    return rows
 
 
 # Backward-compatible Persian defaults for callers importing constants directly.
@@ -475,6 +513,17 @@ def build_settings_buttons(
                 on=_on(not bool(settings.get("voice_lock", DEFAULT_VOICE_LOCK))),
             )
         )
+        reply_val = normalize_voice_reply_mode(
+            settings.get("voice_reply_mode", DEFAULT_VOICE_REPLY_MODE)
+        )
+        voice_reply_locked = (
+            bool(settings.get("voice_lock", DEFAULT_VOICE_LOCK)) or is_voice_env_disabled()
+        )
+        voice_reply_label = (
+            t("voice.reply_mode.locked", ui_lang)
+            if voice_reply_locked
+            else t(f"voice.reply_mode.{reply_val}", ui_lang)
+        )
         return [
             [
                 {
@@ -489,6 +538,12 @@ def build_settings_buttons(
                 }
             ],
             [{"text": voice_btn_text, "data": "set:voice_lock"}],
+            [
+                {
+                    "text": t("settings.voice_reply", ui_lang, value=voice_reply_label),
+                    "data": "set:pick:voice_reply_mode",
+                }
+            ],
             [{"text": t("settings.btn.back", ui_lang), "data": "set:sec:main"}],
         ]
 

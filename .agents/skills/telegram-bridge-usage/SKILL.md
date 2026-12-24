@@ -86,6 +86,16 @@ $TG remind --when "daily 09:00" --text "Daily check-in" --reply-to "$MSG_ID"
 $TG topics
 $TG topic-close --thread "$THREAD_ID"
 $TG topic-reopen --thread "$THREAD_ID"
+
+# Voice replies (only when item prefs.reply_with_voice is true; TTS audio file required)
+$TG voice-mode --chat "$CHAT_ID"
+$TG voice --chat "$CHAT_ID" --path ./reply.ogg --reply-to "$MSG_ID"
+
+# Outbound rich media & location
+$TG audio --chat "$CHAT_ID" --path ./track.mp3 --title "Summary" --performer "Buddy"
+$TG video-note --chat "$CHAT_ID" --path ./note.mp4
+$TG sticker --chat "$CHAT_ID" --file-id "$STICKER_ID" --emoji "👍"
+$TG location --chat "$CHAT_ID" --lat 35.6892 --lon 51.3890
 ```
 
 ### Topics, Heartbeat Probe Provisioning, & History

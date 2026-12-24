@@ -18,6 +18,7 @@ from telegram_bridge.config import (
     QUIET_HOUR_CHOICES,
     STATUS_VERBOSITY_LEVELS,
     UPDATE_CHECK_INTERVAL_CHOICES,
+    VOICE_REPLY_MODES,
     BridgeConfig,
     is_voice_env_disabled,
     normalize_bool_setting,
@@ -39,7 +40,11 @@ from telegram_bridge.domain.reminders import (
     ReminderService,
     format_reminder_when,
 )
-from telegram_bridge.domain.voice import check_voice_delivery_ready
+from telegram_bridge.domain.voice import (
+    check_voice_delivery_ready,
+    is_voice_locked,
+    resolve_voice_reply_mode,
+)
 from telegram_bridge.errors import ValidationError, classify_api_error
 from telegram_bridge.logging_utils import get_logger, log_event
 from telegram_bridge.models import ButtonRows, CallbackContext, DocumentMeta, InboxItem
@@ -65,6 +70,7 @@ from telegram_bridge.presentation.keyboards import (
     build_update_buttons,
     build_verbosity_buttons,
     build_voice_buttons,
+    build_voice_reply_picker_buttons,
     render_settings_text,
 )
 from telegram_bridge.state.store import StateStore
@@ -954,6 +960,20 @@ class CallbackHandler:
                     build_timezone_buttons(cur_tz, lang, back_data="set:sec:system"),
                 )
                 return []
+            if pick_kind == "voice_reply_mode":
+                if is_voice_locked(current):
+                    self.commands.send_local(chat_id, t("voice.reply_locked", lang))
+                    return []
+                self._edit_or_send(
+                    chat_id,
+                    msg_id,
+                    t("settings.pick.voice_reply.title", lang),
+                    build_voice_reply_picker_buttons(
+                        resolve_voice_reply_mode(current, chat_id, owner_id=self.config.owner_id),
+                        lang,
+                    ),
+                )
+                return []
             if pick_kind in ("quiet_from", "quiet_to"):
                 which = "from" if pick_kind == "quiet_from" else "to"
                 default_t = DEFAULT_QUIET_FROM if which == "from" else DEFAULT_QUIET_TO
@@ -977,6 +997,12 @@ class CallbackHandler:
             target_sec = "main"
             if field_name == "length" and raw_val in LENGTH_CHOICES:
                 updated = self.store.update_settings({"length": raw_val})
+                target_sec = "conversation"
+            elif field_name == "voice_reply_mode" and raw_val in VOICE_REPLY_MODES:
+                if raw_val != "off" and is_voice_locked(current):
+                    self.commands.send_local(chat_id, t("voice.reply_locked", lang))
+                    return []
+                updated = self.store.set_voice_reply_mode(raw_val)
                 target_sec = "conversation"
             elif field_name == "interval" and raw_val.isdigit():
                 hrs = int(raw_val)
@@ -1185,9 +1211,30 @@ class CallbackHandler:
                     t("voice.unlock_failed", lang, reason=bidi_ltr(html.escape(reason))),
                 )
                 return []
-            self.store.update_settings({"voice_lock": False})
+            updated = self.store.update_settings({"voice_lock": False})
+            eff = resolve_voice_reply_mode(updated, chat_id, owner_id=self.config.owner_id)
             self._edit_or_send(
-                chat_id, msg_id, t("voice.unlocked", lang), build_voice_buttons(False, lang)
+                chat_id,
+                msg_id,
+                t("voice.unlocked", lang),
+                build_voice_buttons(False, lang, reply_mode=eff),
+            )
+            return []
+        if action.startswith("reply:"):
+            target_mode = action[6:]
+            if target_mode not in VOICE_REPLY_MODES:
+                self.commands.send_local(chat_id, t("callback.stale", lang))
+                return []
+            if target_mode != "off" and is_voice_locked(self.store.get_settings()):
+                self.commands.send_local(chat_id, t("voice.reply_locked", lang))
+                return []
+            updated = self.store.set_voice_reply_mode(target_mode, chat_id=chat_id)
+            eff = resolve_voice_reply_mode(updated, chat_id, owner_id=self.config.owner_id)
+            self._edit_or_send(
+                chat_id,
+                msg_id,
+                t("voice.reply_set", lang, mode=t(f"voice.reply_mode.{eff}", lang)),
+                build_voice_buttons(is_voice_locked(updated), lang, reply_mode=eff),
             )
             return []
         self.commands.send_local(chat_id, t("callback.stale", lang))
@@ -1617,13 +1664,24 @@ class CallbackHandler:
             return []
         rec = rev[idx]
         kind = str(rec.get("kind") or "document")
-        method = {"photo": "sendPhoto", "video": "sendVideo", "animation": "sendAnimation"}.get(
-            kind, "sendDocument"
-        )
+        if kind == "voice" and is_voice_locked(self.store.get_settings()):
+            self.commands.send_local(chat_id, t("voice.locked", lang))
+            return []
+        method = {
+            "photo": "sendPhoto",
+            "video": "sendVideo",
+            "animation": "sendAnimation",
+            "audio": "sendAudio",
+            "voice": "sendVoice",
+            "video_note": "sendVideoNote",
+        }.get(kind, "sendDocument")
         key = {
             "sendPhoto": "photo",
             "sendVideo": "video",
             "sendAnimation": "animation",
+            "sendAudio": "audio",
+            "sendVoice": "voice",
+            "sendVideoNote": "video_note",
         }.get(method, "document")
         res = self.transport.call(method, {"chat_id": chat_id, key: rec["file_id"]})
         if not res.get("ok"):

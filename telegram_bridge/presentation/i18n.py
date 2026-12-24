@@ -610,7 +610,7 @@ FA_CATALOG: dict[str, str] = {
     "voice.state.unlocked": "باز 🎙",
     "voice.ready.yes": "آماده ✅",
     "voice.ready.no": "ناموفق ⚠️ ({reason})",
-    "voice.usage": f"قالب: <code>{LRI}/voice status|on|off{PDI}</code>",
+    "voice.usage": f"قالب: <code>{LRI}/voice status|on|off|reply off|auto|always{PDI}</code>",
     "voice.download_failed": "⚠️ دانلود فایل صوتی انجام نشد ({reason}).",
     "voice.forwarded_unavailable": ("⚠️ دریافت این پیام صوتی فورواردشده ممکن نبود ({reason})."),
     # Answer actions, suggestions, timer, file fallback, reactions, inline
@@ -1063,6 +1063,22 @@ FA_CATALOG: dict[str, str] = {
     "topic.btn.close": "🔒 بستن {label}",
     "topic.btn.reopen": "🔓 باز کردن {label}",
     "topic.btn.refresh": "🔄 تازه‌سازی",
+    # Phase 6B-1: voice replies & per-chat voice mode
+    "voice.status_reply_line": "پاسخ صوتی: <b>{mode}</b>",
+    "voice.reply_mode.off": "خاموش",
+    "voice.reply_mode.auto": "خودکار (روی ویس)",
+    "voice.reply_mode.always": "همیشه",
+    "voice.reply_mode.locked": "قفل 🔒",
+    "voice.reply_set": "🎙 پاسخ صوتی: <b>{mode}</b>",
+    "voice.reply_chat_set": "🎙 پاسخ صوتی چت <code>{chat}</code>: <b>{mode}</b>",
+    "voice.reply_chat_cleared": "🎙 تنظیم اختصاصی پاسخ صوتی چت <code>{chat}</code> حذف شد.",
+    "voice.reply_locked": "🔒 تا وقتی ورودی صوتی قفل است، پاسخ صوتی هم خاموش می‌ماند.",
+    "voice.reply_chat_invalid": "⚠️ این چت مجاز نیست یا پیدا نشد.",
+    "voice.btn.reply_off": "خاموش",
+    "voice.btn.reply_auto": "خودکار",
+    "voice.btn.reply_always": "همیشه",
+    "settings.voice_reply": "🔊 پاسخ صوتی: {value}",
+    "settings.pick.voice_reply.title": "🔊 <b>حالت پاسخ صوتی</b>",
 }
 
 EN_CATALOG: dict[str, str] = {
@@ -1597,7 +1613,7 @@ EN_CATALOG: dict[str, str] = {
     "voice.state.unlocked": "unlocked 🎙",
     "voice.ready.yes": "ready ✅",
     "voice.ready.no": "unavailable ⚠️ ({reason})",
-    "voice.usage": "Usage: <code>/voice status|on|off</code>",
+    "voice.usage": "Usage: <code>/voice status|on|off|reply off|auto|always</code>",
     "voice.download_failed": "⚠️ Could not download the voice file ({reason}).",
     "voice.forwarded_unavailable": ("⚠️ Could not fetch this forwarded voice message ({reason})."),
     # Answer actions, suggestions, timer, file fallback, reactions, inline
@@ -2049,6 +2065,22 @@ EN_CATALOG: dict[str, str] = {
     "topic.btn.close": "🔒 Close {label}",
     "topic.btn.reopen": "🔓 Reopen {label}",
     "topic.btn.refresh": "🔄 Refresh",
+    # Phase 6B-1: voice replies & per-chat voice mode
+    "voice.status_reply_line": "Voice replies: <b>{mode}</b>",
+    "voice.reply_mode.off": "Off",
+    "voice.reply_mode.auto": "Auto (on voice)",
+    "voice.reply_mode.always": "Always",
+    "voice.reply_mode.locked": "Locked 🔒",
+    "voice.reply_set": "🎙 Voice replies: <b>{mode}</b>",
+    "voice.reply_chat_set": "🎙 Voice replies for <code>{chat}</code>: <b>{mode}</b>",
+    "voice.reply_chat_cleared": "🎙 Cleared voice reply override for <code>{chat}</code>.",
+    "voice.reply_locked": "🔒 Voice replies stay off while voice input is locked.",
+    "voice.reply_chat_invalid": "⚠️ That chat is not allowed or not found.",
+    "voice.btn.reply_off": "Off",
+    "voice.btn.reply_auto": "Auto",
+    "voice.btn.reply_always": "Always",
+    "settings.voice_reply": "🔊 Voice replies: {value}",
+    "settings.pick.voice_reply.title": "🔊 <b>Voice Reply Mode</b>",
 }
 
 CATALOGS: dict[Locale, dict[str, str]] = {
@@ -2259,10 +2291,10 @@ COMMAND_CATALOG: tuple[CommandMeta, ...] = (
     CommandMeta(
         name="voice",
         group="settings",
-        desc_fa="🎙 ورودی صوتی",
-        desc_en="🎙 Voice input",
-        args_fa="on|off",
-        args_en="on|off",
+        desc_fa="🎙 صوت و پاسخ صوتی",
+        desc_en="🎙 Voice input & replies",
+        args_fa="on|off|reply",
+        args_en="on|off|reply",
     ),
     CommandMeta(
         name="timezone",

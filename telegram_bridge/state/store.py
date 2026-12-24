@@ -1181,6 +1181,45 @@ class StateStore:
 
         return self.update_dict(self.paths.settings, _apply)
 
+    def set_voice_reply_mode(
+        self, mode: str | None, *, chat_id: int | str | None = None
+    ) -> dict[str, Any]:
+        """Atomically update default or per-chat voice reply mode in settings.json."""
+        from telegram_bridge.config import (
+            DEFAULT_VOICE_REPLY_MODE,
+            normalize_voice_reply_mode,
+        )
+
+        owner_key = str(self.config.owner_id)
+        is_owner_default = chat_id is None or str(chat_id) == owner_key
+
+        def _apply(current: dict[str, Any]) -> dict[str, Any]:
+            merged = self.config.default_settings()
+            merged.update(current)
+            raw_chats = merged.get("voice_reply_chats")
+            chats: dict[str, str] = (
+                {str(k): str(v) for k, v in raw_chats.items()}
+                if isinstance(raw_chats, dict)
+                else {}
+            )
+            if is_owner_default:
+                merged["voice_reply_mode"] = (
+                    normalize_voice_reply_mode(mode)
+                    if mode is not None
+                    else DEFAULT_VOICE_REPLY_MODE
+                )
+                chats.pop(owner_key, None)
+            else:
+                target_key = str(chat_id)
+                if mode is None:
+                    chats.pop(target_key, None)
+                else:
+                    chats[target_key] = normalize_voice_reply_mode(mode)
+            merged["voice_reply_chats"] = chats
+            return merged
+
+        return self.update_dict(self.paths.settings, _apply)
+
     def get_detected_language(self, default: str = "fa") -> str:
         """Return the last auto-detected language persisted in language.json."""
         data = self.read_dict(self.paths.language_state)

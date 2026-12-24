@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import shutil
 import subprocess
 from collections.abc import Callable, Sequence
@@ -13,6 +14,7 @@ from typing import Any
 from telegram_bridge.config import BridgeConfig
 from telegram_bridge.domain.security import SecretGuard
 from telegram_bridge.domain.thinking import ThinkingManager
+from telegram_bridge.domain.voice import is_voice_locked
 from telegram_bridge.errors import ErrorClass
 from telegram_bridge.logging_utils import correlation_scope, get_logger, log_event
 from telegram_bridge.presentation.html_render import html_split, strip_html, visible_len
@@ -20,6 +22,44 @@ from telegram_bridge.state.store import StateStore
 from telegram_bridge.transport.protocol import ApiResponse, TelegramTransport
 
 _LOGGER = get_logger("telegram_bridge.gateway.media")
+
+
+def _is_finite_number(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+
+
+def probe_audio_duration(path: Path) -> int | None:
+    """Probe audio duration in seconds using ffprobe if installed (with `--` guard)."""
+    ffprobe_bin = shutil.which("ffprobe")
+    if not ffprobe_bin:
+        return None
+    try:
+        proc = subprocess.run(  # noqa: S603 - resolved binary, list args, no shell
+            [
+                ffprobe_bin,
+                "-v",
+                "quiet",
+                "-print_format",
+                "json",
+                "-show_format",
+                "--",
+                str(path.resolve()),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        if proc.returncode != 0 or not proc.stdout:
+            return None
+        info = json.loads(proc.stdout)
+        fmt = info.get("format") if isinstance(info, dict) else {}
+        if isinstance(fmt, dict) and fmt.get("duration") is not None:
+            dur = int(float(fmt["duration"]))
+            return dur if dur > 0 else None
+    except (OSError, ValueError, json.JSONDecodeError, subprocess.SubprocessError):
+        pass
+    return None
 
 
 def probe_video_metadata(path: Path) -> dict[str, int]:
@@ -89,13 +129,21 @@ class GatewayMedia:
         self._send_text = send_text_fn
         self.secret_guard = secret_guard or thinking.streamer.secret_guard
 
-    def _has_media_secret(self, caption: str | None, filenames: Sequence[str]) -> bool:
+    def _has_media_secret(
+        self,
+        caption: str | None,
+        filenames: Sequence[str],
+        *,
+        extra_texts: Sequence[str | None] = (),
+    ) -> bool:
         if caption and (
             self.secret_guard.contains_secret(caption)
             or self.secret_guard.contains_secret(strip_html(caption))
         ):
             return True
-        return any(self.secret_guard.contains_secret(name) for name in filenames if name)
+        if any(self.secret_guard.contains_secret(name) for name in filenames if name):
+            return True
+        return any(self.secret_guard.contains_secret(val) for val in extra_texts if val)
 
     def _secret_blocked(self, surface: str) -> ApiResponse:
         log_event(_LOGGER, logging.WARNING, "secret_blocked", surface=surface)
@@ -104,6 +152,22 @@ class GatewayMedia:
             "secret_blocked": True,
             "error_class": ErrorClass.FORBIDDEN.value,
             "description": "outbound content blocked by secret policy",
+        }
+
+    def _voice_locked_blocked(
+        self, chat_id: int | str, task_id: int | str | None, *, no_thinking: bool
+    ) -> ApiResponse:
+        if not no_thinking:
+            th_state = self.thinking.consume_state(chat_id, task_id)
+            self.thinking.finalize_bubble(
+                chat_id, th_state, outcome="failed", reason="voice locked"
+            )
+        log_event(_LOGGER, logging.WARNING, "voice_reply_blocked", reason="voice_lock")
+        return {
+            "ok": False,
+            "voice_locked": True,
+            "error_class": ErrorClass.FORBIDDEN.value,
+            "description": "voice replies blocked while voice_lock is enabled",
         }
 
     def send_media(
@@ -120,15 +184,39 @@ class GatewayMedia:
         no_log: bool = False,
         task: int | str | None = None,
         no_thinking: bool = False,
+        duration: int | None = None,
+        performer: str | None = None,
+        title: str | None = None,
+        length: int | None = None,
+        emoji: str | None = None,
     ) -> ApiResponse:
-        """Upload a photo, video, animation, or document with clean thinking cleanup."""
+        """Upload media (photo/video/animation/document/voice/audio/video_note/sticker)."""
         task_id = task if task is not None else reply_to
         with correlation_scope(chat_id, task_id):
             if self.store.is_cancelled(chat_id, task_id):
                 return {"ok": False, "cancelled": True}
 
+            method_map = {
+                "photo": "sendPhoto",
+                "video": "sendVideo",
+                "animation": "sendAnimation",
+                "document": "sendDocument",
+                "voice": "sendVoice",
+                "audio": "sendAudio",
+                "video_note": "sendVideoNote",
+                "sticker": "sendSticker",
+            }
+            if kind not in method_map:
+                return {"ok": False, "description": f"unsupported media kind: {kind}"}
+
+            settings = self.store.get_settings()
+            if kind == "voice" and is_voice_locked(settings):
+                return self._voice_locked_blocked(chat_id, task_id, no_thinking=no_thinking)
+
             fpath = Path(path)
-            if self._has_media_secret(caption, (fpath.name,)):
+            if self._has_media_secret(
+                caption, (fpath.name,), extra_texts=(title, performer, emoji)
+            ):
                 if not no_thinking:
                     th_state = self.thinking.consume_state(chat_id, task_id)
                     self.thinking.finalize_bubble(
@@ -136,19 +224,14 @@ class GatewayMedia:
                     )
                 return self._secret_blocked(f"send_media:{kind}")
 
-            method_map = {
-                "photo": "sendPhoto",
-                "video": "sendVideo",
-                "animation": "sendAnimation",
-                "document": "sendDocument",
-            }
-            if kind not in method_map:
-                return {"ok": False, "description": f"unsupported media kind: {kind}"}
             method = method_map[kind]
-
             action = {
                 "photo": "upload_photo",
                 "video": "upload_video",
+                "voice": "record_voice",
+                "audio": "upload_voice",
+                "video_note": "upload_video_note",
+                "sticker": "choose_sticker",
             }.get(kind, "upload_document")
             self.transport.call("sendChatAction", {"chat_id": chat_id, "action": action})
 
@@ -158,7 +241,15 @@ class GatewayMedia:
 
             extra: dict[str, Any] = {}
             overflow_caption: str | None = None
-            if caption:
+            supports_caption = kind in (
+                "photo",
+                "video",
+                "animation",
+                "document",
+                "voice",
+                "audio",
+            )
+            if caption and supports_caption:
                 if visible_len(caption) > self.config.limits.caption_limit:
                     overflow_caption = caption
                     cap_chunks = html_split(caption, limit=self.config.limits.caption_limit)
@@ -183,7 +274,45 @@ class GatewayMedia:
             if kind == "video":
                 extra["supports_streaming"] = True
                 extra.update(probe_video_metadata(fpath))
-            if not bool(self.store.get_settings().get("notify_answers", True)):
+            elif kind == "voice":
+                eff_dur = (
+                    duration
+                    if isinstance(duration, int) and not isinstance(duration, bool) and duration > 0
+                    else probe_audio_duration(fpath)
+                )
+                if eff_dur is not None:
+                    extra["duration"] = eff_dur
+            elif kind == "audio":
+                eff_dur = (
+                    duration
+                    if isinstance(duration, int) and not isinstance(duration, bool) and duration > 0
+                    else probe_audio_duration(fpath)
+                )
+                if eff_dur is not None:
+                    extra["duration"] = eff_dur
+                if performer:
+                    extra["performer"] = performer
+                if title:
+                    extra["title"] = title
+            elif kind == "video_note":
+                vmeta = probe_video_metadata(fpath)
+                eff_dur = (
+                    duration
+                    if isinstance(duration, int) and not isinstance(duration, bool) and duration > 0
+                    else vmeta.get("duration")
+                )
+                if eff_dur is not None and eff_dur > 0:
+                    extra["duration"] = eff_dur
+                if isinstance(length, int) and not isinstance(length, bool) and length > 0:
+                    extra["length"] = length
+                elif vmeta.get("width") and vmeta.get("height"):
+                    side = min(vmeta["width"], vmeta["height"])
+                    if side > 0:
+                        extra["length"] = side
+            elif kind == "sticker" and emoji:
+                extra["emoji"] = emoji
+
+            if not bool(settings.get("notify_answers", True)):
                 extra["disable_notification"] = True
 
             res = self.transport.upload_file(method, chat_id, kind, fpath, extra, no_log=no_log)
@@ -205,6 +334,188 @@ class GatewayMedia:
                     no_thinking=True,
                     no_timer=True,
                 )
+            return res
+
+    def send_sticker(
+        self,
+        chat_id: int | str,
+        *,
+        path: str | Path | None = None,
+        file_id: str | None = None,
+        emoji: str | None = None,
+        reply_to: int | str | None = None,
+        thread: int | str | None = None,
+        task: int | str | None = None,
+        no_thinking: bool = False,
+        no_log: bool = False,
+    ) -> ApiResponse:
+        """Send a sticker by local file path or Telegram file_id (mutually exclusive)."""
+        has_path = path is not None and str(path).strip() != ""
+        has_fid = file_id is not None and str(file_id).strip() != ""
+        if has_path == has_fid:
+            return {
+                "ok": False,
+                "error_class": ErrorClass.USER_INPUT.value,
+                "description": "provide exactly one of path or file_id",
+            }
+        if has_path and path is not None:
+            return self.send_media(
+                chat_id,
+                "sticker",
+                path,
+                emoji=emoji,
+                reply_to=reply_to,
+                thread=thread,
+                task=task,
+                no_thinking=no_thinking,
+                no_log=no_log,
+            )
+        task_id = task if task is not None else reply_to
+        with correlation_scope(chat_id, task_id):
+            if self.store.is_cancelled(chat_id, task_id):
+                return {"ok": False, "cancelled": True}
+            fid = str(file_id).strip()
+            if self._has_media_secret(None, (), extra_texts=(fid, emoji)):
+                if not no_thinking:
+                    th_state = self.thinking.consume_state(chat_id, task_id)
+                    self.thinking.finalize_bubble(
+                        chat_id, th_state, outcome="failed", reason="secret blocked"
+                    )
+                return self._secret_blocked("send_sticker")
+            self.transport.call("sendChatAction", {"chat_id": chat_id, "action": "choose_sticker"})
+            if not no_thinking:
+                th_state = self.thinking.consume_state(chat_id, task_id)
+                self.thinking.finalize_bubble(chat_id, th_state, outcome="completed")
+            payload: dict[str, Any] = {"chat_id": chat_id, "sticker": fid}
+            if emoji:
+                payload["emoji"] = emoji
+            if reply_to is not None:
+                payload["reply_parameters"] = {
+                    "message_id": int(reply_to),
+                    "allow_sending_without_reply": True,
+                }
+            resolved_thread = self._resolve_thread(chat_id, thread, reply_to)
+            if resolved_thread is not None:
+                payload["message_thread_id"] = resolved_thread
+            if not bool(self.store.get_settings().get("notify_answers", True)):
+                payload["disable_notification"] = True
+            res = self.transport.call("sendSticker", payload, no_log=no_log)
+            log_event(
+                _LOGGER,
+                logging.INFO if res.get("ok") else logging.WARNING,
+                "final_sent",
+                mode="sticker",
+                ok=bool(res.get("ok")),
+                error_class=res.get("error_class"),
+            )
+            return res
+
+    def send_location(
+        self,
+        chat_id: int | str,
+        latitude: float,
+        longitude: float,
+        *,
+        horizontal_accuracy: float | None = None,
+        live_period: int | None = None,
+        heading: int | None = None,
+        proximity_alert_radius: int | None = None,
+        reply_to: int | str | None = None,
+        thread: int | str | None = None,
+        task: int | str | None = None,
+        no_thinking: bool = False,
+        no_log: bool = False,
+    ) -> ApiResponse:
+        """Validate coordinates/options and send a Telegram location message."""
+        if (
+            not _is_finite_number(latitude)
+            or not (-90.0 <= float(latitude) <= 90.0)
+            or not _is_finite_number(longitude)
+            or not (-180.0 <= float(longitude) <= 180.0)
+        ):
+            return {
+                "ok": False,
+                "error_class": ErrorClass.USER_INPUT.value,
+                "description": "invalid latitude/longitude bounds",
+            }
+        if horizontal_accuracy is not None and (
+            not _is_finite_number(horizontal_accuracy)
+            or not (0.0 <= float(horizontal_accuracy) <= 1500.0)
+        ):
+            return {
+                "ok": False,
+                "error_class": ErrorClass.USER_INPUT.value,
+                "description": "horizontal_accuracy must be between 0 and 1500",
+            }
+        if live_period is not None and (
+            isinstance(live_period, bool)
+            or not isinstance(live_period, int)
+            or not (60 <= live_period <= 86400)
+        ):
+            return {
+                "ok": False,
+                "error_class": ErrorClass.USER_INPUT.value,
+                "description": "live_period must be between 60 and 86400",
+            }
+        if heading is not None and (
+            isinstance(heading, bool) or not isinstance(heading, int) or not (1 <= heading <= 360)
+        ):
+            return {
+                "ok": False,
+                "error_class": ErrorClass.USER_INPUT.value,
+                "description": "heading must be between 1 and 360",
+            }
+        if proximity_alert_radius is not None and (
+            isinstance(proximity_alert_radius, bool)
+            or not isinstance(proximity_alert_radius, int)
+            or not (1 <= proximity_alert_radius <= 100000)
+        ):
+            return {
+                "ok": False,
+                "error_class": ErrorClass.USER_INPUT.value,
+                "description": "proximity_alert_radius must be between 1 and 100000",
+            }
+
+        task_id = task if task is not None else reply_to
+        with correlation_scope(chat_id, task_id):
+            if self.store.is_cancelled(chat_id, task_id):
+                return {"ok": False, "cancelled": True}
+            self.transport.call("sendChatAction", {"chat_id": chat_id, "action": "find_location"})
+            if not no_thinking:
+                th_state = self.thinking.consume_state(chat_id, task_id)
+                self.thinking.finalize_bubble(chat_id, th_state, outcome="completed")
+            payload: dict[str, Any] = {
+                "chat_id": chat_id,
+                "latitude": float(latitude),
+                "longitude": float(longitude),
+            }
+            if horizontal_accuracy is not None:
+                payload["horizontal_accuracy"] = float(horizontal_accuracy)
+            if live_period is not None:
+                payload["live_period"] = live_period
+            if heading is not None:
+                payload["heading"] = heading
+            if proximity_alert_radius is not None:
+                payload["proximity_alert_radius"] = proximity_alert_radius
+            if reply_to is not None:
+                payload["reply_parameters"] = {
+                    "message_id": int(reply_to),
+                    "allow_sending_without_reply": True,
+                }
+            resolved_thread = self._resolve_thread(chat_id, thread, reply_to)
+            if resolved_thread is not None:
+                payload["message_thread_id"] = resolved_thread
+            if not bool(self.store.get_settings().get("notify_answers", True)):
+                payload["disable_notification"] = True
+            res = self.transport.call("sendLocation", payload, no_log=no_log)
+            log_event(
+                _LOGGER,
+                logging.INFO if res.get("ok") else logging.WARNING,
+                "final_sent",
+                mode="location",
+                ok=bool(res.get("ok")),
+                error_class=res.get("error_class"),
+            )
             return res
 
     def send_album(

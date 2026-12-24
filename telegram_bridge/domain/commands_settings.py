@@ -13,11 +13,16 @@ from telegram_bridge.config import (
     DEFAULT_DEAD_LETTER_RETENTION_DAYS,
     DEFAULT_HISTORY_RETENTION_DAYS,
     STATUS_VERBOSITY_LEVELS,
+    VOICE_REPLY_MODES,
     normalize_retention_days,
     normalize_status_verbosity,
 )
 from telegram_bridge.domain.commands_registry import CommandContext, CommandRegistry
-from telegram_bridge.domain.voice import check_voice_delivery_ready
+from telegram_bridge.domain.voice import (
+    check_voice_delivery_ready,
+    is_voice_locked,
+    resolve_voice_reply_mode,
+)
 from telegram_bridge.errors import ValidationError
 from telegram_bridge.logging_utils import get_logger, log_event
 from telegram_bridge.models import ButtonRows, InboxItem
@@ -270,12 +275,39 @@ class SettingsCommands:
         )
         return []
 
+    def _send_voice_status(
+        self, chat_id: int | str, lang: str, *, ready: bool, reason: str
+    ) -> None:
+        settings = self.ctx.store.get_settings()
+        locked = is_voice_locked(settings)
+        eff_mode = resolve_voice_reply_mode(settings, chat_id, owner_id=self.ctx.config.owner_id)
+        state_key = "voice.state.locked" if locked else "voice.state.unlocked"
+        ready_key = "voice.ready.yes" if ready else "voice.ready.no"
+        mode_key = "voice.reply_mode.locked" if locked else f"voice.reply_mode.{eff_mode}"
+        body = (
+            t(
+                "voice.status",
+                lang,
+                state=t(state_key, lang),
+                ready=t(ready_key, lang, reason=bidi_ltr(html.escape(reason))),
+            )
+            + "\n"
+            + t("voice.status_reply_line", lang, mode=t(mode_key, lang))
+        )
+        self.ctx.send_local(
+            chat_id,
+            body,
+            buttons=build_voice_buttons(locked, lang, reply_mode=eff_mode),
+        )
+
     def _cmd_voice(
         self, _msg: Mapping[str, Any], chat_id: int | str, args: str, lang: str
     ) -> list[InboxItem]:
-        arg = args.strip().lower()
+        raw_arg = args.strip()
+        arg = raw_arg.lower()
+        parts = raw_arg.split()
         settings = self.ctx.store.get_settings()
-        locked = bool(settings.get("voice_lock", True))
+        locked = is_voice_locked(settings)
         ready, reason = check_voice_delivery_ready(
             self.ctx.config, self.ctx.store, self.ctx.transport
         )
@@ -295,26 +327,61 @@ class SettingsCommands:
                     t("voice.unlock_failed", lang, reason=bidi_ltr(html.escape(reason))),
                 )
                 return []
-            self.ctx.store.update_settings({"voice_lock": False})
+            updated = self.ctx.store.update_settings({"voice_lock": False})
+            eff_mode = resolve_voice_reply_mode(updated, chat_id, owner_id=self.ctx.config.owner_id)
             self.ctx.send_local(
                 chat_id,
                 t("voice.unlocked", lang),
-                buttons=build_voice_buttons(False, lang),
+                buttons=build_voice_buttons(False, lang, reply_mode=eff_mode),
             )
+            return []
+        if parts and parts[0].lower() == "reply":
+            if len(parts) == 2 and parts[1].lower() in VOICE_REPLY_MODES:
+                target_mode = parts[1].lower()
+                if target_mode != "off" and locked:
+                    self.ctx.send_local(chat_id, t("voice.reply_locked", lang))
+                    return []
+                updated = self.ctx.store.set_voice_reply_mode(target_mode, chat_id=chat_id)
+                eff_mode = resolve_voice_reply_mode(
+                    updated, chat_id, owner_id=self.ctx.config.owner_id
+                )
+                self.ctx.send_local(
+                    chat_id,
+                    t("voice.reply_set", lang, mode=t(f"voice.reply_mode.{eff_mode}", lang)),
+                    buttons=build_voice_buttons(locked, lang, reply_mode=eff_mode),
+                )
+                return []
+            if len(parts) == 3 and parts[2].lower() in (*VOICE_REPLY_MODES, "clear"):
+                target_cid = parts[1].strip()
+                target_mode = parts[2].lower()
+                if not self.ctx.store.is_chat_allowed(target_cid):
+                    self.ctx.send_local(chat_id, t("voice.reply_chat_invalid", lang))
+                    return []
+                if target_mode in ("auto", "always") and locked:
+                    self.ctx.send_local(chat_id, t("voice.reply_locked", lang))
+                    return []
+                if target_mode == "clear":
+                    self.ctx.store.set_voice_reply_mode(None, chat_id=target_cid)
+                    self.ctx.send_local(
+                        chat_id,
+                        t("voice.reply_chat_cleared", lang, chat=bidi_ltr(html.escape(target_cid))),
+                    )
+                else:
+                    self.ctx.store.set_voice_reply_mode(target_mode, chat_id=target_cid)
+                    self.ctx.send_local(
+                        chat_id,
+                        t(
+                            "voice.reply_chat_set",
+                            lang,
+                            chat=bidi_ltr(html.escape(target_cid)),
+                            mode=t(f"voice.reply_mode.{target_mode}", lang),
+                        ),
+                    )
+                return []
+            self.ctx.send_local(chat_id, t("voice.usage", lang))
             return []
         if arg and arg != "status":
             self.ctx.send_local(chat_id, t("voice.usage", lang))
             return []
-        state_key = "voice.state.locked" if locked else "voice.state.unlocked"
-        ready_key = "voice.ready.yes" if ready else "voice.ready.no"
-        self.ctx.send_local(
-            chat_id,
-            t(
-                "voice.status",
-                lang,
-                state=t(state_key, lang),
-                ready=t(ready_key, lang, reason=bidi_ltr(html.escape(reason))),
-            ),
-            buttons=build_voice_buttons(locked, lang),
-        )
+        self._send_voice_status(chat_id, lang, ready=ready, reason=reason)
         return []
