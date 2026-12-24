@@ -92,6 +92,8 @@ EVENT_TAXONOMY: frozenset[str] = frozenset(
         "muse_artifact_sent",
         "saved_promoted_to_muse",
         "thread_app_link_updated",
+        "prompt_shortcut_used",
+        "search_source_cards_sent",
         "state_cleanup",
         "poll_loop_wedged",
         "dlq_claim_reclaimed",

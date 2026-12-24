@@ -20,6 +20,7 @@ from telegram_bridge.domain.diag_bundle import (
 )
 from telegram_bridge.domain.heartbeat import HeartbeatService
 from telegram_bridge.domain.probe105 import run_probe_105
+from telegram_bridge.domain.prompt_library import parse_source_spec, render_search_source_cards
 from telegram_bridge.domain.reminders import parse_when_with_recurrence
 from telegram_bridge.domain.security import (
     SecretGuard,
@@ -196,6 +197,14 @@ def build_arg_parser(default_owner_id: int) -> argparse.ArgumentParser:
     co.add_argument("--reply-to")
     co.add_argument("--thread")
     co.add_argument("--allow-outside-workspace", action="store_true")
+    co.add_argument("--pin", action="store_true")
+
+    sr = sub.add_parser("search-result")
+    sr.add_argument("--chat", required=True)
+    sr.add_argument("--text", required=True)
+    sr.add_argument("--source", action="append", default=[])
+    sr.add_argument("--reply-to")
+    sr.add_argument("--thread")
 
     po = sub.add_parser("poll")
     po.add_argument("--chat", required=True)
@@ -784,21 +793,78 @@ def dispatch_cli(gateway: TelegramGateway, args: argparse.Namespace) -> ApiRespo
             rendered = (
                 f'<b>{heading}</b>\n<pre><code class="language-{lang}">{escaped_code}</code></pre>'
             )
-            return gateway.send_text(
+            res = gateway.send_text(
                 args.chat,
                 rendered,
                 reply_to=args.reply_to,
                 thread=args.thread,
             )
+        else:
+            ui_lang = gateway.language.resolve()
+            res = gateway.send_media(
+                args.chat,
+                "document",
+                fpath,
+                caption=f"<b>{html.escape(args.title or t('code.default_title', ui_lang))}</b>",
+                reply_to=args.reply_to,
+                thread=args.thread,
+            )
+        if bool(getattr(args, "pin", False)) and res.get("ok"):
+            if str(args.chat) == str(gateway.config.owner_id):
+                result_obj = res.get("result")
+                mid = result_obj.get("message_id") if isinstance(result_obj, dict) else None
+                if isinstance(mid, int) and not isinstance(mid, bool):
+                    pin_res = gateway.transport.call(
+                        "pinChatMessage",
+                        {"chat_id": args.chat, "message_id": mid, "disable_notification": True},
+                        no_log=True,
+                    )
+                    res["pinned"] = bool(pin_res.get("ok"))
+                    if not pin_res.get("ok"):
+                        res["pin_error"] = str(pin_res.get("description") or "pin failed")
+                else:
+                    res["pinned"] = False
+            else:
+                res["pinned"] = False
+        return res
+
+    if cmd == "search-result":
+        sg = SecretGuard()
+        body_text = _read_text_arg(args.text)
+        if sg.contains_secret(body_text):
+            return {
+                "ok": False,
+                "secret_blocked": True,
+                "error_class": ErrorClass.FORBIDDEN.value,
+                "description": "outbound content blocked by secret policy",
+            }
+        parsed_sources: list[tuple[str, str]] = []
+        for raw_src in args.source or []:
+            if sg.contains_secret(raw_src):
+                return {
+                    "ok": False,
+                    "secret_blocked": True,
+                    "error_class": ErrorClass.FORBIDDEN.value,
+                    "description": "outbound content blocked by secret policy",
+                }
+            spec = parse_source_spec(str(raw_src))
+            if spec is None:
+                return {
+                    "ok": False,
+                    "error_class": ErrorClass.USER_INPUT.value,
+                    "description": f"invalid https source url: {raw_src}",
+                }
+            parsed_sources.append(spec)
         ui_lang = gateway.language.resolve()
-        return gateway.send_media(
+        rendered, url_rows = render_search_source_cards(body_text, parsed_sources, ui_lang)
+        res = gateway.send_text(
             args.chat,
-            "document",
-            fpath,
-            caption=f"<b>{html.escape(args.title or t('code.default_title', ui_lang))}</b>",
+            rendered,
+            buttons=url_rows or None,
             reply_to=args.reply_to,
             thread=args.thread,
         )
+        return res
 
     if cmd == "poll":
         sg = SecretGuard()

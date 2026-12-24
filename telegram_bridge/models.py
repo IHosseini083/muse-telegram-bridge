@@ -108,6 +108,7 @@ class InboxItem(TypedDict, total=False):
     documents: list[DocumentMeta]
     videos: list[VideoMeta]
     mode: str | None
+    mode_options: dict[str, Any]
     action: str
     answer_text: str
     progress: list[dict[str, Any]]
@@ -583,3 +584,14 @@ class FileProvenanceRecord(TypedDict, total=False):
     app_url: str
     name: str
     ts: float
+
+
+class PromptRecord(TypedDict, total=False):
+    """Saved prompt template with optional folder, tags, and private shortcut."""
+
+    name: str
+    text: str
+    folder: str
+    tags: list[str]
+    shortcut: str
+    updated_at: float

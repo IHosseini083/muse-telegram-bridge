@@ -125,6 +125,8 @@ _PERSISTENT_PREFIXES: tuple[str, ...] = (
     "topic:",
     "dig:",
     "muse:",
+    "pre:",
+    "prf:",
 )
 
 _PRIVATE_ONLY_CALLBACK_PREFIXES: tuple[str, ...] = (
@@ -144,6 +146,8 @@ _PRIVATE_ONLY_CALLBACK_PREFIXES: tuple[str, ...] = (
     "sv:",
     "prd:",
     "pr:",
+    "pre:",
+    "prf:",
     "rem:",
     "undo:",
     "lang:",
@@ -368,6 +372,8 @@ class CallbackHandler:
                 "_from_callback": True,
             }
             return self.commands.handle(fake_msg, "/" + name)
+        if data.startswith("mode:img:"):
+            return self._handle_image_mode_option(chat_id, msg_id, data[9:])
         if data == "mode:cancel":
             self.store.update_dict(
                 self.store.paths.modes,
@@ -417,6 +423,10 @@ class CallbackHandler:
             return self._handle_save_bookmark(chat_id, msg)
         if data.startswith(("svd:", "sv:")):
             return self._handle_saved_action(chat_id, msg_id, data)
+        if data.startswith("pre:"):
+            return self._handle_prompt_edit_start(chat_id, msg_id, data[4:])
+        if data.startswith("prf:"):
+            return self._handle_prompt_filter(chat_id, msg_id, data[4:])
         if data.startswith(("prd:", "pr:")):
             return self._handle_prompt_action(chat_id, msg_id, data)
         if data.startswith("files:"):
@@ -1263,17 +1273,34 @@ class CallbackHandler:
 
     def _handle_summary_recent(self, chat_id: int | str, msg_id: Any) -> list[InboxItem]:
         lang = self._lang()
-        self.store.update_dict(
-            self.store.paths.modes,
-            lambda cur: {k: v for k, v in cur.items() if k != str(chat_id)},
-        )
-        self._edit_or_send(chat_id, msg_id, t("summary.recent_queued", lang), [])
+        popped: list[dict[str, Any] | None] = [None]
+
+        def _extract(cur: dict[str, Any]) -> dict[str, Any]:
+            raw = cur.get(str(chat_id))
+            if isinstance(raw, Mapping):
+                popped[0] = dict(raw)
+            return {k: v for k, v in cur.items() if k != str(chat_id)}
+
+        self.store.update_dict(self.store.paths.modes, _extract)
+        meta = popped[0] or {}
+        tid = meta.get("thread_id")
+        cnt = meta.get("target_count")
+        opts: dict[str, Any] = {"target": "recent"}
+        if isinstance(tid, int) and not isinstance(tid, bool) and tid > 0:
+            opts["thread_id"] = tid
+        if isinstance(cnt, int) and not isinstance(cnt, bool) and cnt > 0:
+            opts["message_count"] = cnt
+            ack = t("summary.recent_queued_target", lang, count=format_digits(cnt, lang))
+        else:
+            ack = t("summary.recent_queued", lang)
+        self._edit_or_send(chat_id, msg_id, ack, [])
         return [
             {
                 "type": None,
                 "chat_id": chat_id,
                 "message_id": msg_id if isinstance(msg_id, int) else None,
                 "mode": "summary",
+                "mode_options": opts,
                 "text": "/summary",
                 "thinking": "bubble",
             }
@@ -2717,5 +2744,57 @@ class CallbackHandler:
             )
             self.commands.send_local(chat_id, notice)
             return items
+        self.commands.send_local(chat_id, t("callback.stale", lang))
+        return []
+
+    def _handle_image_mode_option(
+        self, chat_id: int | str, msg_id: Any, tail: str
+    ) -> list[InboxItem]:
+        lang = self._lang()
+        parts = tail.split(":", 1)
+        if len(parts) != 2:
+            self.commands.send_local(chat_id, t("callback.stale", lang))
+            return []
+        ok = self.commands.mode_cmds.update_image_option(chat_id, parts[0], parts[1], msg_id, lang)
+        if not ok:
+            self.commands.send_local(chat_id, t("callback.stale", lang))
+        return []
+
+    def _handle_prompt_edit_start(
+        self, chat_id: int | str, msg_id: Any, raw_idx: str
+    ) -> list[InboxItem]:
+        lang = self._lang()
+        idx = _parse_non_negative_int(raw_idx)
+        prompts = self.store.read_list(self.store.paths.prompts)
+        if idx is None or idx >= len(prompts) or not isinstance(prompts[idx], Mapping):
+            self.commands.send_local(chat_id, t("prompts.missing", lang))
+            return []
+        name_safe = html.escape(str(prompts[idx].get("name") or ""))
+        res = self.commands.send_local(
+            chat_id,
+            t("prompts.edit_prompt", lang, name=name_safe),
+            buttons=[[{"text": t("mode.btn.cancel", lang), "data": "mode:cancel"}]],
+        )
+        result = res.get("result")
+        prompt_id = result.get("message_id") if isinstance(result, Mapping) else msg_id
+        self.commands.mode_cmds._replace_active_mode(
+            chat_id,
+            "prompt_edit",
+            prompt_id,
+            lang,
+            extra={"prompt_idx": idx},
+        )
+        return []
+
+    def _handle_prompt_filter(self, chat_id: int | str, msg_id: Any, tail: str) -> list[InboxItem]:
+        lang = self._lang()
+        if tail == "all":
+            body, rows = self.commands.history_cmds.render_prompts_view(lang)
+            self._edit_or_send(chat_id, msg_id, body, rows)
+            return []
+        if tail.startswith("f:") and tail[2:]:
+            body, rows = self.commands.history_cmds.render_prompts_view(lang, folder=tail[2:])
+            self._edit_or_send(chat_id, msg_id, body, rows)
+            return []
         self.commands.send_local(chat_id, t("callback.stale", lang))
         return []

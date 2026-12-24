@@ -22,6 +22,15 @@ from telegram_bridge.domain.commands_registry import (
     normalize_persian,
 )
 from telegram_bridge.domain.muse_continuity import extract_file_id
+from telegram_bridge.domain.prompt_library import (
+    filter_prompts,
+    is_shortcut_reserved,
+    list_prompt_folders,
+    normalize_prompt_record,
+    parse_prompt_header,
+    resolve_prompt_index,
+)
+from telegram_bridge.domain.security import SecretGuard
 from telegram_bridge.errors import classify_api_error
 from telegram_bridge.logging_utils import get_logger, log_event, scrub_secrets
 from telegram_bridge.models import ButtonRows, InboxItem, InlineButton
@@ -1143,45 +1152,234 @@ class HistoryCommands:
         self.ctx.send_local(chat_id, body, buttons=rows)
         return []
 
+    def _build_prompt_entry(
+        self,
+        name: str,
+        body: str,
+        folder: str,
+        tags: list[str],
+        shortcut: str,
+    ) -> dict[str, Any]:
+        entry: dict[str, Any] = {"name": name, "text": body}
+        if folder:
+            entry["folder"] = folder
+        if tags:
+            entry["tags"] = tags
+        if shortcut:
+            entry["shortcut"] = shortcut
+        if folder or tags or shortcut:
+            entry["updated_at"] = time.time()
+        return entry
+
     def _cmd_save_prompt(
         self, _msg: Mapping[str, Any], chat_id: int | str, args: str, lang: str
     ) -> list[InboxItem]:
+        if SecretGuard().contains_secret(args):
+            self.ctx.send_local(chat_id, t("secret.manual_delete", lang))
+            return []
+        stripped = args.strip()
+        if stripped.lower().startswith("edit ") and "|" in stripped:
+            left_raw, new_body = (p.strip() for p in stripped[5:].split("|", 1))
+            if not left_raw or not new_body:
+                self.ctx.send_local(chat_id, t("prompts.usage", lang))
+                return []
+            prompts = self.ctx.store.read_list(self.ctx.store.paths.prompts)
+            name_tok, folder, tags, shortcut = parse_prompt_header(left_raw)
+            if shortcut and is_shortcut_reserved(shortcut):
+                self.ctx.send_local(
+                    chat_id, t("prompts.shortcut_reserved", lang, name=bidi_ltr(f"/{shortcut}"))
+                )
+                return []
+            idx = resolve_prompt_index(prompts, name_tok or left_raw)
+            if idx is None or not isinstance(prompts[idx], Mapping):
+                self.ctx.send_local(chat_id, t("prompts.missing", lang))
+                return []
+            existing = normalize_prompt_record(prompts[idx])
+            updated_name = str(existing.get("name") or name_tok)
+            updated_entry = self._build_prompt_entry(
+                updated_name,
+                new_body,
+                folder or str(existing.get("folder") or ""),
+                tags or list(existing.get("tags") or []),
+                shortcut or str(existing.get("shortcut") or ""),
+            )
+            self.ctx.store.update_list(
+                self.ctx.store.paths.prompts,
+                lambda cur: [updated_entry if i == idx else item for i, item in enumerate(cur)],
+            )
+            self.ctx.send_local(chat_id, t("prompts.updated", lang, name=html.escape(updated_name)))
+            return []
+
         if "|" in args:
-            name, body = (part.strip() for part in args.split("|", 1))
+            left_raw, body = (part.strip() for part in args.split("|", 1))
+            name, folder, tags, shortcut = parse_prompt_header(left_raw)
             if not name or not body:
                 self.ctx.send_local(chat_id, t("prompts.usage", lang))
                 return []
+            if shortcut and is_shortcut_reserved(shortcut):
+                self.ctx.send_local(
+                    chat_id, t("prompts.shortcut_reserved", lang, name=bidi_ltr(f"/{shortcut}"))
+                )
+                return []
+            entry = self._build_prompt_entry(name, body, folder, tags, shortcut)
             self.ctx.store.update_list(
                 self.ctx.store.paths.prompts,
-                lambda cur: [*cur, {"name": name, "text": body}],
+                lambda cur: [*cur, entry],
             )
             self.ctx.send_local(chat_id, t("prompts.saved", lang, name=html.escape(name)))
         else:
             self.ctx.send_local(chat_id, t("prompts.usage", lang))
         return []
 
-    def render_prompts_view(self, lang: str) -> tuple[str, ButtonRows | None]:
-        """Render `/prompts` list with confirmation-gated delete buttons."""
+    def apply_prompt_edit(self, chat_id: int | str, idx: int, new_raw: str, lang: str) -> bool:
+        """Apply an interactive `prompt_edit` reply to an existing prompt template."""
+        if SecretGuard().contains_secret(new_raw):
+            self.ctx.send_local(chat_id, t("secret.manual_delete", lang))
+            return False
+        prompts = self.ctx.store.read_list(self.ctx.store.paths.prompts)
+        if idx < 0 or idx >= len(prompts) or not isinstance(prompts[idx], Mapping):
+            self.ctx.send_local(chat_id, t("prompts.missing", lang))
+            return False
+        existing = normalize_prompt_record(prompts[idx])
+        text_in = new_raw.strip()
+        if not text_in:
+            self.ctx.send_local(chat_id, t("prompts.usage", lang))
+            return False
+        if "|" in text_in:
+            left_raw, new_body = (p.strip() for p in text_in.split("|", 1))
+            if not new_body:
+                self.ctx.send_local(chat_id, t("prompts.usage", lang))
+                return False
+            p_name, folder, tags, shortcut = parse_prompt_header(left_raw)
+            if shortcut and is_shortcut_reserved(shortcut):
+                self.ctx.send_local(
+                    chat_id, t("prompts.shortcut_reserved", lang, name=bidi_ltr(f"/{shortcut}"))
+                )
+                return False
+            updated_name = p_name or str(existing.get("name") or "")
+            updated_entry = self._build_prompt_entry(
+                updated_name,
+                new_body,
+                folder or str(existing.get("folder") or ""),
+                tags or list(existing.get("tags") or []),
+                shortcut or str(existing.get("shortcut") or ""),
+            )
+        else:
+            updated_name = str(existing.get("name") or "")
+            updated_entry = self._build_prompt_entry(
+                updated_name,
+                text_in,
+                str(existing.get("folder") or ""),
+                list(existing.get("tags") or []),
+                str(existing.get("shortcut") or ""),
+            )
+        self.ctx.store.update_list(
+            self.ctx.store.paths.prompts,
+            lambda cur: [updated_entry if i == idx else item for i, item in enumerate(cur)],
+        )
+        self.ctx.send_local(chat_id, t("prompts.updated", lang, name=html.escape(updated_name)))
+        return True
+
+    def render_prompts_view(
+        self,
+        lang: str,
+        *,
+        folder: str = "",
+        tag: str = "",
+        query: str = "",
+    ) -> tuple[str, ButtonRows | None]:
+        """Render `/prompts` library with folder/tag/search filters, edit, and delete confirm."""
         prompts = self.ctx.store.read_list(self.ctx.store.paths.prompts)
         if not prompts:
             return t("prompts.empty", lang), None
-        rows: ButtonRows = [
-            [
-                {
-                    "text": f"📝 {_short_button_text(str(p.get('name') or ''), 20)}",
-                    "data": f"pr:{i}",
-                },
-                {"text": "🗑", "data": f"prd:ask:{i}"},
-            ]
-            for i, p in enumerate(prompts)
-            if isinstance(p, Mapping)
-        ]
-        return t("prompts.title", lang), rows
+        folders = list_prompt_folders(prompts)
+        matched = filter_prompts(prompts, folder=folder, tag=tag, query=query)
+        is_filtered = bool(folder.strip() or tag.strip() or query.strip())
+
+        filter_chips: list[InlineButton] = []
+        if folders:
+            all_lbl = f"📁 {t('prompts.folder_all', lang)}"
+            if not folder.strip():
+                all_lbl = f"✓ {all_lbl}"
+            filter_chips.append({"text": all_lbl, "data": "prf:all"})
+            for f_name in folders[:4]:
+                chip_data = f"prf:f:{f_name}"
+                if len(chip_data.encode("utf-8")) > self.ctx.config.limits.callback_data_limit:
+                    continue
+                lbl = _short_button_text(f_name, 12)
+                if f_name.lower() == folder.strip().lower():
+                    lbl = f"✓ {lbl}"
+                filter_chips.append({"text": lbl, "data": chip_data})
+
+        summary_parts: list[str] = []
+        if folder.strip():
+            summary_parts.append(f"[{html.escape(folder.strip())}]")
+        if tag.strip():
+            summary_parts.append(bidi_ltr(f"#{html.escape(tag.strip().lstrip('#'))}"))
+        if query.strip():
+            summary_parts.append(f"“{html.escape(query.strip()[:30])}”")
+        summary_line = (
+            t("prompts.filter_summary", lang, parts=" · ".join(summary_parts))
+            if summary_parts
+            else ""
+        )
+
+        if not matched:
+            body = (
+                f"{summary_line}\n{t('prompts.filter_empty', lang)}"
+                if summary_line
+                else t("prompts.filter_empty", lang)
+            )
+            return body, ([filter_chips] if filter_chips else None)
+
+        lines: list[str] = [summary_line] if summary_line else []
+        rows: ButtonRows = []
+        for orig_idx, rec in matched:
+            name_raw = str(rec.get("name") or "")
+            meta_badges: list[str] = []
+            if rec.get("folder"):
+                meta_badges.append(f"[{html.escape(str(rec['folder']))}]")
+            for tg in rec.get("tags") or []:
+                meta_badges.append(bidi_ltr(f"#{html.escape(tg)}"))
+            if rec.get("shortcut"):
+                meta_badges.append(f"<code>{bidi_ltr('/' + str(rec['shortcut']))}</code>")
+            if meta_badges:
+                lines.append(f"• {html.escape(name_raw)} — {' '.join(meta_badges)}")
+            rows.append(
+                [
+                    {
+                        "text": f"📝 {_short_button_text(name_raw, 20)}",
+                        "data": f"pr:{orig_idx}",
+                    },
+                    {"text": "🗑", "data": f"prd:ask:{orig_idx}"},
+                    {"text": "✏️", "data": f"pre:{orig_idx}"},
+                ]
+            )
+        if filter_chips:
+            rows.append(filter_chips)
+        header = t("prompts.title", lang)
+        if lines or is_filtered:
+            return header + "\n" + "\n".join(lines), rows
+        return header, rows
 
     def _cmd_prompts(
-        self, _msg: Mapping[str, Any], chat_id: int | str, _args: str, lang: str
+        self, _msg: Mapping[str, Any], chat_id: int | str, args: str, lang: str
     ) -> list[InboxItem]:
-        body, rows = self.render_prompts_view(lang)
+        folder = ""
+        tag = ""
+        kept: list[str] = []
+        for tok in args.split():
+            low = tok.lower()
+            if low.startswith("folder:"):
+                val = tok.split(":", 1)[1].strip()
+                if val:
+                    folder = val
+                    continue
+            elif tok.startswith("#") and len(tok) > 1:
+                tag = tok[1:].strip()
+                continue
+            kept.append(tok)
+        body, rows = self.render_prompts_view(lang, folder=folder, tag=tag, query=" ".join(kept))
         self.ctx.send_local(chat_id, body, buttons=rows)
         return []
 

@@ -856,6 +856,22 @@ class UpdateRouter:
                     chat_id, str(pending_mode.get("rid") or ""), text, lang
                 )
                 return []
+            if mode_name == "prompt_edit":
+                prompt_id = pending_mode.get("prompt_id")
+                if isinstance(prompt_id, int):
+                    self.transport.call(
+                        "editMessageReplyMarkup",
+                        {
+                            "chat_id": chat_id,
+                            "message_id": prompt_id,
+                            "reply_markup": build_keyboard([]),
+                        },
+                        no_log=True,
+                    )
+                self.commands.history_cmds.apply_prompt_edit(
+                    chat_id, int(pending_mode.get("prompt_idx", -1)), text, lang
+                )
+                return []
             mode_label = (
                 t(f"mode.{mode_name}", lang)
                 if mode_name in ("image", "video", "code", "search", "summary")
@@ -876,6 +892,20 @@ class UpdateRouter:
                 )
             item = message_to_item(message)
             item["mode"] = mode_name
+            if mode_name == "image":
+                img_opts: dict[str, Any] = {}
+                if pending_mode.get("image_style"):
+                    img_opts["style"] = str(pending_mode["image_style"])
+                if pending_mode.get("image_size"):
+                    img_opts["size"] = str(pending_mode["image_size"])
+                if img_opts:
+                    item["mode_options"] = img_opts
+            elif mode_name == "search":
+                item["mode_options"] = {"format": "source_cards", "require_sources": True}
+            elif mode_name == "code":
+                item["mode_options"] = {"pin_code_file": True}
+            elif mode_name == "summary":
+                item["mode_options"] = {"target": "text"}
             return [item]
 
         # Photo without caption (single photo, not part of an album) -> quick menu
