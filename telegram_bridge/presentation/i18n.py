@@ -1032,6 +1032,37 @@ FA_CATALOG: dict[str, str] = {
     "dash.btn.queue": "📥 صف",
     "dash.btn.reminders": "⏰ یادآوری‌ها",
     "dash.btn.unpin": "📌 برداشتن",
+    # Phase 6A-3: find/history filters, full-hit view, topic lifecycle
+    "filter.role.all": "همه",
+    "filter.role.user": "شما",
+    "filter.role.assistant": "Muse",
+    "filter.days.0": "همه زمان‌ها",
+    "filter.days.1": "امروز",
+    "filter.days.7": "۷ روز",
+    "filter.days.30": "۳۰ روز",
+    "filter.scope.here": "این موضوع",
+    "filter.scope.all": "همه موضوع‌ها",
+    "filter.summary": "<i>فیلتر: {parts}</i>",
+    "find.btn.full": "📖 {idx}",
+    "find.hit.title": "📖 <b>متن کامل پیام</b>\n{role} · {when} ({age}){topic}\n\n{text}",
+    "find.hit.back": "↩️ بازگشت به نتایج",
+    "find.hit.topic_tag": " · موضوع {topic}",
+    "topic.list.title": "🗂 <b>موضوع‌ها ({count})</b>\n{lines}",
+    "topic.list.empty": "🗂 هنوز موضوعی ثبت نشده است. با /topic یک موضوع بساز.",
+    "topic.status.open": "🟢 باز",
+    "topic.status.closed": "🔒 بسته",
+    "topic.closed": "🔒 موضوع {label} بسته شد.",
+    "topic.reopened": "🔓 موضوع {label} دوباره باز شد.",
+    "topic.already_closed": "🔒 موضوع {label} از قبل بسته بود.",
+    "topic.already_open": "🔓 موضوع {label} از قبل باز بود.",
+    "topic.action_failed": "🗂 انجام تغییر روی موضوع ممکن نشد: {reason}",
+    "topic.need_thread": (
+        "🗂 این دستور را داخل یک موضوع بزن یا شناسه یا نام موضوع را بنویس "
+        f"(مثلاً <code>{LRI}/topic close 42{PDI}</code>)."
+    ),
+    "topic.btn.close": "🔒 بستن {label}",
+    "topic.btn.reopen": "🔓 باز کردن {label}",
+    "topic.btn.refresh": "🔄 تازه‌سازی",
 }
 
 EN_CATALOG: dict[str, str] = {
@@ -1988,6 +2019,36 @@ EN_CATALOG: dict[str, str] = {
     "dash.btn.queue": "📥 Queue",
     "dash.btn.reminders": "⏰ Reminders",
     "dash.btn.unpin": "📌 Unpin",
+    # Phase 6A-3: find/history filters, full-hit view, topic lifecycle
+    "filter.role.all": "All",
+    "filter.role.user": "You",
+    "filter.role.assistant": "Muse",
+    "filter.days.0": "All time",
+    "filter.days.1": "Today",
+    "filter.days.7": "7d",
+    "filter.days.30": "30d",
+    "filter.scope.here": "This topic",
+    "filter.scope.all": "All topics",
+    "filter.summary": "<i>Filter: {parts}</i>",
+    "find.btn.full": "📖 {idx}",
+    "find.hit.title": "📖 <b>Full Message</b>\n{role} · {when} ({age}){topic}\n\n{text}",
+    "find.hit.back": "↩️ Back to results",
+    "find.hit.topic_tag": " · Topic {topic}",
+    "topic.list.title": "🗂 <b>Topics ({count})</b>\n{lines}",
+    "topic.list.empty": "🗂 No topics recorded yet. Create one with /topic.",
+    "topic.status.open": "🟢 Open",
+    "topic.status.closed": "🔒 Closed",
+    "topic.closed": "🔒 Topic {label} closed.",
+    "topic.reopened": "🔓 Topic {label} reopened.",
+    "topic.already_closed": "🔒 Topic {label} was already closed.",
+    "topic.already_open": "🔓 Topic {label} was already open.",
+    "topic.action_failed": "🗂 Could not update topic: {reason}",
+    "topic.need_thread": (
+        "🗂 Run this inside a topic or pass a topic ID or name (e.g. <code>/topic close 42</code>)."
+    ),
+    "topic.btn.close": "🔒 Close {label}",
+    "topic.btn.reopen": "🔓 Reopen {label}",
+    "topic.btn.refresh": "🔄 Refresh",
 }
 
 CATALOGS: dict[Locale, dict[str, str]] = {
@@ -2043,10 +2104,11 @@ COMMAND_CATALOG: tuple[CommandMeta, ...] = (
     CommandMeta(
         name="topic",
         group="conversation",
-        desc_fa="🗂 موضوع تازه",
-        desc_en="🗂 New topic",
-        args_fa="[نام]",
-        args_en="[name]",
+        desc_fa="🗂 مدیریت موضوع‌ها",
+        desc_en="🗂 Manage topics",
+        args_fa="[نام | list | close | reopen]",
+        args_en="[name | list | close | reopen]",
+        aliases=("topics",),
     ),
     CommandMeta(
         name="retry",

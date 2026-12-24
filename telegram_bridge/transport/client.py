@@ -577,6 +577,10 @@ ALLOWED_API_METHODS: dict[str, MethodSchema] = {
             "button": "mapping",
         },
     ),
+    "closeForumTopic": MethodSchema(
+        required=frozenset({"chat_id", "message_thread_id"}),
+        fields={"chat_id": "chat_id", "message_thread_id": "int"},
+    ),
     "copyMessage": MethodSchema(
         required=frozenset({"chat_id", "from_chat_id", "message_id"}),
         fields={
@@ -706,6 +710,10 @@ ALLOWED_API_METHODS: dict[str, MethodSchema] = {
             "message_id": "int",
             "disable_notification": "bool",
         },
+    ),
+    "reopenForumTopic": MethodSchema(
+        required=frozenset({"chat_id", "message_thread_id"}),
+        fields={"chat_id": "chat_id", "message_thread_id": "int"},
     ),
     "sendAnimation": MethodSchema(
         required=frozenset({"chat_id", "animation"}),
