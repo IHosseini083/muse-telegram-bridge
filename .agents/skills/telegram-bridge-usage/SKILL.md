@@ -98,6 +98,10 @@ $TG muse-upsert --kind artifact --id art-1 --title "Report" --space "Ops" --path
 $TG muse-link-thread --thread "$THREAD_ID" --url "https://app.example/thread/123"
 $TG file-provenance --file-id "$FILE_ID" --source worker --workspace-path "report.pdf" --thread "$THREAD_ID"
 
+# Search source cards & pinned code files
+$TG search-result --chat "$CHAT_ID" --text "Summary..." --source "Docs|https://example.org/docs"
+$TG code --chat "$CHAT_ID" --path ./snippet.py --pin
+
 # Voice replies (only when item prefs.reply_with_voice is true; TTS audio file required)
 $TG voice-mode --chat "$CHAT_ID"
 $TG voice --chat "$CHAT_ID" --path ./reply.ogg --reply-to "$MSG_ID"

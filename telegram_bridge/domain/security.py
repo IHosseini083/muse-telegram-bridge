@@ -175,6 +175,7 @@ _INBOX_CONTENT_FIELDS: tuple[str, ...] = (
     "topic_project",
     "handoff_source",
     "muse_action",
+    "mode_options",
 )
 
 

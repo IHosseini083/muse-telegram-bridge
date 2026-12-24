@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 import logging
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -30,7 +31,9 @@ from telegram_bridge.domain.heartbeat import HeartbeatService
 from telegram_bridge.domain.language import LanguageService
 from telegram_bridge.domain.muse_continuity import MuseContinuityService
 from telegram_bridge.domain.presence import PresenceService
+from telegram_bridge.domain.prompt_library import find_prompt_by_shortcut
 from telegram_bridge.domain.reminders import ReminderService
+from telegram_bridge.domain.security import SecretGuard
 from telegram_bridge.domain.thinking import ThinkingManager
 from telegram_bridge.domain.topic_projects import TopicProjectService
 from telegram_bridge.errors import (
@@ -343,6 +346,50 @@ class CommandHandler:
                     self.send_local(chat_id, body, buttons=btns)
                     return []
 
+            is_private = self._is_private_owner_chat(
+                chat_id, str(chat_type) if chat_type is not None else None
+            )
+            if is_private:
+                shortcut_rec = find_prompt_by_shortcut(
+                    self.store.read_list(self.store.paths.prompts), cmd
+                )
+                if shortcut_rec is not None:
+                    sc_text = str(shortcut_rec.get("text") or "")
+                    sc_name = str(shortcut_rec.get("name") or cmd.lstrip("/"))
+                    if SecretGuard().contains_secret(sc_text):
+                        self.send_local(chat_id, t("secret.manual_delete", lang))
+                        return []
+                    full_text = f"{sc_text}\n\n{args.strip()}" if args.strip() else sc_text
+                    raw_tid = message.get("message_thread_id")
+                    tid = (
+                        raw_tid
+                        if isinstance(raw_tid, int)
+                        and not isinstance(raw_tid, bool)
+                        and raw_tid > 0
+                        else None
+                    )
+                    log_event(
+                        _LOGGER,
+                        logging.INFO,
+                        "prompt_shortcut_used",
+                        shortcut=str(shortcut_rec.get("shortcut") or cmd.lstrip("/")),
+                    )
+                    self.send_local(
+                        chat_id,
+                        t("prompts.shortcut_used", lang, name=html.escape(sc_name)),
+                        thread_id=tid,
+                    )
+                    return [
+                        {
+                            "type": None,
+                            "chat_id": chat_id,
+                            "message_id": msg_id,
+                            "message_thread_id": tid,
+                            "text": full_text,
+                            "template": sc_name,
+                            "thinking": "bubble",
+                        }
+                    ]
             log_event(_LOGGER, logging.INFO, "command_handled", command=cmd, group="unknown")
             reply_to = msg_id if str(chat_id) != str(self.config.owner_id) else None
             alias_map: dict[str, str] = {}
@@ -351,9 +398,6 @@ class CommandHandler:
                 for alias in meta.aliases:
                     alias_map[alias] = meta.name
             suggestion = suggest_command(cmd, alias_map)
-            is_private = self._is_private_owner_chat(
-                chat_id, str(chat_type) if chat_type is not None else None
-            )
             sug_btns: ButtonRows = []
             if suggestion is not None and (
                 is_private or f"/{suggestion}" not in PRIVATE_ONLY_COMMANDS

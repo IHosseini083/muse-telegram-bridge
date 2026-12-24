@@ -11,8 +11,14 @@ from telegram_bridge.domain.commands_registry import (
     CommandRegistry,
     message_to_item,
 )
+from telegram_bridge.domain.prompt_library import (
+    IMAGE_SIZES,
+    IMAGE_STYLES,
+    build_image_mode_keyboard,
+    parse_image_inline_options,
+)
 from telegram_bridge.models import InboxItem
-from telegram_bridge.presentation.i18n import t
+from telegram_bridge.presentation.i18n import bidi_ltr, format_digits, t
 from telegram_bridge.presentation.keyboards import build_keyboard
 
 
@@ -40,31 +46,97 @@ class ModeCommands:
         mode = cmd[1:]
         if args.strip():
             item = message_to_item(msg)
-            item["text"] = args.strip()
             item["mode"] = mode
+            if mode == "image":
+                clean_prompt, opts = parse_image_inline_options(args.strip())
+                item["text"] = clean_prompt or args.strip()
+                if opts:
+                    item["mode_options"] = opts
+            elif mode == "search":
+                item["text"] = args.strip()
+                item["mode_options"] = {"format": "source_cards", "require_sources": True}
+            elif mode == "code":
+                item["text"] = args.strip()
+                item["mode_options"] = {"pin_code_file": True}
+            else:
+                item["text"] = args.strip()
             return [item]
         return self.mode_prompt(chat_id, mode, t(f"mode.{mode}", lang))
+
+    def _render_image_prompt_text(self, lang: str, *, style: str = "", size: str = "") -> str:
+        style_disp = (
+            t(f"mode.image.style.{style}", lang)
+            if style in IMAGE_STYLES
+            else t("mode.image.opt_none", lang)
+        )
+        size_disp = bidi_ltr(size) if size in IMAGE_SIZES else t("mode.image.opt_none", lang)
+        return t("mode.image.prompt", lang, style=style_disp, size=size_disp)
 
     def _cmd_summary(
         self, msg: Mapping[str, Any], chat_id: int | str, args: str, lang: str
     ) -> list[InboxItem]:
         raw_text = str(msg.get("text") or "")
         cmd = raw_text.split(None, 1)[0].split("@")[0].lower()
-        if args.strip() or isinstance(msg.get("reply_to_message"), Mapping):
+        reply_msg = msg.get("reply_to_message")
+        if isinstance(reply_msg, Mapping):
             item = message_to_item(msg)
             item["mode"] = "summary"
             item["text"] = args.strip() or cmd
+            item["mode_options"] = {
+                "target": "reply",
+                "target_message_id": reply_msg.get("message_id"),
+            }
             return [item]
+        if args.strip():
+            item = message_to_item(msg)
+            item["mode"] = "summary"
+            item["text"] = args.strip()
+            item["mode_options"] = {"target": "text"}
+            return [item]
+        raw_tid = msg.get("message_thread_id")
+        tid = (
+            raw_tid
+            if isinstance(raw_tid, int) and not isinstance(raw_tid, bool) and raw_tid > 0
+            else None
+        )
         hist_rows = self.ctx.store.read_jsonl(self.ctx.store.paths.history, limit=40)
-        has_recent = any(r.get("role") in ("user", "assistant") for r in hist_rows)
+        msg_rows = [
+            r
+            for r in hist_rows
+            if r.get("role") in ("user", "assistant")
+            and (tid is None or str(r.get("thread")) == str(tid))
+        ]
+        target_count = len(msg_rows)
         rows = []
-        if has_recent:
+        if target_count > 0:
             rows.append([{"text": t("summary.btn.recent", lang), "data": "sum:recent"}])
+            if tid is not None:
+                target_desc = t(
+                    "summary.target.topic",
+                    lang,
+                    topic=bidi_ltr(f"#{tid}"),
+                    count=format_digits(target_count, lang),
+                )
+            else:
+                target_desc = t(
+                    "summary.target.recent",
+                    lang,
+                    count=format_digits(target_count, lang),
+                )
+            prompt_body = t("summary.prompt_target", lang, target=target_desc)
+        else:
+            prompt_body = t("summary.prompt", lang)
         rows.append([{"text": t("mode.btn.cancel", lang), "data": "mode:cancel"}])
-        res = self.ctx.send_local(chat_id, t("summary.prompt", lang), buttons=rows)
+        res = self.ctx.send_local(chat_id, prompt_body, buttons=rows)
         result = res.get("result")
         prompt_id = result.get("message_id") if isinstance(result, dict) else None
-        self._replace_active_mode(chat_id, "summary", prompt_id, lang)
+        self._replace_active_mode(
+            chat_id,
+            "summary",
+            prompt_id,
+            lang,
+            extra={"thread_id": tid, "target_count": target_count},
+        )
         return []
 
     def _cmd_cancel(
@@ -92,7 +164,13 @@ class ModeCommands:
         return []
 
     def _replace_active_mode(
-        self, chat_id: int | str, mode: str, prompt_id: Any, lang: str
+        self,
+        chat_id: int | str,
+        mode: str,
+        prompt_id: Any,
+        lang: str,
+        *,
+        extra: Mapping[str, Any] | None = None,
     ) -> None:
         prev: list[Any] = [None]
 
@@ -100,10 +178,10 @@ class ModeCommands:
             old = cur.get(str(chat_id))
             if isinstance(old, dict):
                 prev[0] = old.get("prompt_id")
-            return {
-                **cur,
-                str(chat_id): {"mode": mode, "prompt_id": prompt_id, "ts": time.time()},
-            }
+            entry: dict[str, Any] = {"mode": mode, "prompt_id": prompt_id, "ts": time.time()}
+            if extra:
+                entry.update(extra)
+            return {**cur, str(chat_id): entry}
 
         self.ctx.store.update_dict(self.ctx.store.paths.modes, _store)
         old_pid = prev[0]
@@ -120,9 +198,76 @@ class ModeCommands:
                 no_log=True,
             )
 
+    def update_image_option(
+        self,
+        chat_id: int | str,
+        opt_kind: str,
+        opt_val: str,
+        msg_id: Any,
+        lang: str,
+    ) -> bool:
+        """Toggle an active `/image` style or size option in `modes.json` and refresh buttons."""
+        if opt_kind == "style" and opt_val not in IMAGE_STYLES:
+            return False
+        if opt_kind == "size" and opt_val not in IMAGE_SIZES:
+            return False
+        if opt_kind not in ("style", "size"):
+            return False
+        field = "image_style" if opt_kind == "style" else "image_size"
+        chat_str = str(chat_id)
+        updated: list[dict[str, Any] | None] = [None]
+
+        def _mutate(cur: dict[str, Any]) -> dict[str, Any]:
+            rec = cur.get(chat_str)
+            if not isinstance(rec, Mapping) or rec.get("mode") != "image":
+                return cur
+            next_rec = dict(rec)
+            next_rec[field] = "" if next_rec.get(field) == opt_val else opt_val
+            updated[0] = next_rec
+            return {**cur, chat_str: next_rec}
+
+        self.ctx.store.update_dict(self.ctx.store.paths.modes, _mutate)
+        rec_out = updated[0]
+        if rec_out is None:
+            return False
+        style = str(rec_out.get("image_style") or "")
+        size = str(rec_out.get("image_size") or "")
+        if isinstance(msg_id, int):
+            self.ctx.transport.call(
+                "editMessageText",
+                {
+                    "chat_id": chat_id,
+                    "message_id": msg_id,
+                    "text": self._render_image_prompt_text(lang, style=style, size=size),
+                    "parse_mode": "HTML",
+                    "reply_markup": build_keyboard(
+                        build_image_mode_keyboard(lang, style=style, size=size),
+                        limits=self.ctx.config.limits,
+                    ),
+                },
+                no_log=True,
+            )
+        return True
+
     def mode_prompt(self, chat_id: int | str, mode: str, label: str) -> list[InboxItem]:
         """Display a cancellable mode prompt (never ForceReply) with 10-minute expiry."""
         lang = self.ctx.language.resolve()
+        if mode == "image":
+            res = self.ctx.send_local(
+                chat_id,
+                self._render_image_prompt_text(lang),
+                buttons=build_image_mode_keyboard(lang),
+            )
+            result = res.get("result")
+            prompt_id = result.get("message_id") if isinstance(result, dict) else None
+            self._replace_active_mode(
+                chat_id,
+                mode,
+                prompt_id,
+                lang,
+                extra={"image_style": "", "image_size": ""},
+            )
+            return []
         res = self.ctx.send_local(
             chat_id,
             t("mode.prompt", lang, label=label),

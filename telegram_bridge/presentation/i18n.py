@@ -1153,6 +1153,26 @@ FA_CATALOG: dict[str, str] = {
     "files.source.export": "اکسپورت",
     "files.source.artifact": "آرتیفکت",
     "files.source.cli": f"{LRI}CLI{PDI}",
+    # Phase 6B-5: modes as experiences & saved prompt library
+    "mode.image.prompt": ("🎨 متن تصویرت را بنویس.\nسبک: <b>{style}</b> · اندازه: <b>{size}</b>"),
+    "mode.image.opt_none": "پیش‌فرض",
+    "mode.image.style.photo": "عکس",
+    "mode.image.style.art": "هنری",
+    "mode.image.style.minimal": "مینیمال",
+    "search.sources_heading": "🔗 <b>منابع</b>",
+    "summary.prompt_target": "📝 <b>خلاصه‌سازی</b>\nهدف فعلی: {target}\nیا یک متن/ریپلای بفرست:",
+    "summary.target.recent": "{count} پیام اخیر",
+    "summary.target.topic": "{count} پیام اخیر موضوع {topic}",
+    "summary.recent_queued_target": "📝 در حال خلاصه‌سازی {count} پیام اخیر…",
+    "prompts.filter_empty": "📝 پرامپتی با این فیلتر پیدا نشد.",
+    "prompts.filter_summary": "فیلتر: {parts}",
+    "prompts.folder_all": "همه",
+    "prompts.updated": "📝 پرامپت «{name}» به‌روز شد.",
+    "prompts.shortcut_reserved": "⚠️ میان‌بُر {name} جزو دستورهای اصلی ربات است.",
+    "prompts.shortcut_used": "📝 پرامپت «{name}» در صف قرار گرفت.",
+    "prompts.edit_prompt": (
+        "✏️ متن جدید پرامپت «{name}» را بفرست (اختیاری: <code>[پوشه] #تگ @میانبر | متن</code>):"
+    ),
     # Phase 6B-1: voice replies & per-chat voice mode
     "voice.status_reply_line": "پاسخ صوتی: <b>{mode}</b>",
     "voice.reply_mode.off": "خاموش",
@@ -2298,6 +2318,28 @@ EN_CATALOG: dict[str, str] = {
     "files.source.export": "Export",
     "files.source.artifact": "Artifact",
     "files.source.cli": "CLI",
+    # Phase 6B-5: modes as experiences & saved prompt library
+    "mode.image.prompt": (
+        "🎨 Send your image prompt.\nStyle: <b>{style}</b> · Size: <b>{size}</b>"
+    ),
+    "mode.image.opt_none": "Default",
+    "mode.image.style.photo": "Photo",
+    "mode.image.style.art": "Art",
+    "mode.image.style.minimal": "Minimal",
+    "search.sources_heading": "🔗 <b>Sources</b>",
+    "summary.prompt_target": "📝 <b>Summarize</b>\nCurrent target: {target}\nOr send text/reply:",
+    "summary.target.recent": "{count} recent message(s)",
+    "summary.target.topic": "{count} recent message(s) in topic {topic}",
+    "summary.recent_queued_target": "📝 Summarizing {count} recent message(s)…",
+    "prompts.filter_empty": "📝 No saved prompts match that filter.",
+    "prompts.filter_summary": "Filter: {parts}",
+    "prompts.folder_all": "All",
+    "prompts.updated": "📝 Updated prompt “{name}”.",
+    "prompts.shortcut_reserved": "⚠️ Shortcut {name} is reserved by a built-in command.",
+    "prompts.shortcut_used": "📝 Queued prompt “{name}”.",
+    "prompts.edit_prompt": (
+        "✏️ Send new text for “{name}” (optional: <code>[Folder] #tag @shortcut | text</code>):"
+    ),
     # Phase 6B-1: voice replies & per-chat voice mode
     "voice.status_reply_line": "Voice replies: <b>{mode}</b>",
     "voice.reply_mode.off": "Off",
