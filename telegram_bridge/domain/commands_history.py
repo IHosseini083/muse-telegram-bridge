@@ -8,7 +8,7 @@ import logging
 import math
 import time
 from collections import OrderedDict
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -95,6 +95,7 @@ def parse_history_filters(
     default_thread: int | str | None,
     zone: ZoneInfo,
     now_ts: float,
+    topic_resolver: Callable[[str], int | None] | None = None,
 ) -> tuple[str, str, int, float | None, int | str | None]:
     """Extract `from:`/`role:`, `since:`, and `topic:` tokens from query text."""
     role = "all"
@@ -137,13 +138,16 @@ def parse_history_filters(
                 except ValueError:
                     kept.append(tok)
         elif low.startswith("topic:"):
-            val = low.split(":", 1)[1]
+            raw_val = tok.split(":", 1)[1]
+            val = raw_val.lower()
             if val == "all":
                 thread_id = None
             elif val == "here":
                 thread_id = default_thread
             else:
                 parsed_tid = _parse_topic_int(val)
+                if parsed_tid is None and topic_resolver is not None:
+                    parsed_tid = topic_resolver(raw_val)
                 if parsed_tid is not None:
                     thread_id = parsed_tid
                 else:
@@ -245,6 +249,7 @@ class HistoryCommands:
         registry.register(("/prompts",), group="history", handler=self._cmd_prompts)
         registry.register(("/undo",), group="history", handler=self._cmd_undo)
         registry.register(("/topic", "/topics"), group="history", handler=self._cmd_topic)
+        registry.register(("/private",), group="history", handler=self._cmd_private)
 
     def _cache_find_state(self, state: FindQueryState, *, qid: str | None = None) -> str:
         clean = state.query.strip()
@@ -702,6 +707,7 @@ class HistoryCommands:
             default_thread=origin_tid,
             zone=zone,
             now_ts=now_ts,
+            topic_resolver=lambda name: self._resolve_topic_ref(chat_id, name),
         )
         text, buttons = self.render_history_page(
             thread_id,
@@ -729,6 +735,7 @@ class HistoryCommands:
             default_thread=None,
             zone=zone,
             now_ts=now_ts,
+            topic_resolver=lambda name: self._resolve_topic_ref(chat_id, name),
         )
         text, buttons = self.render_find_page(
             query,
@@ -918,6 +925,17 @@ class HistoryCommands:
             self.ctx.send_local(chat_id, t("undo.empty", lang))
         return []
 
+    def send_topic_api_error(
+        self,
+        chat_id: int | str,
+        res: Mapping[str, Any],
+        lang: str,
+        *,
+        is_create: bool = False,
+    ) -> None:
+        """Report a Telegram forum-topic API failure honestly in the owner's language."""
+        self._send_topic_api_error(chat_id, res, lang, is_create=is_create)
+
     def _send_topic_api_error(
         self,
         chat_id: int | str,
@@ -973,6 +991,7 @@ class HistoryCommands:
     ) -> tuple[str, ButtonRows]:
         """Render recorded topics for a chat with open/closed badges, paging, and action buttons."""
         topics = self.ctx.store.list_topics(chat_id=chat_id)
+        projects = self.ctx.topic_projects.list_projects(chat_id)
         refresh_row: list[InlineButton] = [
             {"text": t("topic.btn.refresh", lang), "data": "topic:list"}
         ]
@@ -985,7 +1004,6 @@ class HistoryCommands:
 
         lines: list[str] = []
         rows: ButtonRows = []
-        pair: list[InlineButton] = []
         for item in chunk:
             tid = int(item["thread"])
             raw_name = str(item.get("name") or "").strip()
@@ -993,20 +1011,29 @@ class HistoryCommands:
             short_lbl = _short_button_text(raw_name, 14) if raw_name else f"#{tid}"
             is_open = item.get("status") != "closed"
             badge = t("topic.status.open" if is_open else "topic.status.closed", lang)
-            lines.append(f"{badge} — {label} (<code>{bidi_ltr(str(tid))}</code>)")
+            line = f"{badge} — {label} (<code>{bidi_ltr(str(tid))}</code>)"
+            proj = projects.get(tid)
+            if proj is not None:
+                preview_raw = str(
+                    proj.get("context") or proj.get("summary") or proj.get("closed_summary") or ""
+                ).strip()
+                if preview_raw:
+                    line += f"\n   📌 <i>{html.escape(_short_button_text(preview_raw, 60))}</i>"
+            lines.append(line)
             btn_key = "topic.btn.close" if is_open else "topic.btn.reopen"
             act = "close" if is_open else "reopen"
-            pair.append(
-                {
-                    "text": t(btn_key, lang, label=short_lbl),
-                    "data": f"topic:{act}:{tid}:{cur_page}",
-                }
+            rows.append(
+                [
+                    {
+                        "text": t("topic.btn.card", lang, label=short_lbl),
+                        "data": f"topic:card:{tid}",
+                    },
+                    {
+                        "text": t(btn_key, lang, label=short_lbl),
+                        "data": f"topic:{act}:{tid}:{cur_page}",
+                    },
+                ]
             )
-            if len(pair) == 2:
-                rows.append(pair)
-                pair = []
-        if pair:
-            rows.append(pair)
         pager = _pager_row(
             cur_page,
             total_pages,
@@ -1074,23 +1101,161 @@ class HistoryCommands:
             )
         return True
 
+    def _split_optional_topic_id(self, msg: Mapping[str, Any], rest: str) -> tuple[int | None, str]:
+        stripped = rest.strip()
+        if stripped:
+            toks = stripped.split(None, 1)
+            maybe_tid = _parse_topic_int(toks[0]) if toks[0].startswith("#") else None
+            if maybe_tid is not None:
+                return maybe_tid, (toks[1].strip() if len(toks) > 1 else "")
+        return _positive_thread_id(msg.get("message_thread_id")), stripped
+
     def _cmd_topic(
         self, msg: Mapping[str, Any], chat_id: int | str, args: str, lang: str
     ) -> list[InboxItem]:
         raw_text = str(msg.get("text") or "").strip()
         first_tok = raw_text.split()[0].split("@")[0].lower() if raw_text else ""
         stripped = args.strip()
-        if first_tok == "/topics" or stripped.lower() == "list":
+        parts = stripped.split(None, 1)
+        sub = parts[0].lower() if parts else ""
+        rest = parts[1].strip() if len(parts) > 1 else ""
+
+        if first_tok == "/topics" and sub != "search":
+            body, rows = self.render_topics_view(chat_id, lang)
+            self.ctx.send_local(chat_id, body, buttons=rows)
+            return []
+        if stripped.lower() == "list":
             body, rows = self.render_topics_view(chat_id, lang)
             self.ctx.send_local(chat_id, body, buttons=rows)
             return []
 
-        parts = stripped.split(None, 1)
-        if parts and parts[0].lower() in ("close", "archive", "reopen"):
-            is_close = parts[0].lower() in ("close", "archive")
-            tid: int | None = None
-            if len(parts) > 1 and parts[1].strip():
-                tid = self._resolve_topic_ref(chat_id, parts[1])
+        if sub == "search":
+            body, search_rows = self.ctx.topic_projects.search_across_topics(chat_id, rest, lang)
+            self.ctx.send_local(chat_id, body, buttons=search_rows)
+            return []
+
+        if sub in ("info", "card"):
+            tid = (
+                self._resolve_topic_ref(chat_id, rest)
+                if rest
+                else _positive_thread_id(msg.get("message_thread_id"))
+            )
+            if tid is None:
+                self.ctx.send_local(chat_id, t("topic.need_thread", lang))
+                return []
+            body, rows = self.ctx.topic_projects.render_project_card(chat_id, tid, lang)
+            self.ctx.send_local(chat_id, body, buttons=rows)
+            return []
+
+        if sub in ("context", "ctx"):
+            tid, body_txt = self._split_optional_topic_id(msg, rest)
+            if tid is None:
+                self.ctx.send_local(chat_id, t("topic.need_thread", lang))
+                return []
+            if not body_txt:
+                body, rows = self.ctx.topic_projects.render_project_card(chat_id, tid, lang)
+                self.ctx.send_local(chat_id, body, buttons=rows)
+                return []
+            clear = body_txt.lower() in ("clear", "-", "none")
+            res = self.ctx.topic_projects.set_context(
+                chat_id, tid, None if clear else body_txt, lang=lang, pin=True
+            )
+            if not res.get("ok"):
+                if res.get("secret_blocked"):
+                    self.ctx.send_local(chat_id, t("secret.manual_delete", lang))
+                else:
+                    self._send_topic_api_error(chat_id, res, lang, is_create=False)
+                return []
+            msg_key = "topic.context_cleared" if clear else "topic.context_saved"
+            note = t(msg_key, lang)
+            if not clear and res.get("pin_ok") is False:
+                note = f"{note}\n{t('topic.pin_failed', lang)}"
+            self.ctx.send_local(chat_id, note, thread_id=tid)
+            return []
+
+        if sub in ("summary", "sum"):
+            tid, body_txt = self._split_optional_topic_id(msg, rest)
+            if tid is None:
+                self.ctx.send_local(chat_id, t("topic.need_thread", lang))
+                return []
+            if not body_txt:
+                local_sum = self.ctx.topic_projects.build_local_summary(chat_id, tid, lang)
+                self.ctx.send_local(
+                    chat_id,
+                    t("topic.local_summary.title", lang, summary=html.escape(local_sum)),
+                    buttons=[
+                        [
+                            {"text": t("topic.btn.pinsum", lang), "data": f"topic:pinsum:{tid}"},
+                            {"text": t("topic.btn.wsumm", lang), "data": f"topic:wsumm:{tid}"},
+                        ]
+                    ],
+                    thread_id=tid,
+                )
+                return []
+            clear = body_txt.lower() in ("clear", "-", "none")
+            res = self.ctx.topic_projects.set_summary(
+                chat_id, tid, None if clear else body_txt, lang=lang, pin=True
+            )
+            if not res.get("ok"):
+                if res.get("secret_blocked"):
+                    self.ctx.send_local(chat_id, t("secret.manual_delete", lang))
+                else:
+                    self._send_topic_api_error(chat_id, res, lang, is_create=False)
+                return []
+            msg_key = "topic.summary_cleared" if clear else "topic.summary_saved"
+            note = t(msg_key, lang)
+            if not clear and res.get("pin_ok") is False:
+                note = f"{note}\n{t('topic.pin_failed', lang)}"
+            self.ctx.send_local(chat_id, note, thread_id=tid)
+            return []
+
+        if sub in ("close-summary", "handoff"):
+            tid = _positive_thread_id(msg.get("message_thread_id"))
+            custom_sum = ""
+            if "|" in rest:
+                ref_part, custom_sum = (p.strip() for p in rest.split("|", 1))
+                if ref_part:
+                    resolved = self._resolve_topic_ref(chat_id, ref_part)
+                    if resolved is not None:
+                        tid = resolved
+            elif rest:
+                resolved = self._resolve_topic_ref(chat_id, rest)
+                if resolved is not None:
+                    tid = resolved
+                else:
+                    custom_sum = rest
+            if tid is None:
+                self.ctx.send_local(chat_id, t("topic.need_thread", lang))
+                return []
+            res = self.ctx.topic_projects.close_with_summary(
+                chat_id, tid, lang=lang, custom_summary=custom_sum, post_handoff=True
+            )
+            if not res.get("ok"):
+                if res.get("secret_blocked"):
+                    self.ctx.send_local(chat_id, t("secret.manual_delete", lang))
+                else:
+                    self._send_topic_api_error(chat_id, res, lang, is_create=False)
+            return []
+
+        if sub == "private":
+            tid, note_txt = self._split_optional_topic_id(msg, rest)
+            if tid is None:
+                self.ctx.send_local(chat_id, t("topic.need_thread", lang))
+                return []
+            _ok, out_items = self.ctx.topic_projects.continue_in_private(
+                source_chat_id=chat_id,
+                source_chat_type="private",
+                source_thread_id=tid,
+                note=note_txt,
+                lang=lang,
+            )
+            return out_items
+
+        if parts and sub in ("close", "archive", "reopen"):
+            is_close = sub in ("close", "archive")
+            tid = None
+            if rest:
+                tid = self._resolve_topic_ref(chat_id, rest)
             else:
                 tid = _positive_thread_id(msg.get("message_thread_id"))
             if tid is None:
@@ -1114,6 +1279,53 @@ class HistoryCommands:
             self.ctx.send_local(chat_id, t("topic.created", lang, name=html.escape(name)))
             return []
         self._send_topic_api_error(chat_id, res, lang, is_create=True)
+        return []
+
+    def _cmd_private(
+        self, msg: Mapping[str, Any], chat_id: int | str, args: str, lang: str
+    ) -> list[InboxItem]:
+        """Continue the current group message or private topic inside the owner's main chat."""
+        chat = _as_map(msg.get("chat"))
+        ctype = str(chat.get("type") or "")
+        note_txt = args.strip()
+        if ctype in ("group", "supergroup"):
+            reply_msg = _as_map(msg.get("reply_to_message"))
+            excerpt = str(reply_msg.get("text") or reply_msg.get("caption") or "").strip()
+            src_mid = reply_msg.get("message_id")
+            if not isinstance(src_mid, int) or isinstance(src_mid, bool):
+                raw_mid = msg.get("message_id")
+                src_mid = (
+                    raw_mid if isinstance(raw_mid, int) and not isinstance(raw_mid, bool) else None
+                )
+            ok, out_items = self.ctx.topic_projects.continue_in_private(
+                source_chat_id=chat_id,
+                source_chat_type=ctype,
+                source_title=str(chat.get("title") or ""),
+                source_message_id=src_mid,
+                excerpt=excerpt,
+                note=note_txt,
+                lang=lang,
+            )
+            if ok:
+                # Minimal neutral ack only; never leak private context/history into a group.
+                self.ctx.send_local(chat_id, t("topic.private.group_ack", lang))
+            return out_items
+        if ctype == "private":
+            tid = _positive_thread_id(msg.get("message_thread_id"))
+            if tid is None:
+                self.ctx.send_local(chat_id, t("topic.private.already_main", lang))
+                return []
+            reply_msg = _as_map(msg.get("reply_to_message"))
+            excerpt = str(reply_msg.get("text") or reply_msg.get("caption") or "").strip()
+            _ok, out_items = self.ctx.topic_projects.continue_in_private(
+                source_chat_id=chat_id,
+                source_chat_type="private",
+                source_thread_id=tid,
+                excerpt=excerpt,
+                note=note_txt,
+                lang=lang,
+            )
+            return out_items
         return []
 
     def export_history(self, thread_id: int | str | None) -> Path:
@@ -1208,6 +1420,13 @@ class HistoryCommands:
         start_idx = max(0, end_idx - page_size)
         chunk = hits[start_idx:end_idx]
 
+        topic_names: dict[int, str] = {}
+        if thread_id is None:
+            for item in self.ctx.store.list_topics():
+                raw_name = str(item.get("name") or "").strip()
+                if raw_name:
+                    topic_names[int(item["thread"])] = raw_name
+
         lines: list[str] = [summary] if summary else []
         rows: ButtonRows = []
         for offset, row in enumerate(chunk):
@@ -1216,9 +1435,19 @@ class HistoryCommands:
             icon = "🧑" if row.get("role") == "user" else "🤖"
             age = format_relative_age(row.get("ts"), current_ts, lang)
             age_part = f" <i>({age})</i>" if age else ""
+            topic_part = ""
+            if thread_id is None:
+                row_tid = _positive_thread_id(row.get("thread"))
+                if row_tid is not None:
+                    t_disp = topic_names.get(row_tid) or f"#{row_tid}"
+                    topic_part = " " + t(
+                        "find.topic_badge",
+                        lang,
+                        topic=bidi_ltr(html.escape(t_disp)),
+                    )
             raw_text = str(row.get("text") or "")
             num_s = format_digits(idx, lang)
-            lines.append(f"{num_s}. {icon}{age_part} {html.escape(raw_text[:100])}")
+            lines.append(f"{num_s}. {icon}{topic_part}{age_part} {html.escape(raw_text[:100])}")
             hit_btns: list[InlineButton] = []
             mid = row.get("message_id")
             if isinstance(mid, int) and not isinstance(mid, bool):

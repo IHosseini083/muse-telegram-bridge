@@ -257,6 +257,28 @@ def build_arg_parser(default_owner_id: int) -> argparse.ArgumentParser:
     treopen = sub.add_parser("topic-reopen")
     treopen.add_argument("--thread", required=True)
 
+    tctx = sub.add_parser("topic-context")
+    tctx.add_argument("--thread", required=True)
+    tctx_g = tctx.add_mutually_exclusive_group(required=True)
+    tctx_g.add_argument("--text")
+    tctx_g.add_argument("--clear", action="store_true")
+    tctx.add_argument("--no-pin", action="store_true")
+
+    tsum = sub.add_parser("topic-summary")
+    tsum.add_argument("--thread", required=True)
+    tsum_g = tsum.add_mutually_exclusive_group(required=True)
+    tsum_g.add_argument("--text")
+    tsum_g.add_argument("--clear", action="store_true")
+    tsum.add_argument("--no-pin", action="store_true")
+
+    tinfo = sub.add_parser("topic-info")
+    tinfo.add_argument("--thread", required=True)
+
+    tcsum = sub.add_parser("topic-close-summary")
+    tcsum.add_argument("--thread", required=True)
+    tcsum.add_argument("--summary", default="")
+    tcsum.add_argument("--no-handoff", action="store_true")
+
     rm = sub.add_parser("remind")
     rm.add_argument("--when", required=True)
     rm.add_argument("--text", required=True)
@@ -990,6 +1012,44 @@ def dispatch_cli(gateway: TelegramGateway, args: argparse.Namespace) -> ApiRespo
                 status="closed" if is_close else "open",
             )
         return res
+
+    if cmd in ("topic-context", "topic-summary", "topic-info", "topic-close-summary"):
+        raw_tid = str(args.thread).strip()
+        if not raw_tid.isdigit() or int(raw_tid) <= 0:
+            return {"ok": False, "description": "invalid --thread"}
+        tid = int(raw_tid)
+        ui_lang = gateway.language.resolve()
+        if cmd == "topic-info":
+            return {
+                "ok": True,
+                "thread_id": tid,
+                "name": gateway.topic_projects.topic_name(gateway.config.owner_id, tid),
+                "project": gateway.topic_projects.get_project(gateway.config.owner_id, tid),
+                "stats": gateway.topic_projects.topic_history_stats(tid),
+            }
+        if cmd == "topic-context":
+            return gateway.topic_projects.set_context(
+                gateway.config.owner_id,
+                tid,
+                None if args.clear else str(args.text or ""),
+                lang=ui_lang,
+                pin=not bool(args.no_pin),
+            )
+        if cmd == "topic-summary":
+            return gateway.topic_projects.set_summary(
+                gateway.config.owner_id,
+                tid,
+                None if args.clear else str(args.text or ""),
+                lang=ui_lang,
+                pin=not bool(args.no_pin),
+            )
+        return gateway.topic_projects.close_with_summary(
+            gateway.config.owner_id,
+            tid,
+            lang=ui_lang,
+            custom_summary=str(args.summary or ""),
+            post_handoff=not bool(args.no_handoff),
+        )
 
     if cmd == "remind":
         if SecretGuard().contains_secret(args.text):

@@ -82,8 +82,12 @@ $TG secure-link --chat "$CHAT_ID" --url "https://..." --service "GitHub" --provi
 $TG remind --when "10m" --text "Check build" --reply-to "$MSG_ID"
 $TG remind --when "daily 09:00" --text "Daily check-in" --reply-to "$MSG_ID"
 
-# Private-chat topic lifecycle
+# Private-chat topic lifecycle & projects
 $TG topics
+$TG topic-info --thread "$THREAD_ID"
+$TG topic-context --thread "$THREAD_ID" --text "Project goal and constraints"
+$TG topic-summary --thread "$THREAD_ID" --text "Current status and next steps"
+$TG topic-close-summary --thread "$THREAD_ID" --summary "Done; handed off to main chat"
 $TG topic-close --thread "$THREAD_ID"
 $TG topic-reopen --thread "$THREAD_ID"
 

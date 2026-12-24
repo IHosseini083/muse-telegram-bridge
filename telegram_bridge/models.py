@@ -138,6 +138,8 @@ class InboxItem(TypedDict, total=False):
     active_task_text: str
     prefs: WorkerPrefs
     probe_action: dict[str, Any]
+    topic_project: dict[str, Any]
+    handoff_source: dict[str, Any]
 
 
 class ThinkingRecord(TypedDict, total=False):
@@ -496,3 +498,18 @@ class DigestState(TypedDict, total=False):
     nudge_sent: dict[str, float]
     brief_items: list[DigestItem]
     bg_notified_count: int
+
+
+class TopicProjectRecord(TypedDict, total=False):
+    """Per-topic pinned context, summary, and close-handoff state in `topic_projects.json`."""
+
+    chat_id: int | str
+    thread_id: int
+    context: str
+    summary: str
+    pinned_message_id: int | None
+    pin_ok: bool
+    closed_summary: str
+    closed_at: float | None
+    updated_at: float
+    handoff_message_id: int | None

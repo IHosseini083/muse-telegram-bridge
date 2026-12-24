@@ -268,12 +268,20 @@ class GatewaySender:
 
             extra_rows: list[list[dict[str, Any]]] = []
             if actions and reply_to is not None and user_settings.get("actions", DEFAULT_ACTIONS):
+                is_private_owner = str(chat_id) == str(self.config.owner_id)
                 action_buttons: list[dict[str, Any]] = [
                     {"text": t("action.regen", ui_lang), "data": f"act:regen:{reply_to}"},
                     {"text": t("action.short", ui_lang), "data": f"act:short:{reply_to}"},
                     {"text": t("action.long", ui_lang), "data": f"act:long:{reply_to}"},
                     {"text": t("action.file", ui_lang), "data": f"act:file:{reply_to}"},
-                    {"text": t("action.save", ui_lang), "data": "save:0"},
+                    (
+                        {"text": t("action.save", ui_lang), "data": "save:0"}
+                        if is_private_owner
+                        else {
+                            "text": t("action.continue_private", ui_lang),
+                            "data": f"act:priv:{reply_to}",
+                        }
+                    ),
                 ]
                 answer_lang = detect_language(strip_html(raw_body), ignore_commands=False)
                 if answer_lang is not None and answer_lang != ui_lang:
