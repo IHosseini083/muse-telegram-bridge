@@ -263,6 +263,26 @@ class _HTTPSConnectionPool:
     def _new_conn(self, host: str, port: int, timeout: float) -> http.client.HTTPSConnection:
         if self._conn_factory is not None:
             return self._conn_factory(host, port=port, timeout=timeout, context=self._ssl_ctx)
+        proxy = os.environ.get("https_proxy") or os.environ.get("HTTPS_PROXY")
+        if proxy:
+            parsed = urllib.parse.urlparse(proxy)
+            if parsed.hostname:
+                conn = http.client.HTTPSConnection(
+                    parsed.hostname,
+                    port=parsed.port or 3128,
+                    timeout=timeout,
+                    context=self._ssl_ctx,
+                )
+                headers = {}
+                if parsed.username:
+                    import base64
+
+                    raw = f"{urllib.parse.unquote(parsed.username)}:{urllib.parse.unquote(parsed.password or '')}"
+                    headers["Proxy-Authorization"] = "Basic " + base64.b64encode(
+                        raw.encode()
+                    ).decode()
+                conn.set_tunnel(host, port=port, headers=headers)
+                return conn
         return http.client.HTTPSConnection(host, port=port, timeout=timeout, context=self._ssl_ctx)
 
     def _close_quietly(self, conn: http.client.HTTPSConnection) -> None:
