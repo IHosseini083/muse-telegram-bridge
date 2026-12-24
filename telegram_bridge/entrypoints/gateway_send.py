@@ -969,3 +969,146 @@ class GatewaySender:
                 res = self.transport.call("editMessageText", payload, no_log=no_log)
                 res["fallback_plain"] = True
             return res
+
+    def send_transcript_echo(
+        self,
+        chat_id: int | str,
+        text: str,
+        *,
+        reply_to: int | str | None = None,
+        thread: int | str | None = None,
+        duration: int | None = None,
+        ring: bool = False,
+    ) -> ApiResponse:
+        """Send a voice transcript echo with Summarize / Reply / Save action buttons."""
+        cleaned = str(text or "").strip()
+        if not cleaned:
+            return {"ok": False, "description": "transcript text is empty"}
+
+        if self.secret_guard.contains_secret(cleaned) or self.secret_guard.contains_secret(
+            strip_html(cleaned)
+        ):
+            return self._secret_blocked_response("transcript_echo")
+
+        ui_lang = self.language.resolve()
+        resolved_thread = self.resolve_thread(chat_id, thread, reply_to)
+        max_body = max(200, self.config.limits.text_limit - 300)
+        display_raw = cleaned if len(cleaned) <= max_body else cleaned[: max_body - 1] + "…"
+        escaped_body = html.escape(display_raw)
+
+        dur_val: int | None = None
+        if duration is not None:
+            try:
+                parsed_dur = int(duration)
+                if parsed_dur > 0:
+                    dur_val = parsed_dur
+            except (TypeError, ValueError):
+                dur_val = None
+
+        if dur_val is not None:
+            mins, secs = divmod(dur_val, 60)
+            dur_str = f"{mins}:{secs:02d}"
+            rendered_dur = bidi_ltr(dur_str) if ui_lang == "fa" else dur_str
+            body = t("transcript.echo_dur", ui_lang, duration=rendered_dur, text=escaped_body)
+        else:
+            body = t("transcript.echo", ui_lang, text=escaped_body)
+
+        # Guard against rare HTML entity expansion pushing message past Telegram limit.
+        if len(body) > self.config.limits.text_limit:
+            overflow = len(body) - self.config.limits.text_limit + 16
+            clipped = display_raw[: max(80, len(display_raw) - overflow)].rstrip() + "…"
+            escaped_body = html.escape(clipped)
+            if dur_val is not None:
+                mins, secs = divmod(dur_val, 60)
+                dur_str = f"{mins}:{secs:02d}"
+                rendered_dur = bidi_ltr(dur_str) if ui_lang == "fa" else dur_str
+                body = t("transcript.echo_dur", ui_lang, duration=rendered_dur, text=escaped_body)
+            else:
+                body = t("transcript.echo", ui_lang, text=escaped_body)
+
+        reply_to_int: int | None = None
+        if reply_to is not None and str(reply_to).strip():
+            try:
+                reply_to_int = int(reply_to)
+            except (TypeError, ValueError):
+                reply_to_int = None
+
+        now = self._clock()
+        ttl_s = max(60.0, float(self.config.timing.transcript_ttl_s))
+        tid = uuid.uuid4().hex[:10]
+        rec: dict[str, Any] = {
+            "text": cleaned[:4000],
+            "chat_id": chat_id,
+            "reply_to": reply_to_int,
+            "thread_id": resolved_thread,
+            "duration": dur_val,
+            "ts": now,
+        }
+
+        def _save(cur: dict[str, Any]) -> dict[str, Any]:
+            kept: dict[str, Any] = {
+                k: v
+                for k, v in cur.items()
+                if isinstance(v, Mapping) and (now - float(v.get("ts") or 0.0)) < ttl_s
+            }
+            kept[tid] = rec
+            if len(kept) > 100:
+                ordered = sorted(
+                    kept.items(),
+                    key=lambda pair: (
+                        float(pair[1].get("ts") or 0.0) if isinstance(pair[1], Mapping) else 0.0
+                    ),
+                )
+                kept = dict(ordered[-100:])
+            return kept
+
+        self.store.update_dict(self.store.paths.transcripts, _save)
+
+        row: list[dict[str, Any]] = [
+            {"text": t("transcript.btn.summarize", ui_lang), "data": f"trn:sum:{tid}"},
+            {"text": t("transcript.btn.reply", ui_lang), "data": f"trn:reply:{tid}"},
+        ]
+        if str(chat_id) == str(self.config.owner_id):
+            row.append({"text": t("transcript.btn.save", ui_lang), "data": f"trn:save:{tid}"})
+
+        payload: dict[str, Any] = {
+            "chat_id": chat_id,
+            "text": body,
+            "parse_mode": "HTML",
+            "reply_markup": build_keyboard([row], limits=self.config.limits),
+            "disable_notification": not bool(ring),
+        }
+        if reply_to_int is not None:
+            payload["reply_parameters"] = {
+                "message_id": reply_to_int,
+                "allow_sending_without_reply": True,
+            }
+        if resolved_thread is not None:
+            payload["message_thread_id"] = resolved_thread
+
+        res = self.transport.call("sendMessage", payload)
+        if not res.get("ok") and "can't parse entities" in str(res.get("description") or ""):
+            payload.pop("parse_mode", None)
+            payload["text"] = strip_html(body)
+            res = self.transport.call("sendMessage", payload)
+            res["fallback_plain"] = True
+        if (
+            not res.get("ok")
+            and "message thread not found" in str(res.get("description") or "").lower()
+            and "message_thread_id" in payload
+        ):
+            payload.pop("message_thread_id", None)
+            res = self.transport.call("sendMessage", payload)
+            res["thread_fallback"] = True
+        if not res.get("ok"):
+
+            def _remove(cur: dict[str, Any]) -> dict[str, Any]:
+                if tid not in cur:
+                    return cur
+                out = dict(cur)
+                out.pop(tid, None)
+                return out
+
+            self.store.update_dict(self.store.paths.transcripts, _remove)
+            return res
+        return {**res, "transcript_id": tid}

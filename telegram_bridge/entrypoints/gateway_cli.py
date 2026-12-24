@@ -267,6 +267,13 @@ def build_arg_parser(default_owner_id: int) -> argparse.ArgumentParser:
     di.add_argument("--non-blocking", action="store_true")
     di.add_argument("--drain-lock-held", action="store_true")
     di.add_argument("--touch-muse-heartbeat", action="store_true")
+    tr_cmd = sub.add_parser("transcript")
+    tr_cmd.add_argument("--chat", required=True)
+    tr_cmd.add_argument("--text", required=True)
+    tr_cmd.add_argument("--reply-to")
+    tr_cmd.add_argument("--thread")
+    tr_cmd.add_argument("--duration", type=int)
+    tr_cmd.add_argument("--ring", action="store_true")
     return parser
 
 
@@ -292,6 +299,7 @@ def dispatch_cli(gateway: TelegramGateway, args: argparse.Namespace) -> ApiRespo
         "typing",
         "ephemeral-send",
         "ephemeral-edit",
+        "transcript",
     ):
         gateway.store.record_muse_activity(source=f"cli:{cmd}")
 
@@ -979,16 +987,64 @@ def dispatch_cli(gateway: TelegramGateway, args: argparse.Namespace) -> ApiRespo
         )
         return daemon.replay_dead_letter(int(args.update_id))
 
+    if cmd == "transcript":
+        return gateway.send_transcript_echo(
+            args.chat,
+            _read_text_arg(args.text),
+            reply_to=args.reply_to,
+            thread=args.thread,
+            duration=args.duration,
+            ring=bool(args.ring),
+        )
+
     if cmd == "drain-inbox":
-        status, msgs = gateway.store.drain_inbox_locked(
+        return _run_drain_inbox(
+            gateway.store,
             non_blocking=bool(getattr(args, "non_blocking", False)),
             lock_already_held=bool(getattr(args, "drain_lock_held", False)),
+            touch_muse_heartbeat=bool(getattr(args, "touch_muse_heartbeat", False)),
         )
-        if bool(getattr(args, "touch_muse_heartbeat", False)) and status == "drained" and msgs:
-            gateway.store.touch_heartbeat(gateway.store.paths.muse_heartbeat)
-        return {"ok": True, "status": status, "count": len(msgs), "messages": msgs}
 
     return {"ok": False, "description": "unknown command"}
+
+
+def _run_drain_inbox(
+    store: StateStore,
+    *,
+    non_blocking: bool,
+    lock_already_held: bool,
+    touch_muse_heartbeat: bool,
+) -> ApiResponse:
+    """Single shared inbox drain handler recording wake batches before touching heartbeat."""
+    from telegram_bridge.domain.presence import PresenceService
+
+    now = time.time()
+    pres_before = PresenceService(store.config, store).snapshot(now)
+    status, msgs = store.drain_inbox_locked(
+        non_blocking=non_blocking,
+        lock_already_held=lock_already_held,
+    )
+    wake_batch_count = 0
+    if status == "drained" and msgs:
+        user_msgs = [
+            m for m in msgs if isinstance(m, dict) and m.get("type") not in ("resume", "probe")
+        ]
+        asleep_count = sum(1 for m in user_msgs if m.get("queued_while_asleep"))
+        if touch_muse_heartbeat:
+            store.touch_heartbeat(store.paths.muse_heartbeat)
+            store.clear_asleep_ack()
+        if len(user_msgs) >= 2 and (not pres_before.muse_verified_online or asleep_count >= 1):
+            store.record_wake_batch(len(user_msgs), asleep_count=asleep_count, now=now)
+            wake_batch_count = len(user_msgs)
+    out: ApiResponse = {
+        "ok": True,
+        "status": status,
+        "count": len(msgs),
+        "messages": msgs,
+    }
+    if wake_batch_count:
+        out["wake_batch_count"] = wake_batch_count
+    return out
 
 
 def cli_main(
@@ -1009,22 +1065,12 @@ def cli_main(
             # (zero Telegram API calls; never requires TG_OWNER_ID/TG_BOT_USERNAME/TG_TIMEZONE).
             store = StateStore(cfg)
             store.validate_state_schemas()
-            status, msgs = store.drain_inbox_locked(
+            out = _run_drain_inbox(
+                store,
                 non_blocking=bool(getattr(parsed, "non_blocking", False)),
                 lock_already_held=bool(getattr(parsed, "drain_lock_held", False)),
+                touch_muse_heartbeat=bool(getattr(parsed, "touch_muse_heartbeat", False)),
             )
-            if (
-                bool(getattr(parsed, "touch_muse_heartbeat", False))
-                and status == "drained"
-                and msgs
-            ):
-                store.touch_heartbeat(store.paths.muse_heartbeat)
-            out: ApiResponse = {
-                "ok": True,
-                "status": status,
-                "count": len(msgs),
-                "messages": msgs,
-            }
         else:
             cfg.validate_runtime()
             store = StateStore(cfg)

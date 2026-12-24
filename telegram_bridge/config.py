@@ -279,6 +279,8 @@ class BridgeTiming:
     send_claim_lease_s: float = 120.0
     group_allowance_ttl_s: float = 1800.0  # 30 min expiring owner-invoked group window
     update_confirm_ttl_s: float = 600.0  # 10 min TTL for digest-bound update confirm tokens
+    transcript_ttl_s: float = 86400.0  # 24h TTL for voice transcript echo action records
+    asleep_ack_cooldown_s: float = 300.0  # Rate-limit quiet-mode asleep queued acks (1/5 min)
 
 
 @dataclass(frozen=True, slots=True)
@@ -416,6 +418,14 @@ class BridgePaths:
     @property
     def photo_menu(self) -> Path:
         return self.state_dir / "photo_menu.json"
+
+    @property
+    def quick_menu(self) -> Path:
+        return self.state_dir / "quick_menu.json"
+
+    @property
+    def transcripts(self) -> Path:
+        return self.state_dir / "transcripts.json"
 
     @property
     def reminders(self) -> Path:

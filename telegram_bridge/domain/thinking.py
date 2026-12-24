@@ -164,6 +164,10 @@ class ThinkingManager:
         state = str(hb.get("state") or "")
         return state in ("dormant_manual_wake", "sleep_allowed", "asleep_unknown")
 
+    def is_known_asleep(self) -> bool:
+        """Return True when heartbeat state indicates sleep, dormancy, or unknown asleep."""
+        return self._heartbeat_is_asleep_or_dormant()
+
     def _normalize_phases(self, rec: Mapping[str, Any], ui_lang: str) -> list[dict[str, Any]]:
         """Return validated phase sequence list, synthesizing entries for legacy records."""
         raw_phases = rec.get("phases")
@@ -550,7 +554,11 @@ class ThinkingManager:
                         "ts": now,
                     }
                     changed = True
-                elif not asleep and phases and phases[-1].get("kind") == "asleep_queued":
+                elif (
+                    snap.muse_verified_online
+                    and phases
+                    and phases[-1].get("kind") == "asleep_queued"
+                ):
                     q_key = (
                         "status.phase.busy_queued"
                         if rec.get("busy_ack_shown")
@@ -951,6 +959,7 @@ class ThinkingManager:
         lang: str | None = None,
         thread_id: int | None = None,
         concurrent: bool = False,
+        asleep_queued: bool = False,
         now: float | None = None,
         context_note: str = "",
     ) -> int | None:
@@ -964,21 +973,28 @@ class ThinkingManager:
         verbosity = normalize_status_verbosity(settings.get("status_verbosity", "normal"))
         busy_ack = bool(concurrent and settings.get("busy_ack", True))
         busy_tip = bool(busy_ack and self.store.mark_busy_tip_shown())
-        base_phase_text = t(
-            "status.phase.busy_queued" if busy_ack else "status.phase.queued", ui_lang
-        )
+        use_asleep = bool(asleep_queued and not busy_ack)
+        if busy_ack:
+            phase_key = "status.phase.busy_queued"
+        elif use_asleep:
+            phase_key = "status.phase.asleep_queued"
+        else:
+            phase_key = "status.phase.queued"
+        initial_kind = "asleep_queued" if use_asleep else "queued"
+        initial_stage = "muse_asleep_queued" if use_asleep else "queued"
+        base_phase_text = t(phase_key, ui_lang)
         clean_note = context_note.strip()
         full_phase_text = f"{base_phase_text} · {clean_note}" if clean_note else base_phase_text
 
         initial_phase: dict[str, Any] = {
-            "kind": "queued",
+            "kind": initial_kind,
             "text": full_phase_text,
             "tool": "",
             "progress": None,
             "ts": current_ts,
         }
         initial_phases: list[dict[str, Any]] = [initial_phase]
-        initial_sig = self._semantic_signature("queued", initial_phases, None)
+        initial_sig = self._semantic_signature(initial_stage, initial_phases, None)
 
         # Quiet & log modes emit zero chat bubbles and zero drafts.
         if verbosity in ("quiet", "log"):
@@ -993,7 +1009,7 @@ class ThinkingManager:
                             "tool": "",
                             "phase": initial_phase["text"],
                             "progress": None,
-                            "stage": "queued",
+                            "stage": initial_stage,
                         }
                     ],
                 )
@@ -1012,7 +1028,7 @@ class ThinkingManager:
                         "last_edit": 0.0,
                         "last_phase": "",
                         "last_semantic_sig": initial_sig,
-                        "stage": "queued",
+                        "stage": initial_stage,
                         "verbosity": verbosity,
                         "steps": [],
                         "phases": initial_phases,
@@ -1062,7 +1078,7 @@ class ThinkingManager:
                             "last_edit": current_ts if ok else 0.0,
                             "last_phase": initial_text if ok else "",
                             "last_semantic_sig": initial_sig if ok else "",
-                            "stage": "queued",
+                            "stage": initial_stage,
                             "verbosity": verbosity,
                             "steps": [],
                             "phases": initial_phases,
@@ -1089,6 +1105,7 @@ class ThinkingManager:
             verbosity=verbosity,
             busy_ack=busy_ack,
             busy_tip=busy_tip,
+            asleep_queued=use_asleep,
             initial_phases=initial_phases,
         )
 
@@ -1106,19 +1123,25 @@ class ThinkingManager:
         verbosity: StatusVerbosity | None = None,
         busy_ack: bool = False,
         busy_tip: bool = False,
+        asleep_queued: bool = False,
         initial_phases: list[dict[str, Any]] | None = None,
     ) -> int | None:
         eff_verbosity = verbosity or self._effective_verbosity()
+        use_asleep = bool(asleep_queued and not busy_ack)
+        default_stage = "muse_asleep_queued" if use_asleep else "queued"
+        if busy_ack:
+            default_phase_key = "status.phase.busy_queued"
+        elif use_asleep:
+            default_phase_key = "status.phase.asleep_queued"
+        else:
+            default_phase_key = "status.phase.queued"
         seed_phases = list(
             initial_phases
             if initial_phases is not None
             else [
                 {
-                    "kind": "queued",
-                    "text": t(
-                        "status.phase.busy_queued" if busy_ack else "status.phase.queued",
-                        ui_lang,
-                    ),
+                    "kind": "asleep_queued" if use_asleep else "queued",
+                    "text": t(default_phase_key, ui_lang),
                     "tool": "",
                     "progress": None,
                     "ts": now,
@@ -1132,7 +1155,12 @@ class ThinkingManager:
             elapsed_s=0.0,
             busy_tip=busy_tip,
         )
-        buttons = [[{"text": t("thinking.btn.stop", ui_lang), "data": f"stop:{key}"}]]
+        row: list[dict[str, Any]] = [
+            {"text": t("thinking.btn.stop", ui_lang), "data": f"stop:{key}"}
+        ]
+        if use_asleep and self.streamer.is_private_owner_chat(chat_id):
+            row.append({"text": t("queue.btn.view", ui_lang), "data": "cmd:queue"})
+        buttons = [row]
         bubble_id, _retry = self.send_or_update_status(
             chat_id,
             key,
@@ -1157,7 +1185,7 @@ class ThinkingManager:
                 if isinstance(raw_existing_phases, list) and raw_existing_phases
                 else seed_phases
             )
-            stage_val = str(existing.get("stage") or "queued")
+            stage_val = str(existing.get("stage") or default_stage)
             return {
                 **cur,
                 key: {
@@ -1677,7 +1705,12 @@ class ThinkingManager:
         thread_id = int(raw_thread) if isinstance(raw_thread, int) else None
         src_mid = key.split(":")[-1]
         reply_to = int(src_mid) if src_mid.isdigit() else None
-        buttons = [[{"text": t("thinking.btn.stop", ui_lang), "data": f"stop:{key}"}]]
+        row: list[dict[str, Any]] = [
+            {"text": t("thinking.btn.stop", ui_lang), "data": f"stop:{key}"}
+        ]
+        if stage == "muse_asleep_queued" and self.streamer.is_private_owner_chat(chat_id):
+            row.append({"text": t("queue.btn.view", ui_lang), "data": "cmd:queue"})
+        buttons = [row]
         new_bid, retry_after = self.send_or_update_status(
             chat_id,
             key,
@@ -2190,6 +2223,28 @@ class ThinkingManager:
                 appr_info = self._approval_info(key, rec, current_ts)
                 if appr_info is not None:
                     self._maybe_notify_approval(key, rec, appr_info, ui_lang, current_ts)
+                if (
+                    verbosity == "quiet"
+                    and key in inbox_keys
+                    and (current_ts - start) >= self.config.timing.wake_grace_s
+                    and not self.presence.snapshot(current_ts).muse_verified_online
+                    and self.streamer.is_private_owner_chat(chat_id)
+                    and self.store.claim_asleep_ack(
+                        self.config.timing.asleep_ack_cooldown_s, now=current_ts
+                    )
+                ):
+                    self.transport.call(
+                        "sendMessage",
+                        {
+                            "chat_id": chat_id,
+                            "text": t("queue.asleep_ack", ui_lang),
+                            "parse_mode": "HTML",
+                            "disable_notification": True,
+                            "reply_markup": build_keyboard(
+                                [[{"text": t("queue.btn.view", ui_lang), "data": "cmd:queue"}]]
+                            ),
+                        },
+                    )
                 if (current_ts - start) > self.config.timing.thinking_timeout_s:
                     self._mark_key_done(key)
                 continue

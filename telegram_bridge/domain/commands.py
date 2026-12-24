@@ -61,6 +61,7 @@ PRIVATE_ONLY_COMMANDS: frozenset[str] = frozenset(
         "/files",
         "/panel",
         "/status",
+        "/queue",
         "/diag",
         "/doctor",
         "/settings",
