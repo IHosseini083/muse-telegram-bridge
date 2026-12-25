@@ -673,7 +673,6 @@ class BridgeConfig:
     allowed_cli_roots: tuple[Path, ...] = ()
     credential_id: str = DEFAULT_CREDENTIAL_ID
     muse_app_url: str = ""
-    miniapp_url: str = ""
     update_repo: str = DEFAULT_UPDATE_REPO
     allow_custom_update_repo: bool = False
     install_dir: Path = field(default_factory=lambda: Path(__file__).resolve().parent.parent)
@@ -736,8 +735,6 @@ class BridgeConfig:
         cred_clean = self.credential_id.strip()
         if not _CREDENTIAL_ID_RE.match(cred_clean):
             raise SecurityError(f"invalid credential_id syntax: {cred_clean[:64]}")
-        if self.miniapp_url.strip():
-            validate_https_url(self.miniapp_url.strip())
         validate_update_repo(self.update_repo, allow_custom=self.allow_custom_update_repo)
         _validate_runtime_dir(self.state_dir, name="state_dir", require_private=True)
         _validate_runtime_dir(self.install_dir, name="install_dir", require_private=False)
@@ -852,9 +849,6 @@ class BridgeConfig:
         muse_app_url = (
             os.environ.get("TG_MUSE_APP_URL") or str(local.get("muse_app_url") or "")
         ).strip()
-        miniapp_url = (
-            os.environ.get("TG_MINIAPP_URL") or str(local.get("miniapp_url") or "")
-        ).strip()
         update_repo = (
             os.environ.get("TG_UPDATE_REPO") or str(local.get("update_repo") or DEFAULT_UPDATE_REPO)
         ).strip()
@@ -895,7 +889,6 @@ class BridgeConfig:
             allowed_cli_roots=allowed_cli_roots,
             credential_id=credential_id,
             muse_app_url=muse_app_url,
-            miniapp_url=miniapp_url,
             update_repo=update_repo,
             allow_custom_update_repo=allow_custom_update_repo,
             install_dir=install_dir,

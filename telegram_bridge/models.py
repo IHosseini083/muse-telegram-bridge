@@ -330,7 +330,6 @@ class InlineButton(TypedDict, total=False):
     text: str
     data: str
     url: str
-    web_app: str
     style: str
     icon_custom_emoji_id: str
     copy_text: dict[str, str]

@@ -48,6 +48,7 @@ TIMEZONE: str = _BASE_CFG.timezone
 HOST: str = _BASE_CFG.api_host
 ALLOWED_API_HOSTS: tuple[str, ...] = _BASE_CFG.allowed_api_hosts
 UPDATE_REPO: str = _BASE_CFG.update_repo
+MUSE_APP_URL: str = _BASE_CFG.muse_app_url
 ALLOW_CUSTOM_UPDATE_REPO: bool = _BASE_CFG.allow_custom_update_repo
 CRED: str = _BASE_CFG.credential_id
 STATE: str = str(_BASE_CFG.state_dir)
@@ -72,6 +73,7 @@ def current_config() -> BridgeConfig:
         update_repo=UPDATE_REPO,
         allow_custom_update_repo=ALLOW_CUSTOM_UPDATE_REPO,
         credential_id=CRED,
+        muse_app_url=MUSE_APP_URL,
         state_dir=Path(os.path.expanduser(STATE)),
         sync_bg=os.environ.get("TG_SYNC_BG", "") == "1",
         cli_mode=CLI_MODE,

@@ -1296,30 +1296,8 @@ FA_CATALOG: dict[str, str] = {
     "find.scope.history": "تاریخچه",
     "find.scope.saved": "ذخیره‌شده",
     "find.scope.files": "فایل‌ها",
-    # Item 15: owner-only Mini App & probe-gated widget
-    "panel.btn.miniapp": "🧩 مینی‌اپ",
+    # Schedules panel entry
     "panel.btn.schedules": "🗓 زمان‌بندی",
-    "miniapp.html.title": "پنل کنترل Muse",
-    "miniapp.tab.body": (
-        "🧩 <b>پنل مینی‌اپ مالک</b>\n\n"
-        "{host_line}\n"
-        "{widget_line}\n\n"
-        "صف: {queue_n} · یادآوری‌ها: {rem_n} · زمان‌بندی‌ها: {sch_n}"
-    ),
-    "miniapp.status.configured": "🌐 نشانی HTTPS تنظیم شده: <code>{host}</code>",
-    "miniapp.status.unconfigured": (
-        f"🌐 نشانی HTTPS تنظیم نشده (<code>{LRI}TG_MINIAPP_URL{PDI}</code>) — "
-        f"برای خروجی HTML: <code>{LRI}bin/tg.py miniapp-export{PDI}</code>"
-    ),
-    "miniapp.widget.proven": "🧪 ویجت HTML نسخه ۱۰.۵ در بررسی زنده تأیید شده است.",
-    "miniapp.widget.gated": (
-        "🔒 ویجت HTML نسخه ۱۰.۵ فعلاً قفل است تا پایش زنده (probe-105) تأیید شود."
-    ),
-    "miniapp.btn.open": "🚀 باز کردن پنل",
-    "miniapp.btn.send_widget": "🧩 ارسال ویجت",
-    "miniapp.action_ok": "✅ عملیات پنل انجام شد ({action}).",
-    "miniapp.action_invalid": "⚠️ درخواست پنل نامعتبر یا غیرمجاز است.",
-    "miniapp.action_not_found": "مورد انتخاب‌شده پیدا نشد.",
 }
 
 EN_CATALOG: dict[str, str] = {
@@ -2537,30 +2515,8 @@ EN_CATALOG: dict[str, str] = {
     "find.scope.history": "History",
     "find.scope.saved": "Saved",
     "find.scope.files": "Files",
-    # Item 15: owner-only Mini App & probe-gated widget
-    "panel.btn.miniapp": "🧩 Mini App",
+    # Schedules panel entry
     "panel.btn.schedules": "🗓 Schedules",
-    "miniapp.html.title": "Muse Control Panel",
-    "miniapp.tab.body": (
-        "🧩 <b>Owner Mini App Panel</b>\n\n"
-        "{host_line}\n"
-        "{widget_line}\n\n"
-        "Queue: {queue_n} · Reminders: {rem_n} · Schedules: {sch_n}"
-    ),
-    "miniapp.status.configured": "🌐 HTTPS URL configured: <code>{host}</code>",
-    "miniapp.status.unconfigured": (
-        "🌐 HTTPS URL not configured (<code>TG_MINIAPP_URL</code>) — "
-        "export static HTML with <code>bin/tg.py miniapp-export</code>"
-    ),
-    "miniapp.widget.proven": "🧪 Bot API 10.5 HTML widget is probe-proven live.",
-    "miniapp.widget.gated": (
-        "🔒 Bot API 10.5 HTML widget stays probe-gated until probe-105 passes live."
-    ),
-    "miniapp.btn.open": "🚀 Open Panel",
-    "miniapp.btn.send_widget": "🧩 Send Widget",
-    "miniapp.action_ok": "✅ Panel action applied ({action}).",
-    "miniapp.action_invalid": "⚠️ Invalid or forbidden panel action.",
-    "miniapp.action_not_found": "Selected item was not found.",
 }
 
 CATALOGS: dict[Locale, dict[str, str]] = {

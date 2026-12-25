@@ -29,7 +29,6 @@ from telegram_bridge.domain.commands_update import UpdateCommands
 from telegram_bridge.domain.digest import DigestService
 from telegram_bridge.domain.heartbeat import HeartbeatService
 from telegram_bridge.domain.language import LanguageService
-from telegram_bridge.domain.miniapp import MiniAppService
 from telegram_bridge.domain.muse_continuity import MuseContinuityService
 from telegram_bridge.domain.presence import PresenceService
 from telegram_bridge.domain.prompt_library import find_prompt_by_shortcut
@@ -125,7 +124,6 @@ class CommandHandler:
         muse_continuity: MuseContinuityService | None = None,
         scheduler: ScheduleService | None = None,
         semantic_index: LocalSemanticIndex | None = None,
-        miniapp: MiniAppService | None = None,
     ) -> None:
         self.config = config
         self.store = store
@@ -164,15 +162,6 @@ class CommandHandler:
         self.semantic_index = semantic_index or LocalSemanticIndex(
             store, secret_guard=thinking.streamer.secret_guard
         )
-        self.miniapp = miniapp or MiniAppService(
-            config,
-            store,
-            transport,
-            reminders=reminders,
-            scheduler=self.scheduler,
-            presence=self.presence,
-            secret_guard=thinking.streamer.secret_guard,
-        )
         self.topic_projects = topic_projects or TopicProjectService(
             config,
             store,
@@ -206,7 +195,6 @@ class CommandHandler:
             updater=updater,
             scheduler=self.scheduler,
             semantic_index=self.semantic_index,
-            miniapp=self.miniapp,
         )
         self.updater = updater
         self.registry = CommandRegistry()

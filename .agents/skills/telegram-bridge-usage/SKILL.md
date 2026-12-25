@@ -102,12 +102,10 @@ $TG file-provenance --file-id "$FILE_ID" --source worker --workspace-path "repor
 $TG search-result --chat "$CHAT_ID" --text "Summary..." --source "Docs|https://example.org/docs"
 $TG code --chat "$CHAT_ID" --path ./snippet.py --pin
 
-# Scheduled agent jobs, local semantic search, and Mini App panel
+# Scheduled agent jobs and local semantic search
 $TG schedule-add --when "daily 09:00" --prompt "Review metrics"
 $TG schedule-list
 $TG semantic-search --query "deployment error" --scope all --rebuild
-$TG miniapp-state
-$TG miniapp-export --out ./exports/miniapp.html --lang fa
 
 # Voice replies (only when item prefs.reply_with_voice is true; TTS audio file required)
 $TG voice-mode --chat "$CHAT_ID"

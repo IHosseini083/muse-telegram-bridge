@@ -670,18 +670,6 @@ class CallbackHandler:
             return self._handle_heartbeat(chat_id, msg_id, "refresh")
         if tab == "groups":
             return self._render_groups_tab(chat_id, msg_id)
-        if tab == "miniapp":
-            body, rows = self.commands.miniapp.render_miniapp_tab(lang)
-            self._edit_or_send(chat_id, msg_id, body, rows)
-            return []
-        if tab == "widget":
-            res = self.commands.miniapp.send_panel_widget(lang)
-            if not res.get("ok"):
-                msg_key = (
-                    "miniapp.widget.gated" if res.get("probe_gated") else "miniapp.action_invalid"
-                )
-                self.commands.send_local(chat_id, t(msg_key, lang))
-            return []
         self.commands.send_local(chat_id, t("callback.stale", lang))
         return []
 
