@@ -31,6 +31,7 @@ from telegram_bridge.domain.prompt_library import (
     resolve_prompt_index,
 )
 from telegram_bridge.domain.security import SecretGuard
+from telegram_bridge.domain.semantic_search import SEMANTIC_SCOPES
 from telegram_bridge.errors import classify_api_error
 from telegram_bridge.logging_utils import get_logger, log_event, scrub_secrets
 from telegram_bridge.models import ButtonRows, InboxItem, InlineButton
@@ -1013,24 +1014,57 @@ class HistoryCommands:
             self.ctx.store.get_settings(), self.ctx.config.timezone
         )
         origin_tid = _positive_thread_id(msg.get("message_thread_id"))
+        mode = "auto"
+        scope = "all"
+        raw_tokens: list[str] = []
+        raw_str = args.strip()
+        if raw_str.startswith("~"):
+            mode = "semantic"
+            raw_str = raw_str[1:].strip()
+        for tok in raw_str.split():
+            low = tok.lower()
+            if low in ("mode:semantic", "mode:sem"):
+                mode = "semantic"
+            elif low == "mode:exact":
+                mode = "exact"
+            elif low.startswith("in:") and low[3:] in SEMANTIC_SCOPES:
+                scope = low[3:]
+                mode = "semantic"
+            else:
+                raw_tokens.append(tok)
         query, role, days, since_ts, thread_id = parse_history_filters(
-            args,
+            " ".join(raw_tokens),
             default_thread=None,
             zone=zone,
             now_ts=now_ts,
             topic_resolver=lambda name: self._resolve_topic_ref(chat_id, name),
         )
-        text, buttons = self.render_find_page(
-            query,
-            lang,
-            page=0,
-            role=role,
-            days=days,
-            since_ts=since_ts,
-            thread_id=thread_id,
-            origin_thread_id=origin_tid,
-            now=now_ts,
-        )
+        if mode == "semantic":
+            text, buttons = self.render_semantic_find_page(
+                query,
+                lang,
+                scope=scope,
+                page=0,
+                role=role,
+                days=days,
+                since_ts=since_ts,
+                thread_id=thread_id,
+                origin_thread_id=origin_tid,
+                now=now_ts,
+            )
+        else:
+            text, buttons = self.render_find_page(
+                query,
+                lang,
+                page=0,
+                role=role,
+                days=days,
+                since_ts=since_ts,
+                thread_id=thread_id,
+                origin_thread_id=origin_tid,
+                now=now_ts,
+                allow_semantic_fallback=(mode == "auto"),
+            )
         self.ctx.send_local(chat_id, text, buttons=buttons)
         return []
 
@@ -1830,6 +1864,7 @@ class HistoryCommands:
         thread_id: int | str | None = None,
         origin_thread_id: int | str | None = None,
         now: float | None = None,
+        allow_semantic_fallback: bool = False,
     ) -> tuple[str, ButtonRows | None]:
         """Search history with Persian/Arabic normalization, filters, full view, and paging."""
         current_ts = now if now is not None else time.time()
@@ -1893,6 +1928,24 @@ class HistoryCommands:
             include_scope=True,
         )
         if not hits:
+            if allow_semantic_fallback and self.ctx.semantic_index is not None:
+                sem_res = self.render_semantic_find_page(
+                    clean,
+                    lang,
+                    scope="all",
+                    page=0,
+                    qid=eff_qid,
+                    role=eff_role,
+                    days=days,
+                    since_ts=since_ts,
+                    thread_id=thread_id,
+                    origin_thread_id=origin_thread_id,
+                    now=current_ts,
+                    is_fallback=True,
+                    return_none_if_empty=True,
+                )
+                if sem_res is not None:
+                    return sem_res
             if is_filtered:
                 body = f"{summary}\n{t('find.empty', lang)}" if summary else t("find.empty", lang)
                 return body, [filter_row]
@@ -1953,7 +2006,11 @@ class HistoryCommands:
             )
             rows.append(hit_btns)
         # Keep filter chips above pager so the final row stays the pagination controls.
-        rows.append(filter_row)
+        filter_row_with_sem: list[InlineButton] = [
+            *filter_row,
+            {"text": t("find.semantic.btn", lang), "data": f"find:sem:{eff_qid}:all:0"},
+        ]
+        rows.append(filter_row_with_sem)
         pager = _pager_row(
             cur_page,
             total_pages,
@@ -1970,6 +2027,107 @@ class HistoryCommands:
             lines="\n".join(lines),
         )
         return text, rows or None
+
+    def render_semantic_find_page(
+        self,
+        query: str,
+        lang: str,
+        *,
+        scope: str = "all",
+        page: int = 0,
+        page_size: int = 6,
+        qid: str | None = None,
+        role: str = "all",
+        days: int = 0,
+        since_ts: float | None = None,
+        thread_id: int | str | None = None,
+        origin_thread_id: int | str | None = None,
+        now: float | None = None,
+        is_fallback: bool = False,
+        return_none_if_empty: bool = False,
+    ) -> tuple[str, ButtonRows | None]:
+        """Render ranked local semantic search hits across history, saved items, and files."""
+        current_ts = now if now is not None else time.time()
+        clean = query.strip()
+        if not clean:
+            return t("find.usage", lang), None
+        eff_scope = scope if scope in SEMANTIC_SCOPES else "all"
+        eff_role = role if role in _FILTER_ROLES else "all"
+        state = FindQueryState(
+            query=clean,
+            role=eff_role,
+            days=days,
+            since_ts=since_ts,
+            thread_id=thread_id,
+            origin_thread_id=origin_thread_id,
+        )
+        eff_qid = self._cache_find_state(state, qid=qid)
+        sem_idx = self.ctx.semantic_index
+        zone, _tz_name, _ = resolve_owner_timezone(
+            self.ctx.store.get_settings(), self.ctx.config.timezone
+        )
+        cutoff = _days_cutoff(days, since_ts, zone, current_ts)
+        hits = (
+            sem_idx.search(
+                clean,
+                scope=eff_scope,
+                limit=40,
+                thread_id=thread_id,
+                role=eff_role,
+                cutoff=cutoff,
+            )
+            if sem_idx is not None
+            else []
+        )
+        next_scope = SEMANTIC_SCOPES[(SEMANTIC_SCOPES.index(eff_scope) + 1) % len(SEMANTIC_SCOPES)]
+        scope_row: list[InlineButton] = [
+            {
+                "text": f"🧠 {t(f'find.scope.{eff_scope}', lang)}",
+                "data": f"find:sem:{eff_qid}:{next_scope}:0",
+            }
+        ]
+        if not hits:
+            if return_none_if_empty:
+                return None  # type: ignore[return-value]
+            return t("find.semantic.empty", lang), [scope_row]
+
+        total_pages = max(1, math.ceil(len(hits) / page_size))
+        cur_page = max(0, min(page, total_pages - 1))
+        chunk = hits[cur_page * page_size : (cur_page + 1) * page_size]
+        icons = {"history": "💬", "saved": "⭐", "files": "📁"}
+        lines: list[str] = [t("find.semantic.fallback", lang)] if is_fallback else []
+        rows: ButtonRows = []
+        for offset, hit in enumerate(chunk, start=1):
+            num_s = format_digits(offset, lang)
+            pct = bidi_ltr(f"{round(hit.score * 100)}%")
+            age = format_relative_age(hit.ts, current_ts, lang)
+            age_part = f" <i>({age})</i>" if age else ""
+            snippet = html.escape(hit.text[:96])
+            lines.append(f"{num_s}. {icons.get(hit.source, '•')} {pct}{age_part} {snippet}")
+            label = f"{num_s}. {_short_button_text(hit.text, 16)}"
+            if hit.source == "history" and isinstance(hit.meta.get("message_id"), int):
+                rows.append([{"text": f"↗️ {label}", "data": f"jump:{hit.meta['message_id']}"}])
+            elif hit.source == "saved":
+                rows.append([{"text": f"⭐ {label}", "data": f"sv:{hit.ref_id}"}])
+            elif hit.source == "files":
+                rows.append([{"text": f"📁 {label}", "data": f"file:info:{hit.ref_id}"}])
+        rows.append(scope_row)
+        pager = _pager_row(
+            cur_page,
+            total_pages,
+            lang,
+            older_data=f"find:sem:{eff_qid}:{eff_scope}:{cur_page + 1}",
+            newer_data=f"find:sem:{eff_qid}:{eff_scope}:{cur_page - 1}",
+        )
+        if pager:
+            rows.append(pager)
+        text = t(
+            "find.semantic.title",
+            lang,
+            page=_page_label(cur_page, total_pages, lang),
+            lines="\n".join(lines),
+        )
+        return text, rows
 
     def _truncate_html_safe(self, raw_text: str, max_escaped_len: int) -> str:
         escaped = html.escape(raw_text)

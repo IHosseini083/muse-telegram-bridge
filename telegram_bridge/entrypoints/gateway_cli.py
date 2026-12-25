@@ -430,6 +430,34 @@ def build_arg_parser(default_owner_id: int) -> argparse.ArgumentParser:
     tr_cmd.add_argument("--thread")
     tr_cmd.add_argument("--duration", type=int)
     tr_cmd.add_argument("--ring", action="store_true")
+
+    s_add = sub.add_parser("schedule-add")
+    s_add.add_argument("--when", required=True)
+    s_add.add_argument("--prompt", required=True)
+    s_add.add_argument("--thread", type=int)
+    sub.add_parser("schedule-list")
+    s_can = sub.add_parser("schedule-cancel")
+    s_can.add_argument("--id", required=True)
+    s_snz = sub.add_parser("schedule-snooze")
+    s_snz.add_argument("--id", required=True)
+    s_snz.add_argument("--preset", choices=("15", "60", "tom"), default="15")
+
+    sem = sub.add_parser("semantic-search")
+    sem.add_argument("--query", default="")
+    sem.add_argument("--scope", choices=("all", "history", "saved", "files"), default="all")
+    sem.add_argument("--limit", type=int, default=8)
+    sem.add_argument("--rebuild", action="store_true")
+
+    sub.add_parser("miniapp-state")
+    ma_exp = sub.add_parser("miniapp-export")
+    ma_exp.add_argument("--out", required=True)
+    ma_exp.add_argument("--lang", choices=("fa", "en"), default="fa")
+    ma_act = sub.add_parser("miniapp-action")
+    ma_act.add_argument("--json", required=True)
+    ma_ver = sub.add_parser("miniapp-verify-init")
+    ma_ver.add_argument("--init-data", required=True)
+    ma_ver.add_argument("--max-age", type=int, default=300)
+    ma_ver.add_argument("--token-env", default="TG_MINIAPP_BOT_TOKEN")
     return parser
 
 
@@ -1384,7 +1412,12 @@ def dispatch_cli(gateway: TelegramGateway, args: argparse.Namespace) -> ApiRespo
         return sync_bot_settings(gateway.transport, desired, apply=bool(args.apply))
 
     if cmd == "probe-105":
-        return run_probe_105(gateway.config, gateway.transport, keep_messages=bool(args.keep))
+        return run_probe_105(
+            gateway.config,
+            gateway.transport,
+            keep_messages=bool(args.keep),
+            store=gateway.store,
+        )
 
     if cmd == "export-diag":
         hb = HeartbeatService(
@@ -1524,6 +1557,118 @@ def dispatch_cli(gateway: TelegramGateway, args: argparse.Namespace) -> ApiRespo
             lock_already_held=bool(getattr(args, "drain_lock_held", False)),
             touch_muse_heartbeat=bool(getattr(args, "touch_muse_heartbeat", False)),
         )
+
+    if cmd in ("schedule-add", "schedule-list", "schedule-cancel", "schedule-snooze"):
+        from telegram_bridge.domain.scheduler import ScheduleService
+
+        sched = ScheduleService(gateway.config, gateway.store)
+        if cmd == "schedule-list":
+            return {"ok": True, "schedules": sched.list_active()}
+        if cmd == "schedule-cancel":
+            jid = sched.resolve_ref(str(args.id))
+            ok = bool(jid is not None and sched.cancel(jid))
+            return {"ok": ok, "cancelled": ok, "id": jid or str(args.id)}
+        if cmd == "schedule-snooze":
+            jid = sched.resolve_ref(str(args.id))
+            snz_job = sched.snooze(jid, str(args.preset)) if jid is not None else None
+            return {"ok": snz_job is not None, "schedule": dict(snz_job) if snz_job else None}
+        settings = gateway.store.get_settings()
+        _zone, tz_name, tz_err = resolve_owner_timezone(settings, gateway.config.timezone)
+        if tz_err is not None and tz_name == "UNSET":
+            return {"ok": False, "description": tz_err}
+        raw_when = str(args.when).strip()
+        parsed = parse_when_with_recurrence(f"{raw_when} {args.prompt}", tz=tz_name)
+        if parsed.ts is None:
+            return {"ok": False, "description": f"could not parse schedule time: {raw_when}"}
+        created, err = sched.add(
+            parsed.ts,
+            str(args.prompt),
+            created_tz=tz_name,
+            recurrence=parsed.recurrence,
+            recur_hour=parsed.hour,
+            recur_minute=parsed.minute,
+            recur_weekday=parsed.weekday,
+            thread_id=args.thread,
+        )
+        if created is None:
+            return {"ok": False, "description": err or "failed to create schedule"}
+        return {"ok": True, "schedule": dict(created)}
+
+    if cmd == "semantic-search":
+        from telegram_bridge.domain.semantic_search import LocalSemanticIndex
+
+        sem_idx = LocalSemanticIndex(gateway.store)
+        if bool(args.rebuild):
+            idx = sem_idx.rebuild(force=True)
+            if not str(args.query).strip():
+                return {"ok": True, "rebuilt": True, "doc_count": int(idx.get("doc_count") or 0)}
+        hits = sem_idx.search(
+            str(args.query),
+            scope=str(args.scope),
+            limit=max(1, min(50, int(args.limit))),
+        )
+        return {
+            "ok": True,
+            "scope": str(args.scope),
+            "hits": [
+                {
+                    "source": h.source,
+                    "ref_id": h.ref_id,
+                    "score": h.score,
+                    "ts": h.ts,
+                    "text": h.text,
+                    "meta": h.meta,
+                }
+                for h in hits
+            ],
+        }
+
+    if cmd in ("miniapp-state", "miniapp-export", "miniapp-action", "miniapp-verify-init"):
+        from telegram_bridge.domain.miniapp import MiniAppService, verify_telegram_init_data
+        from telegram_bridge.domain.scheduler import ScheduleService
+        from telegram_bridge.state.locking import set_private_mode
+
+        sched = ScheduleService(gateway.config, gateway.store)
+        ma = MiniAppService(
+            gateway.config,
+            gateway.store,
+            gateway.transport,
+            reminders=gateway.reminders,
+            scheduler=sched,
+        )
+        if cmd == "miniapp-state":
+            return {"ok": True, "snapshot": ma.build_panel_snapshot(gateway.language.resolve())}
+        if cmd == "miniapp-export":
+            safe_out = validate_cli_path(args.out, gateway.config, for_write=True)
+            html_doc = ma.render_miniapp_html(str(args.lang))
+            gateway.store.atomic_write_text(safe_out, html_doc)
+            set_private_mode(safe_out, 0o600)
+            return {"ok": True, "path": str(safe_out), "bytes": len(html_doc.encode("utf-8"))}
+        if cmd == "miniapp-action":
+            parsed_payload = json.loads(str(args.json))
+            if not isinstance(parsed_payload, dict):
+                return {"ok": False, "description": "action JSON must be an object"}
+            return ma.apply_action(parsed_payload)
+        import os
+
+        token_env = str(getattr(args, "token_env", "TG_MINIAPP_BOT_TOKEN") or "").strip()
+        token = os.environ.get(token_env, "").strip() if token_env else ""
+        if not token:
+            return {
+                "ok": False,
+                "description": (
+                    f"env var {token_env or 'TG_MINIAPP_BOT_TOKEN'} is not set "
+                    "(Muse's egress surrogate cannot compute Telegram WebAppData HMAC locally; "
+                    "supply the bot token via env var on the hosted Mini App backend)"
+                ),
+            }
+        verified = verify_telegram_init_data(
+            str(args.init_data),
+            token,
+            gateway.config.owner_id,
+            max_age_s=max(10, int(args.max_age)),
+        )
+        return {"ok": True, "verified": verified}
 
     return {"ok": False, "description": "unknown command"}
 
