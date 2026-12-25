@@ -7,6 +7,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-25
+
+Full 6-phase overhaul across **20 merged PRs (#10–#29)** covering heartbeat honesty, single-path delivery reliability, security hardening, performance/retention, UX honesty, and assistant features. Classified as a **major** release (`1.5.0` → `2.0.0`) because of security-driven state-format migrations and fail-closed legacy handling (safe self-updater requires explicit owner confirmation and never auto-applies major jumps).
+
+### Breaking & Security Hardening (Phases 3A–3B, PRs #12–#15)
+- **Group isolation & private-chat hard fences (PR #12):** Expiring (30 min), invocation-bound group allowances revocable under `/panel` → **Allowed groups**. Legacy v1.5.0 `allowed_chats.json` plain list files fail closed without quarantine. Explicit chat-type allowlist (`private`, invoked `group`/`supergroup`; channels/unknown fail closed), **35** commands in `PRIVATE_ONLY_COMMANDS`, and private-only callback namespaces (returning alerts with zero mutation).
+- **Hardened self-updater (PR #13):** Pinned to `IHosseini083/muse-telegram-bridge`, immutable 40-hex commit SHA downloads, mandatory SHA-256 checksum manifest plus verified commit/tag signature or DSSE in-toto attestation (refusing unsigned releases), token-bound update confirmation, tar extraction quotas/mode checks, symlink-safe backup/swap, and root-safe `_tree_snapshot()` mutation verification inside the isolated sandbox subprocess (passing both as root and non-root).
+- **Central secret policy & action-bound session grants (PR #14):** Single `SecretGuard` policy covering ingress, replies, quotes, forwards, and every outbound send path. Session grants bind to the specific action scope with amount ceilings and bounded TTL; legacy v1.5.0 float-only category grants are ignored (fail closed). Rejects group/world-writable `install_dir` (`mode & 0o022`).
+- **PII guard, CLI fencing, transport schemas, & CI pinning (PR #15):** `scripts/check_no_pii.py` scans staged git blobs (`--staged`), filenames, binary printable strings, negative group IDs, emails, phones, Persian-digit forms, private denylists, and commit history (`--history`). Added sensitive-path CLI denylist with symlink resolution, `download --out` guard, strict HTTPS validation on keyboard URLs, `ffprobe --` option-injection guard, transport method allowlist + per-method payload schema validation, `0600` creation mode for `inbox.archive.jsonl`, and SHA-pinned GitHub Actions / exact dev tool pins.
+
+### Reliability, Delivery & Performance (Phases 1–2, 4A–4B & PR #19 — PRs #10, #11, #16, #17, #19)
+- **Honest heartbeat probes (PR #10):** Separated cron liveness (`probe.cron.heartbeat`) from real executed probes (`last_probe_ts` / `probe.heartbeat`). One-time migration for legacy v1.5.0 seeded `max_wakes_per_day: 32` to `null` (interval-derived cap, 96/day at 15 min) with explicit-choice marker.
+- **Single delivery path & crash safety (PR #11):** Unified Python `tg.py drain-inbox` delivery path, FIFO overflow queue, dispatch journal + idempotency deduplication, decoupled poll/dispatch/watchdog threads, background `tg-voice` download worker, and crash-safe album/send/DLQ windows.
+- **I/O hygiene, proxy CONNECT pool & retention (PRs #16, #17, #19):** Skip idle no-op fsync/writes, caching, startup profile-sync gate, deferred startup, HTTPS keep-alive pool **honoring `https_proxy` CONNECT tunnels with `Proxy-Authorization`** (PR #19 hotfix, preserved), configurable retention & `/privacy`, flood/poison handling, locking polish, and streaming multipart uploads.
+
+### UX Honesty & Ergonomics (Phases 5A–5B, PRs #18, #20)
+- First-run onboarding explaining limits honestly, sectioned `/settings` (test-enforced consumer + defaults agreement for every toggle), clean `/status` & `/menu`, honest elapsed-only status phases (no timer-invented activity labels), dead `anim` control removed, timezone city picker, relative timestamps & numbered jump pagination, 3 configurable notification tiers + reminder quiet-hours toggle, and clear active-mode / photo quick-menu UX.
+
+### Assistant Features (Phases 6A–6B, PRs #21–#29)
+- **Quick wins (PRs #21–#23):** Voice transcript echo with action buttons; document & forwarded-message quick menus; `/queue` with per-item cancel & wake batching notice; recurring reminders (`daily`/`weekdays`/`weekly`) with edit & snooze; pinned live `/dashboard`; `/find` & `/history` date/topic/role filters + full-hit view; topic list/close/reopen lifecycle.
+- **Voice replies & rich media (PR #24):** Outbound `sendVoice`, per-chat voice reply mode (`off|auto|always`), and CLI `audio`, `video-note`, `sticker`, and `location` sends.
+- **Proactive digest & notifications (PR #25):** Opt-in `/digest` morning brief, deadline nudges, quiet-hours deferral, daily frequency caps, and first-class background-task completion notifications.
+- **Topics as projects (PR #26):** Per-topic pinned context & summary, cross-topic search, close-with-summary handoff, and continue-in-private (`/topic private`, `/private`, `act:priv:`).
+- **Muse app continuity & files library (PR #27):** Worker-synced `/muse` read surface for spaces, goals, and artifacts; searchable, type-filtered `/files` library with provenance (`file_provenance.json`) and detail cards; promote saved answers to Muse notes/spaces.
+- **Modes as experiences & prompt library (PR #28):** `/image` style/size picker & inline options, `/search` source cards & `search-result` CLI, `/code --pin`, `/summary` target clarity, `/save` & `/prompts` folders/tags/search/edit, and private-only `/<shortcut>` commands.
+- **Scheduling, local semantic search & Mini App panel (PR #29):** Persistent `/schedule` agent jobs (`schedules.json`, pause/resume/snooze/cancel, `schedule-*` CLI, honest wake notice); stdlib-only local semantic search (`semantic_index.json`, bilingual EN/FA concepts + stemming + char 3-grams, secret exclusion, `/find ~query`, `semantic-search`); opt-in owner-only Mini App panel (`TG_MINIAPP_URL`, HTTPS-validated `web_app` buttons, HMAC-SHA256 `initData` verification via `--token-env`, allowlisted `web_app_data` actions, `miniapp-{state,export,action,verify-init}`, and probe-gated Bot API 10.5 HTML widget).
+
+### Unproven Live / Known Boundaries
+- Automatic wake from deep VM sleep remains **unproven live** (heartbeat/digest/schedule notices state this explicitly).
+- Live `/update` check/apply round-trip remains **unproven live**.
+- Live voice / forwarded-voice download + transcription and outbound `sendVoice` round-trip remain **unproven live**.
+- Bot API 10.5 `sendRichMessage` / `sendRichMessageDraft` / `sendWidget` (kept strictly probe-gated) and private-chat `createForumTopic` live probes remain **unproven live**.
+- Live `setMyShortDescription` online/offline transitions remain **unproven live**.
+- Muse app Allow, payment, login, and secure-entry cards can **only** be approved inside the Muse app — never from Telegram.
+
 ## [1.5.0] - 2026-12-20
 
 ### Added
