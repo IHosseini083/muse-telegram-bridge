@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [2.0.1] - 2026-12-25
 
 ### Removed
 - **Mini App panel removed entirely** (owner dropped the idea): the `miniapp/` frontend and Cloudflare Pages Functions API, the bridge Mini App service and KV live sync, the `/panel` Mini App tab and `web_app` button, `web_app_data` action handling, the `miniapp-{state,export,action,verify-init}` CLI subcommands, and the `miniapp_url` / `cf_*` config keys (`TG_MINIAPP_URL`, `TG_CF_*`) are gone. Bot API 10.5 HTML widgets remain strictly probe-gated via `probe-105`.
