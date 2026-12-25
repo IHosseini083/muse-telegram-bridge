@@ -131,22 +131,25 @@ def _stem(tok: str) -> str:
 def extract_features(text: str) -> dict[str, float]:
     """Extract weighted normalized tokens, stems, concept IDs, and char 3-grams."""
     norm = _normalize(text)
-    feats: Counter[str] = Counter()
+    feats: dict[str, float] = {}
     for raw_tok in _TOKEN_RE.findall(norm):
         if len(raw_tok) < 2 or raw_tok in _STOP_WORDS:
             continue
-        feats[f"w:{raw_tok}"] += 2.0
+        w_key = f"w:{raw_tok}"
+        feats[w_key] = feats.get(w_key, 0.0) + 2.0
         st = _stem(raw_tok)
         if st != raw_tok:
-            feats[f"s:{st}"] += 1.6
+            s_key = f"s:{st}"
+            feats[s_key] = feats.get(s_key, 0.0) + 1.6
         for cid in _TERM_TO_CONCEPTS.get(raw_tok, ()):
-            feats[cid] += 2.5
+            feats[cid] = feats.get(cid, 0.0) + 2.5
         for cid in _TERM_TO_CONCEPTS.get(st, ()):
-            feats[cid] += 2.5
+            feats[cid] = feats.get(cid, 0.0) + 2.5
         if len(raw_tok) >= 3:
             for i in range(len(raw_tok) - 2):
-                feats[f"g:{raw_tok[i : i + 3]}"] += 0.6
-    return dict(feats)
+                g_key = f"g:{raw_tok[i : i + 3]}"
+                feats[g_key] = feats.get(g_key, 0.0) + 0.6
+    return feats
 
 
 def _file_sig(path: Path) -> str:
@@ -203,13 +206,19 @@ class LocalSemanticIndex:
             docs.append(
                 {
                     "source": "history",
-                    "ref_id": str(mid) if isinstance(mid, int) and not isinstance(mid, bool) else "",
+                    "ref_id": str(mid)
+                    if isinstance(mid, int) and not isinstance(mid, bool)
+                    else "",
                     "text": txt[:500],
-                    "ts": float(raw_ts) if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool) else 0.0,
+                    "ts": float(raw_ts)
+                    if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool)
+                    else 0.0,
                     "meta": {
                         "role": str(row.get("role") or ""),
                         "thread": row.get("thread"),
-                        "message_id": mid if isinstance(mid, int) and not isinstance(mid, bool) else None,
+                        "message_id": mid
+                        if isinstance(mid, int) and not isinstance(mid, bool)
+                        else None,
                     },
                 }
             )
@@ -229,7 +238,9 @@ class LocalSemanticIndex:
                     "source": "saved",
                     "ref_id": token,
                     "text": txt[:500],
-                    "ts": float(raw_ts) if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool) else 0.0,
+                    "ts": float(raw_ts)
+                    if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool)
+                    else 0.0,
                     "meta": {"token": token},
                 }
             )
@@ -259,7 +270,9 @@ class LocalSemanticIndex:
                     "ref_id": str(rev_idx),
                     "text": (str(rec.get("name") or "") or combined)[:240],
                     "index_text": combined[:500],
-                    "ts": float(raw_ts) if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool) else 0.0,
+                    "ts": float(raw_ts)
+                    if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool)
+                    else 0.0,
                     "meta": {
                         "rev_idx": rev_idx,
                         "kind": str(rec.get("kind") or "document"),
@@ -274,7 +287,11 @@ class LocalSemanticIndex:
         fp = self._source_fingerprint()
         if not force:
             cur = self.store.read_dict(self.store.paths.semantic_index)
-            if isinstance(cur, Mapping) and cur.get("fingerprint") == fp and isinstance(cur.get("docs"), list):
+            if (
+                isinstance(cur, Mapping)
+                and cur.get("fingerprint") == fp
+                and isinstance(cur.get("docs"), list)
+            ):
                 return dict(cur)
 
         raw_docs = self._collect_docs()
@@ -286,7 +303,9 @@ class LocalSemanticIndex:
             for key in fvec:
                 df[key] += 1
         n_docs = max(1, len(raw_docs))
-        idf: dict[str, float] = {k: math.log((n_docs + 1.0) / (c + 1.0)) + 1.0 for k, c in df.items()}
+        idf: dict[str, float] = {
+            k: math.log((n_docs + 1.0) / (c + 1.0)) + 1.0 for k, c in df.items()
+        }
 
         stored_docs: list[dict[str, Any]] = []
         for d, fvec in zip(raw_docs, doc_feats, strict=True):
@@ -340,11 +359,17 @@ class LocalSemanticIndex:
         if not clean_q:
             return []
         eff_scope = scope if scope in SEMANTIC_SCOPES else "all"
-        idx = self.rebuild(force=False) if rebuild_if_stale else self.store.read_dict(self.store.paths.semantic_index)
+        idx = (
+            self.rebuild(force=False)
+            if rebuild_if_stale
+            else self.store.read_dict(self.store.paths.semantic_index)
+        )
         if not isinstance(idx, Mapping):
             return []
-        idf = idx.get("idf") if isinstance(idx.get("idf"), Mapping) else {}
-        docs = idx.get("docs") if isinstance(idx.get("docs"), list) else []
+        raw_idf = idx.get("idf")
+        idf: Mapping[str, Any] = raw_idf if isinstance(raw_idf, Mapping) else {}
+        raw_docs = idx.get("docs")
+        docs: list[Any] = raw_docs if isinstance(raw_docs, list) else []
         q_raw = extract_features(clean_q)
         if not q_raw:
             return []
@@ -354,7 +379,9 @@ class LocalSemanticIndex:
             return []
         q_vec = {k: v / q_norm for k, v in q_w.items()}
 
-        max_ts = max((float(d.get("ts") or 0.0) for d in docs if isinstance(d, Mapping)), default=0.0)
+        max_ts = max(
+            (float(d.get("ts") or 0.0) for d in docs if isinstance(d, Mapping)), default=0.0
+        )
         scored: list[SemanticHit] = []
         for d in docs:
             if not isinstance(d, Mapping):
@@ -362,7 +389,8 @@ class LocalSemanticIndex:
             src = str(d.get("source") or "")
             if eff_scope != "all" and src != eff_scope:
                 continue
-            meta = d.get("meta") if isinstance(d.get("meta"), Mapping) else {}
+            raw_meta = d.get("meta")
+            meta: Mapping[str, Any] = raw_meta if isinstance(raw_meta, Mapping) else {}
             if src == "history":
                 if role != "all" and str(meta.get("role") or "") != role:
                     continue

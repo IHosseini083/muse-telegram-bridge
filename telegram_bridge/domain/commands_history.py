@@ -2099,12 +2099,11 @@ class HistoryCommands:
         rows: ButtonRows = []
         for offset, hit in enumerate(chunk, start=1):
             num_s = format_digits(offset, lang)
-            pct = bidi_ltr(f"{int(round(hit.score * 100))}%")
+            pct = bidi_ltr(f"{round(hit.score * 100)}%")
             age = format_relative_age(hit.ts, current_ts, lang)
             age_part = f" <i>({age})</i>" if age else ""
-            lines.append(
-                f"{num_s}. {icons.get(hit.source, '•')} {pct}{age_part} {html.escape(hit.text[:96])}"
-            )
+            snippet = html.escape(hit.text[:96])
+            lines.append(f"{num_s}. {icons.get(hit.source, '•')} {pct}{age_part} {snippet}")
             label = f"{num_s}. {_short_button_text(hit.text, 16)}"
             if hit.source == "history" and isinstance(hit.meta.get("message_id"), int):
                 rows.append([{"text": f"↗️ {label}", "data": f"jump:{hit.meta['message_id']}"}])

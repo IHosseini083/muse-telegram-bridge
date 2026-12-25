@@ -21,6 +21,7 @@ from telegram_bridge.domain.streaming import derive_draft_id
 from telegram_bridge.errors import ValidationError
 from telegram_bridge.presentation.keyboards import build_keyboard
 from telegram_bridge.presentation.rich_render import build_input_rich_message
+from telegram_bridge.state.store import StateStore
 from telegram_bridge.transport.protocol import ApiResponse, TelegramTransport
 
 WIDGET_MAX_RAW_BYTES: int = 32_768
@@ -87,6 +88,7 @@ def run_probe_105(
     transport: TelegramTransport,
     *,
     keep_messages: bool = False,
+    store: StateStore | None = None,
 ) -> ApiResponse:
     """Execute safe outbound-only Bot API 10.5 feature probes in the owner's private chat."""
     config.validate_runtime()
@@ -257,6 +259,16 @@ def run_probe_105(
             )
             if del_res.get("ok"):
                 cleaned.append(mid)
+
+    if store is not None:
+        status_snapshot = {
+            "checked_at": time.time(),
+            "html_widget_passed": bool(probes.get("html_widget", {}).get("passed")),
+            "rich_passed": bool(probes.get("rich_message_rtl", {}).get("passed")),
+            "draft_passed": bool(probes.get("rich_draft_streaming", {}).get("passed")),
+            "ephemeral_passed": bool(probes.get("private_standalone_ephemeral", {}).get("passed")),
+        }
+        store.update_dict(store.paths.probe105_status, lambda _cur: status_snapshot)
 
     return {
         "ok": True,

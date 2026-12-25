@@ -61,9 +61,19 @@ def test_semantic_index_bilingual_synonyms_scopes_and_secret_exclusion(
     store.append_jsonl_locked(
         store.paths.history,
         [
-            {"ts": 100.0, "role": "user", "text": "Our rollout crashed after update", "message_id": 11},
+            {
+                "ts": 100.0,
+                "role": "user",
+                "text": "Our rollout crashed after update",
+                "message_id": 11,
+            },
             {"ts": 110.0, "role": "assistant", "text": f"leak {_FAKE_SECRET}", "message_id": 12},
-            {"ts": 120.0, "role": "assistant", "text": "Reminder: check morning alarm", "message_id": 13},
+            {
+                "ts": 120.0,
+                "role": "assistant",
+                "text": "Reminder: check morning alarm",
+                "message_id": 13,
+            },
         ],
     )
     store.update_list(
@@ -72,7 +82,15 @@ def test_semantic_index_bilingual_synonyms_scopes_and_secret_exclusion(
     )
     store.append_jsonl_locked(
         store.paths.sent_files,
-        [{"ts": 140.0, "kind": "document", "name": "release-notes.pdf", "caption": "deployment guide", "file_id": "F1"}],
+        [
+            {
+                "ts": 140.0,
+                "kind": "document",
+                "name": "release-notes.pdf",
+                "caption": "deployment guide",
+                "file_id": "F1",
+            }
+        ],
     )
 
     idx = LocalSemanticIndex(store)
@@ -105,7 +123,12 @@ def test_find_semantic_fallback_toggle_scope_callback_and_cli(bridge_env: Bridge
     store.append_jsonl_locked(
         store.paths.history,
         [
-            {"ts": 200.0, "role": "assistant", "text": "Rollout guide for release day", "message_id": 21},
+            {
+                "ts": 200.0,
+                "role": "assistant",
+                "text": "Rollout guide for release day",
+                "message_id": 21,
+            },
             {"ts": 210.0, "role": "user", "text": "Exact needle phrase", "message_id": 22},
         ],
     )
@@ -162,7 +185,9 @@ def test_find_semantic_fallback_toggle_scope_callback_and_cli(bridge_env: Bridge
     parser = build_arg_parser(bridge_env.config.owner_id)
     res = dispatch_cli(
         bridge_env.gateway,
-        parser.parse_args(["semantic-search", "--query", "انتشار", "--scope", "saved", "--rebuild"]),
+        parser.parse_args(
+            ["semantic-search", "--query", "انتشار", "--scope", "saved", "--rebuild"]
+        ),
     )
     assert res["ok"] is True
     assert any(h["source"] == "saved" for h in res["hits"])

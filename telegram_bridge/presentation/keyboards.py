@@ -124,6 +124,10 @@ def build_panel_buttons(lang: str = DEFAULT_LOCALE) -> ButtonRows:
             {"text": t("panel.btn.status", lang), "data": "panel:status"},
             {"text": t("panel.btn.tech", lang), "data": "panel:diag"},
         ],
+        [
+            {"text": t("panel.btn.miniapp", lang), "data": "panel:miniapp"},
+            {"text": t("panel.btn.schedules", lang), "data": "sch:list"},
+        ],
     ]
 
 
@@ -380,6 +384,8 @@ def build_keyboard(
                 btn["callback_data"] = data
             elif "url" in button:
                 btn["url"] = validate_https_url(str(button["url"]))
+            elif "web_app" in button:
+                btn["web_app"] = {"url": validate_https_url(str(button["web_app"]))}
             elif "copy" in button:
                 copy_val = str(button["copy"])[: limits.copy_text_limit]
                 if not copy_val:
@@ -425,7 +431,13 @@ def strip_keyboard_styles(reply_markup: Mapping[str, Any]) -> dict[str, Any]:
             }
             if had_disabled and not any(
                 k in cleaned
-                for k in ("callback_data", "url", "copy_text", "switch_inline_query_current_chat")
+                for k in (
+                    "callback_data",
+                    "url",
+                    "web_app",
+                    "copy_text",
+                    "switch_inline_query_current_chat",
+                )
             ):
                 cleaned["callback_data"] = "noop"
             cleaned_row.append(cleaned)

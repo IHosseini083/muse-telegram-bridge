@@ -28,7 +28,9 @@ class ReminderCommands:
     def register(self, registry: CommandRegistry) -> None:
         registry.register(("/later", "/remind"), group="reminders", handler=self._cmd_remind)
         registry.register(("/reminders",), group="reminders", handler=self._cmd_list)
-        registry.register(("/schedule", "/schedules"), group="reminders", handler=self._cmd_schedule)
+        registry.register(
+            ("/schedule", "/schedules"), group="reminders", handler=self._cmd_schedule
+        )
 
     def _cmd_remind(
         self, msg: Mapping[str, Any], chat_id: int | str, args: str, lang: str
@@ -281,7 +283,11 @@ class ReminderCommands:
             return []
 
         raw_tid = msg.get("message_thread_id")
-        tid = int(raw_tid) if isinstance(raw_tid, int) and not isinstance(raw_tid, bool) and raw_tid > 0 else None
+        tid = (
+            int(raw_tid)
+            if isinstance(raw_tid, int) and not isinstance(raw_tid, bool) and raw_tid > 0
+            else None
+        )
         created, err = scheduler.add(
             parsed.ts,
             parsed.rest,

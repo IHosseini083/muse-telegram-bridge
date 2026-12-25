@@ -670,6 +670,18 @@ class CallbackHandler:
             return self._handle_heartbeat(chat_id, msg_id, "refresh")
         if tab == "groups":
             return self._render_groups_tab(chat_id, msg_id)
+        if tab == "miniapp":
+            body, rows = self.commands.miniapp.render_miniapp_tab(lang)
+            self._edit_or_send(chat_id, msg_id, body, rows)
+            return []
+        if tab == "widget":
+            res = self.commands.miniapp.send_panel_widget(lang)
+            if not res.get("ok"):
+                msg_key = (
+                    "miniapp.widget.gated" if res.get("probe_gated") else "miniapp.action_invalid"
+                )
+                self.commands.send_local(chat_id, t(msg_key, lang))
+            return []
         self.commands.send_local(chat_id, t("callback.stale", lang))
         return []
 
@@ -1492,7 +1504,11 @@ class CallbackHandler:
             qid, raw_scope, raw_page = parts
             page = _parse_non_negative_int(raw_page)
             state = self.commands.history_cmds.lookup_find_state(qid)
-            if page is None or state is None or raw_scope not in ("all", "history", "saved", "files"):
+            if (
+                page is None
+                or state is None
+                or raw_scope not in ("all", "history", "saved", "files")
+            ):
                 self.commands.send_local(chat_id, t("callback.stale", lang))
                 return []
             text, buttons = self.commands.history_cmds.render_semantic_find_page(
@@ -2102,7 +2118,9 @@ class CallbackHandler:
             settings = self.store.get_settings()
             zone, _tz_name, _ = resolve_owner_timezone(settings, self.config.timezone)
             when = format_reminder_when(float(updated["next_ts"]), time.time(), zone, lang)
-            self._edit_or_send(chat_id, msg_id, f"{t('schedule.snoozed', lang, when=when)}\n\n{body}", rows)
+            self._edit_or_send(
+                chat_id, msg_id, f"{t('schedule.snoozed', lang, when=when)}\n\n{body}", rows
+            )
             return []
         if len(parts) != 3:
             self.commands.send_local(chat_id, t("callback.stale", lang))

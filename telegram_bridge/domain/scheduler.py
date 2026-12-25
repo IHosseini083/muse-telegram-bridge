@@ -45,12 +45,7 @@ def _normalize_job(raw: Any) -> ScheduledJobRecord | None:
     job_id = str(raw.get("id") or "").strip()
     prompt = str(raw.get("prompt") or "").strip()
     raw_ts = raw.get("next_ts")
-    if (
-        not job_id
-        or not prompt
-        or not isinstance(raw_ts, (int, float))
-        or isinstance(raw_ts, bool)
-    ):
+    if not job_id or not prompt or not isinstance(raw_ts, (int, float)) or isinstance(raw_ts, bool):
         return None
     rec: ScheduledJobRecord = {
         "id": job_id,
@@ -257,9 +252,7 @@ class ScheduleService:
             log_event(_LOGGER, logging.INFO, "schedule_cancelled", job_id=job_id)
         return removed[0]
 
-    def toggle_pause(
-        self, job_id: str, *, now: float | None = None
-    ) -> ScheduledJobRecord | None:
+    def toggle_pause(self, job_id: str, *, now: float | None = None) -> ScheduledJobRecord | None:
         """Toggle paused state of an active job; advances past due time when resuming."""
         current_ts = now if now is not None else time.time()
         updated_box: list[ScheduledJobRecord | None] = [None]
@@ -276,7 +269,7 @@ class ScheduleService:
                     if not new_paused and float(norm.get("next_ts") or 0.0) <= current_ts:
                         nxt = self._next_for_job(norm, current_ts)
                         norm["next_ts"] = nxt if nxt is not None else current_ts + 60.0
-                    updated_box[0] = dict(norm)  # type: ignore[assignment]
+                    updated_box[0] = norm.copy()
                 out.append(dict(norm))
             return out
 
@@ -309,7 +302,9 @@ class ScheduleService:
             settings = self.store.get_settings()
             zone, _tz_name, _ = resolve_owner_timezone(settings, self.config.timezone or "UTC")
             tomorrow = datetime.fromtimestamp(current_ts, zone).date() + timedelta(days=1)
-            new_ts = datetime(tomorrow.year, tomorrow.month, tomorrow.day, 9, 0, tzinfo=zone).timestamp()
+            new_ts = datetime(
+                tomorrow.year, tomorrow.month, tomorrow.day, 9, 0, tzinfo=zone
+            ).timestamp()
 
         updated_box: list[ScheduledJobRecord | None] = [None]
 
@@ -322,7 +317,7 @@ class ScheduleService:
                 if norm.get("id") == job_id:
                     norm["next_ts"] = float(new_ts)
                     norm["paused"] = False
-                    updated_box[0] = dict(norm)  # type: ignore[assignment]
+                    updated_box[0] = norm.copy()
                 out.append(dict(norm))
             return out
 

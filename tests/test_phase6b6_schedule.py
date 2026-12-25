@@ -58,9 +58,7 @@ def _cb_update(
 def _cb_datas(payload: dict[str, Any]) -> list[str]:
     markup = payload.get("reply_markup") or {}
     return [
-        str(b.get("callback_data") or "")
-        for row in markup.get("inline_keyboard", [])
-        for b in row
+        str(b.get("callback_data") or "") for row in markup.get("inline_keyboard", []) for b in row
     ]
 
 
@@ -103,7 +101,9 @@ def test_schedule_create_list_pause_snooze_cancel_and_secret_block(
     # Pause & resume via callback.
     bridge_env.transport.clear()
     bridge_env.daemon.router.dispatch(_cb_update(6, "cb-pause", f"sch:pause:{once_id}"))
-    assert any(r["id"] == once_id and r["paused"] for r in bridge_env.daemon.scheduler.list_active())
+    assert any(
+        r["id"] == once_id and r["paused"] for r in bridge_env.daemon.scheduler.list_active()
+    )
     bridge_env.daemon.router.dispatch(_cb_update(7, "cb-resume", f"sch:pause:{once_id}"))
     assert any(
         r["id"] == once_id and not r["paused"] for r in bridge_env.daemon.scheduler.list_active()
@@ -196,9 +196,7 @@ def test_schedule_group_fence_and_cli(bridge_env: BridgeEnv) -> None:
     bridge_env.transport.clear()
     cmd_text = f"/schedule@{bot}"
     grp_upd = _msg_update(20, 20, cmd_text, chat_id=group_id, chat_type="supergroup")
-    grp_upd["message"]["entities"] = [
-        {"type": "bot_command", "offset": 0, "length": len(cmd_text)}
-    ]
+    grp_upd["message"]["entities"] = [{"type": "bot_command", "offset": 0, "length": len(cmd_text)}]
     out = bridge_env.daemon.router.dispatch(grp_upd)
     assert out == []
     assert any(

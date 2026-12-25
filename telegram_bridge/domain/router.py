@@ -743,6 +743,18 @@ class UpdateRouter:
         # Auto language detection (no-op in manual mode, or for commands/short/code text).
         lang = self.language.observe_owner_text(combined_text)
 
+        raw_wad = message.get("web_app_data")
+        if isinstance(raw_wad, Mapping):
+            if ctype != "private" or not self.firewall.is_owner(chat_id):
+                return []
+            wad_str = str(raw_wad.get("data") or "")
+            if self.secret_guard.contains_secret(wad_str):
+                self.commands.send_local(chat_id, t("secret.manual_delete", lang))
+                return []
+            _ok, wad_reply = self.commands.miniapp.handle_web_app_data(wad_str, lang=lang)
+            self.commands.send_local(chat_id, wad_reply)
+            return []
+
         # Voice / audio / video_note handling (lock check + pre-checks + sync/async download)
         voice_kind, voice_meta, voice_forwarded = extract_voice_media(message)
         if voice_kind is not None and voice_meta is not None:
