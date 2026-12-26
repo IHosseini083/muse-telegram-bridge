@@ -10,7 +10,7 @@ Private, owner-only Telegram bridge for Muse. Relays owner Telegram messages int
 
 - **Not official:** Meta/Muse does not currently offer an official Telegram connector or channel. This is an **unofficial, community-built bridge** that relays Telegram Bot API updates into Muse worker runs on your own Muse machine. It is not built, endorsed, or supported by Meta/Muse or Telegram, and platform or Bot API changes may break it at any time. WhatsApp is currently the natively supported messaging surface for Muse (check current Muse documentation in case official channels change).
 - **Availability (no 24/7 guarantee):** The bridge's availability depends on Muse being awake and active: when Muse is asleep or inactive, the bot does not reply until Muse wakes up. Telegram retains undelivered updates for roughly **24 hours**, and the listener processes them silently on wake (`wake_notice: false` by default).
-- **Muse quota:** Every message that wakes a Muse worker consumes your Muse quota. Zero-token commands handled locally by `bin/listener.py` do **not** wake a worker or consume quota: `/start`, `/menu`, `/help`, `/status`, `/panel`, `/queue`, `/dashboard`, `/diag`, `/doctor`, `/heartbeat`, `/awake`, `/timezone`, `/privacy`, `/update`, `/test`, `/new`, `/settings`, `/verbose`, `/voice`, `/language`, `/files`, `/history`, `/find`, `/saved`, `/bookmark`, `/save`, `/prompts`, `/undo`, `/export`, `/later`, `/remind`, `/reminders`, `/schedule`, `/schedules`, `/digest`, `/muse`, `/topic`, `/topics`, `/private`, `/cancel`, the photo quick-menu, and `👎` offers.
+- **Muse quota:** Every message that wakes a Muse worker consumes your Muse quota. Zero-token commands handled locally by `bin/listener.py` do **not** wake a worker or consume quota: `/start`, `/menu`, `/help`, `/status`, `/panel`, `/queue`, `/dashboard`, `/diag`, `/doctor`, `/heartbeat`, `/awake`, `/timezone`, `/privacy`, `/update`, `/test`, `/new`, `/settings`, `/verbose`, `/voice`, `/language`, `/files`, `/history`, `/find`, `/saved`, `/bookmark`, `/save`, `/prompts`, `/undo`, `/export`, `/backup`, `/later`, `/remind`, `/reminders`, `/schedule`, `/schedules`, `/digest`, `/muse`, `/topic`, `/topics`, `/private`, `/cancel`, the photo quick-menu, and `👎` offers.
 - **App-only approvals & 2-hour session grants:** Muse's native permission, payment, and login cards can **only** be approved inside the Muse app — never from Telegram. Bridge session approval grants are capped at **2 hours** (`7200` s) and are listed and revocable in `/panel` or via `/new`.
 - **Security model & risk:** Owner-only and fail-closed by design — until configured locally, the bridge refuses to run; once configured, only your numeric Telegram user ID is served (strangers and channel posts receive zero API calls and zero replies, with IDs-only records in `dropped.log`). Your bot token lives exclusively in Muse's secure credential store (`custom.telegram-bot` via `dynamic_credentials`) and must **never** be pasted in chat; if a token ever leaks, revoke it immediately in `@BotFather` (`/revoke`). You run this code on your own machine at your own risk — review the code before installing.
 - **Feature limits:**
@@ -190,6 +190,8 @@ Precedence: **environment variables** > **`TG_CONFIG`** > **`./config.local.json
 | `TG_NO_STREAM` | unset (`1` disables) | Hard-disables `sendMessageDraft` / `sendRichMessageDraft` streaming (overrides `settings.stream`, indicated in `/settings`) |
 | `TG_NO_RICH` | unset (`1` disables) | Hard-disables Bot API 10.5 `sendRichMessage` / rich edits & rich drafts (overrides `settings.rich`, indicated in `/settings`) |
 | `TG_NO_EPHEMERAL` | unset (`1` disables) | Hard-disables Bot API 10.5 `ephemeral_message_parameters` (overrides `settings.ephemeral`) |
+| `TG_MUSE_HOME` | `~` (`muse_home` in `config.local.json`) | Root directory of Muse memory/workspace files used by `/backup` export and restore |
+| `TG_NO_BACKUP` | unset (`1` disables) | Hard-disables `/backup` commands, scheduler, and restore interception (overrides `settings.backup.enabled`) |
 | `TG_SYNC_BG` | unset (`1` in tests) | Run post-queue feedback synchronously for deterministic tests |
 
 ---
@@ -218,6 +220,7 @@ Precedence: **environment variables** > **`TG_CONFIG`** > **`./config.local.json
 - `/later <when> <text>`, `/remind [edit <idx|id> <when|text>]`, `/reminders` — zero-token Persian/English one-off and recurring reminders (`daily`, `weekdays`, `weekly`), snooze presets (`+10m` / `+1h` / `Tomorrow`), inline/command editing, and full date/text confirmation (ring normally by default; configurable in Notifications → quiet hours)
 - `/digest [status|on|off|now|time HH:MM|nudge min|cap n]` — opt-in morning brief (reminders, worker-supplied classes/reviews/deadlines, queue count), deadline nudges, quiet-hours deferral, daily frequency cap, and honest wake/probe status (scheduled delivery depends on VM/probe wake; deep-sleep wake remains unproven live)
 - `/topic [name | list | search <q> | card [id|name] | context [#id] <text|clear> | summary [#id] [text|clear] | close-summary [ref] [| text] | close [id|name] | reopen [id|name] | private [#id] [note]]`, `/topics [search <q>]`, `/private [note]`, `/undo`, `/cancel`, `/retry` — topic projects (pinned context/summary with honest pin-failure reporting, cross-topic search, close-with-summary main-chat handoff, and continue-in-private handoff from invoked owner groups or private topics with zero group leakage), delete last reply, cooperative stop, regenerate
+- `/backup [full|schedule|list]` — owner-only memory backup zip (Jalali + Gregorian naming), in-listener schedule (`interval`/`daily`/`weekly`/`keep-N`/notify-only + natural-language confirm), stored-backup list/re-send/delete, and two-step restore with secret scan, manifest verification, and atomic rollback (kill-switch: `TG_NO_BACKUP=1`; live delivery remains unproven)
 
 ### Worker CLI (`bin/tg.py`)
 ```bash
@@ -315,6 +318,7 @@ Implemented in [telegram_bridge/domain/language.py](telegram_bridge/domain/langu
 | `file_provenance.json` | `file_provenance.json.lock` | File provenance metadata keyed by `file_id` (source, topic, space, workspace path, validated HTTPS URL) |
 | `bridge.log` | `RotatingFileHandler` | Scrubbed structured JSON logs with correlation IDs (`0600`, bounded size) |
 | `drain.lock` | `flock -n` / `msvcrt` | `telegram-inbox.sh` (`--drain-lock-held`) & `tg.py heartbeat-probe --drain` mutual-exclusion drain lock |
+| `backup_state.json`, `backup_staging/`, `backup_run.lock` | `backup_state.json.lock` / `backup_run.lock` | Pending backup restores, NL schedule confirmations, oversized-split tokens, persisted 429 cooldowns, temporary staging zips (`0700`/`0600`), and concurrent backup coalescing lock |
 
 ---
 
@@ -349,6 +353,37 @@ Everything inside the Muse VM pauses when Muse sleeps — **code inside the VM c
   - Telegram bot short descriptions (`setMyShortDescription`) are **global** to the bot profile, not per-chat.
   - Protected/restricted forwarded voice messages (`has_protected_content`) or files > 20 MB cannot be downloaded via the Bot API.
   - Muse's native permission, payment, and login cards can only be approved inside the Muse app, never from Telegram.
+
+---
+
+## Muse Memory Backup & Restore (`/backup`)
+
+The bridge includes an owner-only, stdlib-only memory backup, scheduling, and restore workflow integrated with `settings.backup` (inherits the owner's configured timezone or falls back to `UTC` if unset — never a hardcoded regional zone — and displays `(IANA, UTC±HH:MM)` offsets; env kill-switch `TG_NO_BACKUP=1`).
+
+### Commands & Natural-Language Scheduling
+- `/backup` (or `/backup vital`) — builds a vital-tier zip atomically in `~/workspace/backup/` and sends it to the owner's private chat as a Telegram document (`muse-backup-<JalaliDate>-<HHMM>.zip`) via `GatewayMedia.send_media` (streaming multipart `sendDocument`, quiet-hours respect, and `/files` provenance) with a Jalali + Gregorian caption, active timezone + UTC offset, tier, file count, size, and secret-scan status.
+- `/backup full` — adds goal `files/` documents and `workspace/notes/*.md`.
+- `/backup schedule` — opens inline controls for interval (`6/12/24/48h` or custom N hours typed in chat, no `ForceReply`), daily time, weekly day+time, retention `keep-N`, send-zip vs notify-only toggle, tier toggle, and off. Also accepts natural-language requests (e.g. «هر ۱۲ ساعت بکاپ بفرست» or `backup every 12 hours`), always requiring an explicit confirm button.
+- `/backup list` — lists stored `muse-backup-*.zip` files with inline re-send and confirmed delete controls.
+
+The bridge listener runs the schedule itself (no OS timers, no second process). Interval runs count from the last successful backup, survive restarts via `settings.json`, run **once** on wake if overdue (marked late; never stacked), prune older archives to `keep-N` (never deleting the newest), and record secret-scan aborts so a failing schedule never loops. If a zip exceeds Telegram's 50 MB bot upload cap, the bridge reports size and offers vital-tier or independently-verifiable split delivery.
+
+### What Is Included & Excluded
+- **Vital tier:** `MEMORY.md`, `USER.md`, `IDENTITY.md`, `SOUL.md`, `AGENTS.md`, `TOOLS.md`, `PROACTIVE_PREFERENCES.md`, `memory/**/*.md`, `dreams/alignment/derived/ALIGNMENT_SYNTHESIS.md`, `workspace/custom-skills/**`, `workspace/custom-connectors/**`, `workspace/goals/*/GOAL.md`, `config/skills.yaml` (exact allowlist, never blanket `config/`), plus a readable `SCHEDULES.md` manifest with manual recreation commands (live jobs cannot be restored by file copy).
+- **Full tier:** adds `workspace/goals/*/files/**` and `workspace/notes/*.md`.
+- **Never included (no flag enables):** Secure Vault contents, passwords, tokens (including bot token and `config.local.json`), API keys, connected-account tokens, chat transcripts, media, `.ssh/`, `.env*`, `*secret*`, `*.pem`, `*.key`, credential files, connector `state.json`, `node_modules/`, `__pycache__/`, `.git/`, virtualenvs, and build artifacts.
+
+### Restore Steps
+1. Send the backup `.zip` document to your private Muse Telegram bot.
+2. The bot downloads (≤ 20 MB Telegram Bot API download cap), checks zip limits (max 5000 entries, 10 MB/file, 200 MB total uncompressed, no duplicate entries, no zip symlinks, compression-ratio sanity check), exact allowlist/denylist, `MANIFEST.sha256` (covering `EXPORT.json`, `README.md`, `SCHEDULES.md`, and all data files), and `SecretGuard`'s known-pattern secret scan.
+3. Nothing is written until you tap **Confirm restore**. Existing files are backed up first to `workspace/backup/pre-import-<timestamp>/`.
+4. If the zip contains executable code files (`.py`, `.sh`, `.js`, etc.), you receive a **second explicit confirmation** listing every code file before any code is written. Declining imports non-code files only.
+5. Destination symlink checks ensure every resolved target stays inside home and inside the allowlist; writes are atomic with automatic rollback on failure.
+
+### Honest Security Limits
+- **Secret scan routes through `SecretGuard` (known-pattern only):** Export and import scan through the shared `SecretGuard` named-pattern registry (`NAMED_SECRET_PATTERNS`) covering Telegram bot tokens, `sk-`, GitHub/GitLab/HF/Slack/AWS/Google/Cloudflare keys, PEM private keys, JWTs, bearer tokens, English/Persian password/token assignments, and proxy links (`vless`/`vmess`/`trojan`/`ss`). It reports **file and pattern name only** (never matched values), and is **not** a guarantee against arbitrary or unrecognized secrets.
+- **Manifest detects corruption, not tampering:** `MANIFEST.sha256` catches missing, extra, or corrupted files (including `EXPORT.json`), **not** deliberate tampering — there is no cryptographic signature. Only restore backup zips you trust.
+- **Live Telegram verification status:** Export, verification, restore, code-file confirmation, rollback, scheduling, pruning, coalescing, and rate limiting are unit-tested offline using `FakeTransport` and a fake home directory. Live Telegram Bot API document upload/download delivery remains **unproven live**.
 
 ---
 
