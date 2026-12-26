@@ -1164,6 +1164,16 @@ class StateStore:
 
             stored = self.update_dict(self.paths.settings, _migrate)
         merged.update(stored)
+        if "backup" in stored:
+            from telegram_bridge.config import (
+                DEFAULT_BACKUP_TIMEZONE,
+                normalize_backup_settings,
+            )
+
+            merged["backup"] = normalize_backup_settings(
+                stored.get("backup"),
+                fallback_tz=str(merged.get("timezone") or DEFAULT_BACKUP_TIMEZONE),
+            )
         return merged
 
     def update_settings(self, patch: Mapping[str, Any]) -> dict[str, Any]:
@@ -1175,11 +1185,66 @@ class StateStore:
             merged = self.config.default_settings()
             merged.update(current)
             merged.update(patch)
+            if "backup" in patch:
+                from telegram_bridge.config import (
+                    DEFAULT_BACKUP_TIMEZONE,
+                    normalize_backup_settings,
+                )
+
+                raw_cur_backup = current.get("backup")
+                cur_backup = dict(raw_cur_backup) if isinstance(raw_cur_backup, Mapping) else {}
+                raw_patch_backup = patch.get("backup")
+                patch_backup = (
+                    dict(raw_patch_backup) if isinstance(raw_patch_backup, Mapping) else {}
+                )
+                merged["backup"] = normalize_backup_settings(
+                    {**cur_backup, **patch_backup},
+                    fallback_tz=str(merged.get("timezone") or DEFAULT_BACKUP_TIMEZONE),
+                )
+            elif "timezone" in patch and isinstance(merged.get("backup"), Mapping):
+                from telegram_bridge.config import normalize_backup_settings
+
+                new_tz = str(patch["timezone"])
+                merged["backup"] = normalize_backup_settings(
+                    {**merged["backup"], "timezone": new_tz},
+                    fallback_tz=new_tz,
+                )
             if "max_wakes_per_day" in patch:
                 merged["max_wakes_per_day_explicit"] = True
             return merged
 
         return self.update_dict(self.paths.settings, _apply)
+
+    def update_backup_settings(self, patch: Mapping[str, Any]) -> dict[str, Any]:
+        """Atomically merge and normalize a patch under `settings.backup`."""
+        from telegram_bridge.config import (
+            DEFAULT_BACKUP_TIMEZONE,
+            normalize_backup_settings,
+        )
+
+        result_box: list[dict[str, Any]] = [{}]
+
+        def _apply(current: dict[str, Any]) -> dict[str, Any]:
+            merged = self.config.default_settings()
+            merged.update(current)
+            cur_raw = current.get("backup")
+            cur_backup = dict(cur_raw) if isinstance(cur_raw, Mapping) else {}
+            fallback_tz = str(
+                patch.get("timezone")
+                or cur_backup.get("timezone")
+                or merged.get("timezone")
+                or DEFAULT_BACKUP_TIMEZONE
+            )
+            updated_backup = normalize_backup_settings(
+                {**cur_backup, **dict(patch)},
+                fallback_tz=fallback_tz,
+            )
+            merged["backup"] = updated_backup
+            result_box[0] = dict(updated_backup)
+            return merged
+
+        self.update_dict(self.paths.settings, _apply)
+        return result_box[0]
 
     def set_voice_reply_mode(
         self, mode: str | None, *, chat_id: int | str | None = None

@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Owner-only Muse memory backup, schedule, & restore (`telegram_bridge/domain/backup.py`, `domain/commands_backup.py`):**
+  - Zero-token private commands `/backup` (instant vital tier), `/backup full`, `/backup schedule` (interval 6/12/24/48 h or custom N hours, daily, weekly, retention `keep-N`, notify-only toggle, tier toggle, off), and `/backup list` (paginated re-send and confirmed delete), plus natural-language schedule requests (e.g. «هر ۱۲ ساعت بکاپ بفرست») behind an explicit confirm button.
+  - Jalali + Gregorian filenames and captions (e.g. `muse-backup-1405-10-05-1430.zip`), stdlib-only Solar Hijri conversion, active timezone `(IANA, UTC±HH:MM)` offset labels, and `SCHEDULES.md` manifest with recreation commands.
+  - In-listener scheduler persisted under `settings.backup` (inherits owner timezone or falls back to `UTC` if unset, never a hardcoded regional zone; syncs on `/timezone` changes; kill-switch `TG_NO_BACKUP=1`): interval counts from last successful backup, survives restarts, runs once on wake if overdue (marked late, never stacked), prunes older zips to `keep-N` (never deleting newest), and records secret-scan aborts without looping.
+  - Safe restore flow: sending a backup zip to the bot verifies zip limits (5000 entries, 10 MB/file, 200 MB total, duplicate rejection, zip-symlink rejection, compression-ratio check), exact allowlist + hard denylist, `MANIFEST.sha256` (covering `EXPORT.json`, `README.md`, `SCHEDULES.md`, and all data files), and `SecretGuard` named-pattern scanning (`NAMED_SECRET_PATTERNS`) before showing summary + confirm/cancel. Executable code files (`.py`, `.sh`, `.js`, etc.) require a second explicit confirmation listing them. Pre-import backup goes to `workspace/backup/pre-import-<timestamp>/`; writes are atomic with automatic rollback on failure.
+  - Per-chat flood-safety rate limiting (including 429 cooldown persistence and restore requests), concurrent backup coalescing (without consuming a rate-limit slot), and oversized (> 50 MB) vital-tier / split-zip delivery options.
+
+### Known Limits
+- Live Telegram Bot API backup document upload/download delivery remains **unproven live** (tested offline with fake transport and fake home).
+- Secret scanning routes through `SecretGuard` (`NAMED_SECRET_PATTERNS`) and checks known patterns only (not a guarantee against unrecognized secrets).
+- `MANIFEST.sha256` detects corruption, not tampering (no cryptographic signature); only restore trusted zips.
+
 ## [2.0.1] - 2026-12-25
 
 ### Removed

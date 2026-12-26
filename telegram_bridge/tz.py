@@ -103,6 +103,23 @@ def format_local_time(ts: float, tz: str | ZoneInfo, fmt: str = "%Y-%m-%d %H:%M"
     return local_now(tz, ts).strftime(fmt)
 
 
+def format_utc_offset(dt: datetime) -> str:
+    """Format a timezone-aware datetime's UTC offset as `UTC±HH:MM` (e.g. `UTC+03:30`)."""
+    offset = dt.utcoffset()
+    if offset is None:
+        return "UTC+00:00"
+    total_minutes = round(offset.total_seconds() / 60)
+    sign = "+" if total_minutes >= 0 else "-"
+    abs_min = abs(total_minutes)
+    hours, minutes = divmod(abs_min, 60)
+    return f"UTC{sign}{hours:02d}:{minutes:02d}"
+
+
+def format_tz_label(dt: datetime, tz_name: str) -> str:
+    """Format active IANA timezone together with UTC offset (e.g. `Asia/Tehran, UTC+03:30`)."""
+    return f"{tz_name}, {format_utc_offset(dt)}"
+
+
 def parse_hhmm(value: str) -> tuple[int, int] | None:
     """Parse HH:MM clock strings (00:00..23:59, or 24:00 as end-of-day boundary)."""
     if not isinstance(value, str):

@@ -1,0 +1,971 @@
+"""Zero-token `/backup` command handler, NL schedule parser, and `bkp:` callback router."""
+
+from __future__ import annotations
+
+import html
+import logging
+import re
+import time
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any
+
+from telegram_bridge.config import (
+    BACKUP_DAILY_TIME_CHOICES,
+    BACKUP_INTERVAL_CHOICES,
+    BACKUP_KEEP_N_CHOICES,
+    DEFAULT_BACKUP_TIMEZONE,
+    MAX_BACKUP_INTERVAL_HOURS,
+    MAX_BACKUP_KEEP_N,
+    MIN_BACKUP_INTERVAL_HOURS,
+    MIN_BACKUP_KEEP_N,
+)
+from telegram_bridge.domain.backup import (
+    BackupService,
+    ImportResult,
+    compute_next_due_ts,
+    format_backup_timestamps,
+    format_size_bytes,
+    list_stored_backups,
+)
+from telegram_bridge.domain.commands_registry import (
+    CommandContext,
+    CommandRegistry,
+    normalize_persian,
+)
+from telegram_bridge.logging_utils import get_logger, log_event
+from telegram_bridge.models import ButtonRows, InboxItem
+from telegram_bridge.presentation.i18n import bidi_ltr, format_digits, t
+from telegram_bridge.presentation.keyboards import build_keyboard
+
+_LOGGER = get_logger("telegram_bridge.backup.commands")
+
+_DIGIT_TRANS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
+_PAGE_SIZE = 5
+
+_WEEKDAY_TOKENS: tuple[tuple[str, int], ...] = (
+    # Longest Persian variants first so یکشنبه/دوشنبه/... never match شنبه.
+    ("یک‌شنبه", 6),
+    ("یکشنبه", 6),
+    ("یک شنبه", 6),
+    ("دو‌شنبه", 0),
+    ("دوشنبه", 0),
+    ("دو شنبه", 0),
+    ("سه‌شنبه", 1),
+    ("سه شنبه", 1),
+    ("سهشنبه", 1),
+    ("چهار‌شنبه", 2),
+    ("چهارشنبه", 2),
+    ("چهار شنبه", 2),
+    ("پنج‌شنبه", 3),
+    ("پنج شنبه", 3),
+    ("پنجشنبه", 3),
+    ("جمعه", 4),
+    ("شنبه", 5),
+    ("wednesday", 2),
+    ("thursday", 3),
+    ("saturday", 5),
+    ("tuesday", 1),
+    ("monday", 0),
+    ("friday", 4),
+    ("sunday", 6),
+    ("wed", 2),
+    ("thu", 3),
+    ("thur", 3),
+    ("sat", 5),
+    ("tue", 1),
+    ("mon", 0),
+    ("fri", 4),
+    ("sun", 6),
+)
+
+_BACKUP_WORD_RE = re.compile(r"(?:بکاپ|بک‌آپ|پشتیبان|backup)", re.I)
+_QUESTION_RE = re.compile(r"[؟?]|(?:چیست|چیه|چطور|چگونه|آیا|دیروز|پریروز|چرا)")
+_OFF_RE = re.compile(
+    r"(?:(?:بکاپ|بک‌آپ|پشتیبان)\s+(?:خودکار|اتوماتیک|زمان‌بندی(?:شده)?)\s+(?:رو|را)?\s*(?:خاموش|متوقف|لغو|غیرفعال)\s*کن)"
+    r"|(?:زمان‌بندی\s+(?:بکاپ|بک‌آپ)\s+(?:رو|را)?\s*(?:خاموش|متوقف|لغو|غیرفعال)\s*کن)"
+    r"|(?:turn\s+off|disable|stop)\s+(?:the\s+)?(?:auto(?:matic)?\s+)?backup(?:\s+schedule)?"
+    r"|(?:disable|stop)\s+backup\s+schedule",
+    re.I,
+)
+_INTERVAL_FA_RE = re.compile(r"هر\s*(\d{1,3})\s*(?:ساعت|ساعته)")
+_INTERVAL_EN_RE = re.compile(r"every\s*(\d{1,3})\s*(?:h|hr|hrs|hour|hours)\b", re.I)
+_DAILY_FA_RE = re.compile(
+    r"(?:هر\s*روز|روزانه)\s*(?:ساعت\s*)?(\d{1,2})(?::(\d{2}))?",
+)
+_DAILY_EN_RE = re.compile(
+    r"(?:every\s*day|everyday|daily)\s*(?:backup\s*)?(?:at\s*)?(\d{1,2})(?::(\d{2}))?",
+    re.I,
+)
+_DAILY_EN_ALT_RE = re.compile(
+    r"daily\s+backup\s+(?:at\s*)?(\d{1,2})(?::(\d{2}))?",
+    re.I,
+)
+_WEEKLY_FA_RE = re.compile(
+    r"(?:هر|هفتگی)\s+(?:روز\s+)?([^\s\d]+(?:\s+شنبه)?)\s+(?:ساعت\s*)?(\d{1,2})(?::(\d{2}))?",
+)
+_WEEKLY_EN_RE = re.compile(
+    r"(?:every|weekly\s+backup\s+on|weekly\s+on)\s+([a-z]+)\s+(?:backup\s+)?(?:at\s*)?"
+    r"(\d{1,2})(?::(\d{2}))?",
+    re.I,
+)
+_WEEKLY_SHORT_DAYS: tuple[str, ...] = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+
+
+@dataclass(frozen=True, slots=True)
+class ParsedBackupSchedule:
+    """Normalized settings patch parsed from natural-language schedule text."""
+
+    patch: dict[str, Any]
+    kind: str  # "off" | "interval" | "daily" | "weekly"
+
+
+def _norm_nl(text: str) -> str:
+    return normalize_persian(text).translate(_DIGIT_TRANS).strip()
+
+
+def _match_weekday(token: str) -> int | None:
+    clean = _norm_nl(token).replace("\u200c", "").strip(" ,:؛،.")
+    for name, wd in _WEEKDAY_TOKENS:
+        if clean == name.replace("\u200c", ""):
+            return wd
+    return None
+
+
+def _valid_clock(hour_s: str, min_s: str | None) -> str | None:
+    if not hour_s.isdigit():
+        return None
+    hour = int(hour_s)
+    minute = int(min_s) if (min_s and min_s.isdigit()) else 0
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        return None
+    return f"{hour:02d}:{minute:02d}"
+
+
+def parse_backup_schedule_intent(text: str) -> ParsedBackupSchedule | None:
+    """Parse concise Persian or English backup-schedule requests with high precision."""
+    if not text or len(text) > 160:
+        return None
+    norm = _norm_nl(text)
+    if not _BACKUP_WORD_RE.search(norm):
+        return None
+    if _QUESTION_RE.search(norm):
+        return None
+
+    if _OFF_RE.search(norm):
+        return ParsedBackupSchedule(patch={"schedule_mode": "off"}, kind="off")
+
+    for rx in (_INTERVAL_FA_RE, _INTERVAL_EN_RE):
+        match = rx.search(norm)
+        if match:
+            hrs = int(match.group(1))
+            if MIN_BACKUP_INTERVAL_HOURS <= hrs <= MAX_BACKUP_INTERVAL_HOURS:
+                return ParsedBackupSchedule(
+                    patch={"schedule_mode": "interval", "interval_hours": hrs},
+                    kind="interval",
+                )
+            return None
+
+    for rx in (_WEEKLY_FA_RE, _WEEKLY_EN_RE):
+        match = rx.search(norm)
+        if match:
+            wd = _match_weekday(match.group(1))
+            clock = _valid_clock(match.group(2), match.group(3))
+            if wd is not None and clock is not None:
+                return ParsedBackupSchedule(
+                    patch={
+                        "schedule_mode": "weekly",
+                        "weekly_day": wd,
+                        "weekly_time": clock,
+                    },
+                    kind="weekly",
+                )
+
+    for rx in (_DAILY_FA_RE, _DAILY_EN_ALT_RE, _DAILY_EN_RE):
+        match = rx.search(norm)
+        if match:
+            clock = _valid_clock(match.group(1), match.group(2))
+            if clock is not None:
+                return ParsedBackupSchedule(
+                    patch={"schedule_mode": "daily", "daily_time": clock},
+                    kind="daily",
+                )
+
+    return None
+
+
+def format_schedule_summary(backup_cfg: Mapping[str, Any], lang: str) -> str:
+    """Format the active backup schedule mode into a concise localized string."""
+    mode = str(backup_cfg.get("schedule_mode") or "off")
+    if mode == "interval":
+        hrs = int(backup_cfg.get("interval_hours") or 24)
+        return t("backup.mode.interval", lang, hours=format_digits(hrs, lang))
+    if mode == "daily":
+        clock = bidi_ltr(str(backup_cfg.get("daily_time") or "03:00"))
+        return t("backup.mode.daily", lang, time=clock)
+    if mode == "weekly":
+        wd = int(backup_cfg.get("weekly_day") or 4) % 7
+        clock = bidi_ltr(str(backup_cfg.get("weekly_time") or "03:00"))
+        return t("backup.mode.weekly", lang, day=t(f"backup.weekday.{wd}", lang), time=clock)
+    return t("backup.mode.off", lang)
+
+
+def render_schedule_panel(
+    service: BackupService,
+    lang: str,
+    *,
+    now_ts: float | None = None,
+) -> tuple[str, ButtonRows]:
+    """Render `/backup schedule` status summary and inline controls (max 2 buttons/row)."""
+    bcfg = service.get_config()
+    tz_name = str(bcfg["timezone"] or DEFAULT_BACKUP_TIMEZONE)
+    current_ts = time.time() if now_ts is None else float(now_ts)
+    last_ok = float(bcfg.get("last_success_ts") or 0.0)
+    if last_ok > 0:
+        last_info = format_backup_timestamps(last_ok, tz_name)
+        last_str = f"{last_info.human_with_tz(lang)} ({bidi_ltr(last_info.gregorian_iso)})"
+    else:
+        last_str = t("backup.schedule.next_none", lang)
+
+    due_ts = compute_next_due_ts(bcfg, now_ts=current_ts)
+    if due_ts is not None:
+        nxt_info = format_backup_timestamps(due_ts, tz_name)
+        next_str = f"{nxt_info.human_with_tz(lang)} ({bidi_ltr(nxt_info.gregorian_iso)})"
+    else:
+        next_str = t("backup.schedule.next_none", lang)
+
+    now_info = format_backup_timestamps(current_ts, tz_name)
+    tier = str(bcfg["tier"])
+    keep_n = int(bcfg["keep_n"])
+    send_zip = bool(bcfg["send_zip"])
+    mode_lbl = format_schedule_summary(bcfg, lang)
+    body = t(
+        "backup.schedule.title",
+        lang,
+        mode=mode_lbl,
+        tier=t(f"backup.tier.{tier}", lang),
+        keep_n=format_digits(keep_n, lang),
+        send_zip=t("backup.send_state.on" if send_zip else "backup.send_state.off", lang),
+        tz=bidi_ltr(html.escape(now_info.tz_label)),
+        last_run=last_str,
+        next_run=next_str,
+    )
+    active_int = int(bcfg["interval_hours"]) if bcfg["schedule_mode"] == "interval" else -1
+
+    def _int_btn(hrs: int) -> dict[str, str]:
+        mark = "✓ " if active_int == hrs else ""
+        return {
+            "text": f"{mark}{t('backup.schedule.btn.every', lang, hours=format_digits(hrs, lang))}",
+            "data": f"bkp:sch:int:{hrs}",
+        }
+
+    buttons: ButtonRows = [
+        [_int_btn(BACKUP_INTERVAL_CHOICES[0]), _int_btn(BACKUP_INTERVAL_CHOICES[1])],  # type: ignore[list-item]
+        [_int_btn(BACKUP_INTERVAL_CHOICES[2]), _int_btn(BACKUP_INTERVAL_CHOICES[3])],  # type: ignore[list-item]
+        [
+            {"text": t("backup.schedule.btn.custom", lang), "data": "bkp:sch:custom"},
+            {"text": t("backup.schedule.btn.daily", lang), "data": "bkp:sch:daily_pick"},
+        ],
+        [
+            {"text": t("backup.schedule.btn.weekly", lang), "data": "bkp:sch:wk_day"},
+            {
+                "text": t("backup.schedule.btn.keep", lang, n=format_digits(keep_n, lang)),
+                "data": "bkp:sch:keep_pick",
+            },
+        ],
+        [
+            {
+                "text": t(
+                    "backup.schedule.btn.send",
+                    lang,
+                    state=t("backup.send_state.on" if send_zip else "backup.send_state.off", lang),
+                ),
+                "data": "bkp:sch:send",
+            },
+            {
+                "text": t("backup.schedule.btn.tier", lang, tier=t(f"backup.tier.{tier}", lang)),
+                "data": "bkp:sch:tier",
+            },
+        ],
+        [
+            {"text": t("backup.schedule.btn.off", lang), "data": "bkp:sch:off"},
+            {"text": t("backup.schedule.btn.now", lang), "data": "bkp:run:vital"},
+        ],
+        [
+            {"text": t("backup.schedule.btn.list", lang), "data": "bkp:list:0"},
+            {"text": t("backup.schedule.btn.back", lang), "data": "panel:main"},
+        ],
+    ]
+    return body, buttons
+
+
+def render_backup_list(
+    service: BackupService,
+    lang: str,
+    *,
+    page: int = 0,
+) -> tuple[str, ButtonRows]:
+    """Render paginated `/backup list` with re-send and delete buttons."""
+    items = list_stored_backups(service.muse_home)
+    if not items:
+        return (
+            t("backup.list.empty", lang),
+            [
+                [
+                    {"text": t("backup.schedule.btn.now", lang), "data": "bkp:run:vital"},
+                    {"text": t("backup.schedule.btn.back", lang), "data": "bkp:sch:view"},
+                ]
+            ],
+        )
+    total_pages = max(1, (len(items) + _PAGE_SIZE - 1) // _PAGE_SIZE)
+    cur_page = max(0, min(page, total_pages - 1))
+    start = cur_page * _PAGE_SIZE
+    slice_items = items[start : start + _PAGE_SIZE]
+    tz_name = str(service.get_config()["timezone"] or DEFAULT_BACKUP_TIMEZONE)
+
+    lines: list[str] = []
+    rows: ButtonRows = []
+    for idx, info in enumerate(slice_items, start=start + 1):
+        ts_info = format_backup_timestamps(info.mtime_ts, tz_name)
+        idx_s = format_digits(idx, lang)
+        tier_lbl = t(f"backup.tier.{info.tier}", lang)
+        size_lbl = bidi_ltr(format_size_bytes(info.size_bytes))
+        lines.append(
+            f"{idx_s}. {ts_info.human_with_tz(lang)} ({bidi_ltr(ts_info.gregorian_iso)}) — "
+            f"{tier_lbl} · {size_lbl}"
+        )
+        rows.append(
+            [
+                {
+                    "text": f"{t('backup.list.btn.send', lang)} #{idx_s}",
+                    "data": f"bkp:send:{info.id}",
+                },
+                {
+                    "text": f"{t('backup.list.btn.delete', lang)} #{idx_s}",
+                    "data": f"bkp:del_ask:{info.id}",
+                },
+            ]
+        )
+
+    nav_row: list[dict[str, str]] = []
+    if cur_page > 0:
+        nav_row.append(
+            {"text": t("backup.list.btn.prev", lang), "data": f"bkp:list:{cur_page - 1}"}
+        )
+    if cur_page + 1 < total_pages:
+        nav_row.append(
+            {"text": t("backup.list.btn.next", lang), "data": f"bkp:list:{cur_page + 1}"}
+        )
+    if nav_row:
+        rows.append(nav_row)  # type: ignore[arg-type]
+    rows.append([{"text": t("backup.schedule.btn.back", lang), "data": "bkp:sch:view"}])
+
+    page_lbl = bidi_ltr(f"{cur_page + 1}/{total_pages}")
+    body = t("backup.list.title", lang, page=page_lbl, lines="\n".join(lines))
+    return body, rows
+
+
+class BackupCommands:
+    """Handles `/backup`, NL schedule confirmation, custom hours input, and `bkp:` callbacks."""
+
+    def __init__(self, ctx: CommandContext) -> None:
+        self.ctx = ctx
+
+    @property
+    def service(self) -> BackupService:
+        assert self.ctx.backup is not None
+        return self.ctx.backup
+
+    def register(self, registry: CommandRegistry) -> None:
+        registry.register(("/backup",), group="files_history", handler=self._cmd_backup)
+
+    def _edit_or_send(
+        self,
+        chat_id: int | str,
+        msg_id: Any,
+        text: str,
+        buttons: ButtonRows | None = None,
+    ) -> None:
+        if isinstance(msg_id, int) and not isinstance(msg_id, bool):
+            markup = build_keyboard(
+                buttons if buttons is not None else [], limits=self.ctx.config.limits
+            )
+            res = self.ctx.transport.call(
+                "editMessageText",
+                {
+                    "chat_id": chat_id,
+                    "message_id": msg_id,
+                    "text": text,
+                    "parse_mode": "HTML",
+                    "reply_markup": markup,
+                },
+                no_log=True,
+            )
+            if res.get("ok"):
+                return
+        self.ctx.send_local(chat_id, text, buttons=buttons)
+
+    def _apply_schedule_patch(self, patch: Mapping[str, Any]) -> dict[str, Any]:
+        eff = dict(patch)
+        now_ts = time.time()
+        if "schedule_mode" in eff:
+            eff["schedule_armed_ts"] = now_ts
+            eff["last_abort_ts"] = 0.0
+            eff["last_abort_due_ts"] = 0.0
+        updated = self.ctx.store.update_backup_settings(eff)
+        log_event(
+            _LOGGER,
+            logging.INFO,
+            "backup_schedule_updated",
+            mode=str(updated.get("schedule_mode")),
+            keep_n=int(updated.get("keep_n") or 0),
+        )
+        return updated
+
+    def _cmd_backup(
+        self, _msg: Mapping[str, Any], chat_id: int | str, args: str, lang: str
+    ) -> list[InboxItem]:
+        svc = self.service
+        stripped = args.strip()
+        if not stripped or stripped.lower() == "vital":
+            svc.run_backup(chat_id, tier="vital", scheduled=False, lang=lang)
+            return []
+        parts = stripped.split()
+        sub = parts[0].lower()
+        if sub == "full" and len(parts) == 1:
+            svc.run_backup(chat_id, tier="full", scheduled=False, lang=lang)
+            return []
+        if sub == "list":
+            body, buttons = render_backup_list(svc, lang, page=0)
+            self.ctx.send_local(chat_id, body, buttons=buttons)
+            return []
+        if sub == "schedule":
+            if len(parts) > 1 and not self._apply_schedule_cli_args(parts[1:]):
+                self.ctx.send_local(chat_id, t("backup.usage", lang))
+                return []
+            body, buttons = render_schedule_panel(svc, lang)
+            self.ctx.send_local(chat_id, body, buttons=buttons)
+            return []
+        self.ctx.send_local(chat_id, t("backup.usage", lang))
+        return []
+
+    def _apply_schedule_cli_args(self, tokens: list[str]) -> bool:
+        action = tokens[0].lower()
+        if action == "off" and len(tokens) == 1:
+            self._apply_schedule_patch({"schedule_mode": "off"})
+            return True
+        if action == "every" and len(tokens) == 2:
+            raw_h = tokens[1].translate(_DIGIT_TRANS).rstrip("hH")
+            if raw_h.isdigit():
+                hrs = int(raw_h)
+                if MIN_BACKUP_INTERVAL_HOURS <= hrs <= MAX_BACKUP_INTERVAL_HOURS:
+                    self._apply_schedule_patch({"schedule_mode": "interval", "interval_hours": hrs})
+                    return True
+            return False
+        if action == "daily" and len(tokens) == 2:
+            norm = tokens[1].translate(_DIGIT_TRANS)
+            segs = norm.split(":", 1)
+            clock = _valid_clock(segs[0], segs[1] if len(segs) == 2 else "00")
+            if clock is not None:
+                self._apply_schedule_patch({"schedule_mode": "daily", "daily_time": clock})
+                return True
+            return False
+        if action == "weekly" and len(tokens) == 3:
+            wd = _match_weekday(tokens[1])
+            norm = tokens[2].translate(_DIGIT_TRANS)
+            segs = norm.split(":", 1)
+            clock = _valid_clock(segs[0], segs[1] if len(segs) == 2 else "00")
+            if wd is not None and clock is not None:
+                self._apply_schedule_patch(
+                    {"schedule_mode": "weekly", "weekly_day": wd, "weekly_time": clock}
+                )
+                return True
+            return False
+        if action == "keep" and len(tokens) == 2:
+            raw_n = tokens[1].translate(_DIGIT_TRANS)
+            if raw_n.isdigit():
+                kn = int(raw_n)
+                if MIN_BACKUP_KEEP_N <= kn <= MAX_BACKUP_KEEP_N:
+                    self._apply_schedule_patch({"keep_n": kn})
+                    return True
+            return False
+        if action == "send" and len(tokens) == 2 and tokens[1].lower() in ("on", "off"):
+            self._apply_schedule_patch({"send_zip": tokens[1].lower() == "on"})
+            return True
+        if action == "tier" and len(tokens) == 2 and tokens[1].lower() in ("vital", "full"):
+            self._apply_schedule_patch({"tier": tokens[1].lower()})
+            return True
+        return False
+
+    def propose_nl_schedule(
+        self,
+        chat_id: int | str,
+        parsed: ParsedBackupSchedule,
+        lang: str,
+        *,
+        reply_to: int | str | None = None,
+    ) -> None:
+        """Ask explicit inline confirmation before applying a natural-language schedule request."""
+        merged = {**self.service.get_config(), **parsed.patch}
+        summary = format_schedule_summary(merged, lang)
+        tok = self.service.stage_pending_schedule(chat_id, parsed.patch, summary)
+        btns: ButtonRows = [
+            [
+                {"text": t("backup.schedule.nl_btn.confirm", lang), "data": f"bkp:nl_ok:{tok}"},
+                {"text": t("backup.schedule.nl_btn.cancel", lang), "data": f"bkp:nl_no:{tok}"},
+            ]
+        ]
+        self.ctx.send_local(
+            chat_id,
+            t("backup.schedule.nl_confirm", lang, summary=summary),
+            buttons=btns,
+            reply_to=reply_to,
+        )
+
+    def apply_custom_hours_input(self, chat_id: int | str, raw_text: str, lang: str) -> None:
+        """Parse custom N-hour interval typed by the owner after tapping Custom Hours."""
+        cleaned = raw_text.strip().translate(_DIGIT_TRANS)
+        match = re.match(r"^(\d{1,3})\s*(?:h|hr|hrs|hour|hours|ساعت)?$", cleaned, re.I)
+        if not match:
+            self.ctx.send_local(
+                chat_id,
+                t(
+                    "backup.schedule.custom_invalid",
+                    lang,
+                    min_h=format_digits(MIN_BACKUP_INTERVAL_HOURS, lang),
+                    max_h=format_digits(MAX_BACKUP_INTERVAL_HOURS, lang),
+                ),
+            )
+            return
+        hrs = int(match.group(1))
+        if not (MIN_BACKUP_INTERVAL_HOURS <= hrs <= MAX_BACKUP_INTERVAL_HOURS):
+            self.ctx.send_local(
+                chat_id,
+                t(
+                    "backup.schedule.custom_invalid",
+                    lang,
+                    min_h=format_digits(MIN_BACKUP_INTERVAL_HOURS, lang),
+                    max_h=format_digits(MAX_BACKUP_INTERVAL_HOURS, lang),
+                ),
+            )
+            return
+        updated = self._apply_schedule_patch({"schedule_mode": "interval", "interval_hours": hrs})
+        self.ctx.send_local(
+            chat_id,
+            t("backup.schedule.updated", lang, summary=format_schedule_summary(updated, lang)),
+        )
+        body, buttons = render_schedule_panel(self.service, lang)
+        self.ctx.send_local(chat_id, body, buttons=buttons)
+
+    def _render_restore_outcome(
+        self, chat_id: int | str, msg_id: Any, res: ImportResult, lang: str
+    ) -> None:
+        if res.ok:
+            skipped_note = (
+                t(
+                    "backup.restore.skipped_code_note",
+                    lang,
+                    count=format_digits(len(res.skipped_code_files), lang),
+                )
+                if res.skipped_code_files
+                else ""
+            )
+            bdir = bidi_ltr(html.escape(str(res.pre_import_dir or "—")))
+            self._edit_or_send(
+                chat_id,
+                msg_id,
+                t(
+                    "backup.restore.done",
+                    lang,
+                    written=format_digits(len(res.written_files), lang),
+                    skipped_note=skipped_note,
+                    backup_dir=bdir,
+                ),
+                [],
+            )
+            return
+        if res.rolled_back:
+            self._edit_or_send(
+                chat_id,
+                msg_id,
+                t(
+                    "backup.restore.rolled_back",
+                    lang,
+                    reason=bidi_ltr(html.escape(res.error[:120])),
+                    backup_dir=bidi_ltr(html.escape(str(res.pre_import_dir or "—"))),
+                ),
+                [],
+            )
+            return
+        details = "\n".join(
+            f"• <code>{bidi_ltr(html.escape(p[:100]))}</code>" for p in res.problems[:8]
+        )
+        self._edit_or_send(
+            chat_id,
+            msg_id,
+            t(
+                "backup.restore.failed",
+                lang,
+                reason=bidi_ltr(html.escape(res.error[:120])),
+                details=details,
+            ),
+            [],
+        )
+
+    def handle_callback(
+        self, chat_id: int | str, msg_id: Any, data: str, lang: str
+    ) -> list[InboxItem]:
+        """Handle all `bkp:` inline button callbacks safely (never raises)."""
+        svc = self.service
+        tail = data[4:] if data.startswith("bkp:") else ""
+        if not tail:
+            self.ctx.send_local(chat_id, t("callback.stale", lang))
+            return []
+
+        if tail == "run:vital":
+            svc.run_backup(chat_id, tier="vital", scheduled=False, lang=lang)
+            return []
+        if tail == "run:full":
+            svc.run_backup(chat_id, tier="full", scheduled=False, lang=lang)
+            return []
+        if tail.startswith("split:"):
+            svc.send_split_backup(chat_id, tail[6:], lang)
+            return []
+
+        if tail == "sch:view":
+            body, buttons = render_schedule_panel(svc, lang)
+            self._edit_or_send(chat_id, msg_id, body, buttons)
+            return []
+        if tail == "sch:off":
+            self._apply_schedule_patch({"schedule_mode": "off"})
+            body, buttons = render_schedule_panel(svc, lang)
+            self._edit_or_send(chat_id, msg_id, body, buttons)
+            return []
+        if tail == "sch:send":
+            cur = svc.get_config()
+            self._apply_schedule_patch({"send_zip": not bool(cur["send_zip"])})
+            body, buttons = render_schedule_panel(svc, lang)
+            self._edit_or_send(chat_id, msg_id, body, buttons)
+            return []
+        if tail == "sch:tier":
+            cur = svc.get_config()
+            nxt = "full" if str(cur["tier"]) == "vital" else "vital"
+            self._apply_schedule_patch({"tier": nxt})
+            body, buttons = render_schedule_panel(svc, lang)
+            self._edit_or_send(chat_id, msg_id, body, buttons)
+            return []
+        if tail.startswith("sch:int:"):
+            raw_h = tail[8:]
+            if raw_h.isdigit() and int(raw_h) in BACKUP_INTERVAL_CHOICES:
+                self._apply_schedule_patch(
+                    {"schedule_mode": "interval", "interval_hours": int(raw_h)}
+                )
+                body, buttons = render_schedule_panel(svc, lang)
+                self._edit_or_send(chat_id, msg_id, body, buttons)
+                return []
+            self.ctx.send_local(chat_id, t("callback.stale", lang))
+            return []
+        if tail == "sch:custom":
+            res = self.ctx.send_local(
+                chat_id,
+                t(
+                    "backup.schedule.custom_prompt",
+                    lang,
+                    min_h=format_digits(MIN_BACKUP_INTERVAL_HOURS, lang),
+                    max_h=format_digits(MAX_BACKUP_INTERVAL_HOURS, lang),
+                ),
+                buttons=[[{"text": t("mode.btn.cancel", lang), "data": "mode:cancel"}]],
+            )
+            result = res.get("result")
+            prompt_id = result.get("message_id") if isinstance(result, Mapping) else None
+            self.ctx.store.update_dict(
+                self.ctx.store.paths.modes,
+                lambda cur: {
+                    **cur,
+                    str(chat_id): {
+                        "mode": "backup_custom_hours",
+                        "prompt_id": prompt_id,
+                        "ts": time.time(),
+                    },
+                },
+            )
+            return []
+        if tail == "sch:daily_pick":
+            tz_name = str(svc.get_config()["timezone"] or DEFAULT_BACKUP_TIMEZONE)
+            tz_label = format_backup_timestamps(time.time(), tz_name).tz_label
+            rows: ButtonRows = []
+            pair: list[dict[str, str]] = []
+            for hhmm in BACKUP_DAILY_TIME_CHOICES:
+                pair.append({"text": hhmm, "data": f"bkp:sch:daily:{hhmm.replace(':', '')}"})
+                if len(pair) == 2:
+                    rows.append(pair)  # type: ignore[arg-type]
+                    pair = []
+            if pair:
+                rows.append(pair)  # type: ignore[arg-type]
+            rows.append([{"text": t("backup.schedule.btn.back", lang), "data": "bkp:sch:view"}])
+            self._edit_or_send(
+                chat_id,
+                msg_id,
+                t("backup.schedule.pick_daily", lang, tz=bidi_ltr(html.escape(tz_label))),
+                rows,
+            )
+            return []
+        if tail.startswith("sch:daily:"):
+            digits = tail[10:]
+            if len(digits) == 4 and digits.isdigit():
+                clock = _valid_clock(digits[:2], digits[2:])
+                if clock is not None:
+                    self._apply_schedule_patch({"schedule_mode": "daily", "daily_time": clock})
+                    body, buttons = render_schedule_panel(svc, lang)
+                    self._edit_or_send(chat_id, msg_id, body, buttons)
+                    return []
+            self.ctx.send_local(chat_id, t("callback.stale", lang))
+            return []
+        if tail == "sch:wk_day":
+            # Persian week order: Sat(5), Sun(6), Mon(0), Tue(1), Wed(2), Thu(3), Fri(4)
+            order = (5, 6, 0, 1, 2, 3, 4)
+            rows = []
+            pair = []
+            for wd in order:
+                pair.append({"text": t(f"backup.weekday.{wd}", lang), "data": f"bkp:sch:wk_d:{wd}"})
+                if len(pair) == 2:
+                    rows.append(pair)  # type: ignore[arg-type]
+                    pair = []
+            if pair:
+                rows.append(pair)  # type: ignore[arg-type]
+            rows.append([{"text": t("backup.schedule.btn.back", lang), "data": "bkp:sch:view"}])
+            self._edit_or_send(chat_id, msg_id, t("backup.schedule.pick_weekly_day", lang), rows)
+            return []
+        if tail.startswith("sch:wk_d:"):
+            raw_d = tail[9:]
+            if raw_d.isdigit() and 0 <= int(raw_d) <= 6:
+                wd = int(raw_d)
+                tz_name = str(svc.get_config()["timezone"] or DEFAULT_BACKUP_TIMEZONE)
+                tz_label = format_backup_timestamps(time.time(), tz_name).tz_label
+                rows = []
+                pair = []
+                for hhmm in BACKUP_DAILY_TIME_CHOICES:
+                    pair.append(
+                        {"text": hhmm, "data": f"bkp:sch:wk_t:{wd}:{hhmm.replace(':', '')}"}
+                    )
+                    if len(pair) == 2:
+                        rows.append(pair)  # type: ignore[arg-type]
+                        pair = []
+                if pair:
+                    rows.append(pair)  # type: ignore[arg-type]
+                rows.append(
+                    [{"text": t("backup.schedule.btn.back", lang), "data": "bkp:sch:wk_day"}]
+                )
+                self._edit_or_send(
+                    chat_id,
+                    msg_id,
+                    t(
+                        "backup.schedule.pick_weekly_time",
+                        lang,
+                        day=t(f"backup.weekday.{wd}", lang),
+                        tz=bidi_ltr(html.escape(tz_label)),
+                    ),
+                    rows,
+                )
+                return []
+            self.ctx.send_local(chat_id, t("callback.stale", lang))
+            return []
+        if tail.startswith("sch:wk_t:"):
+            segs = tail[9:].split(":", 1)
+            if (
+                len(segs) == 2
+                and segs[0].isdigit()
+                and 0 <= int(segs[0]) <= 6
+                and len(segs[1]) == 4
+                and segs[1].isdigit()
+            ):
+                clock = _valid_clock(segs[1][:2], segs[1][2:])
+                if clock is not None:
+                    self._apply_schedule_patch(
+                        {
+                            "schedule_mode": "weekly",
+                            "weekly_day": int(segs[0]),
+                            "weekly_time": clock,
+                        }
+                    )
+                    body, buttons = render_schedule_panel(svc, lang)
+                    self._edit_or_send(chat_id, msg_id, body, buttons)
+                    return []
+            self.ctx.send_local(chat_id, t("callback.stale", lang))
+            return []
+        if tail == "sch:keep_pick":
+            rows = []
+            pair = []
+            for kn in BACKUP_KEEP_N_CHOICES:
+                pair.append(
+                    {
+                        "text": t("backup.schedule.keep_opt", lang, n=format_digits(kn, lang)),
+                        "data": f"bkp:sch:keep:{kn}",
+                    }
+                )
+                if len(pair) == 2:
+                    rows.append(pair)  # type: ignore[arg-type]
+                    pair = []
+            if pair:
+                rows.append(pair)  # type: ignore[arg-type]
+            rows.append([{"text": t("backup.schedule.btn.back", lang), "data": "bkp:sch:view"}])
+            self._edit_or_send(chat_id, msg_id, t("backup.schedule.pick_keep", lang), rows)
+            return []
+        if tail.startswith("sch:keep:"):
+            raw_k = tail[9:]
+            if raw_k.isdigit() and int(raw_k) in BACKUP_KEEP_N_CHOICES:
+                self._apply_schedule_patch({"keep_n": int(raw_k)})
+                body, buttons = render_schedule_panel(svc, lang)
+                self._edit_or_send(chat_id, msg_id, body, buttons)
+                return []
+            self.ctx.send_local(chat_id, t("callback.stale", lang))
+            return []
+
+        if tail.startswith("nl_ok:"):
+            rec = svc.pop_pending_schedule(tail[6:], chat_id)
+            if rec is None:
+                self._edit_or_send(chat_id, msg_id, t("callback.stale", lang), [])
+                return []
+            patch = rec.get("patch")
+            if isinstance(patch, Mapping):
+                updated = self._apply_schedule_patch(patch)
+                self._edit_or_send(
+                    chat_id,
+                    msg_id,
+                    t(
+                        "backup.schedule.updated",
+                        lang,
+                        summary=format_schedule_summary(updated, lang),
+                    ),
+                    [[{"text": t("panel.btn.backup", lang), "data": "bkp:sch:view"}]],
+                )
+                return []
+            self._edit_or_send(chat_id, msg_id, t("callback.stale", lang), [])
+            return []
+        if tail.startswith("nl_no:"):
+            svc.pop_pending_schedule(tail[6:], chat_id)
+            self._edit_or_send(chat_id, msg_id, t("backup.schedule.nl_cancelled", lang), [])
+            return []
+
+        if tail.startswith("list:"):
+            raw_p = tail[5:]
+            page = int(raw_p) if raw_p.isdigit() else 0
+            body, buttons = render_backup_list(svc, lang, page=page)
+            self._edit_or_send(chat_id, msg_id, body, buttons)
+            return []
+        if tail.startswith("send:"):
+            svc.send_stored_backup(chat_id, tail[5:], lang)
+            return []
+        if tail.startswith("del_ask:"):
+            bid = tail[8:]
+            info = next((b for b in list_stored_backups(svc.muse_home) if b.id == bid), None)
+            if info is None:
+                self._edit_or_send(chat_id, msg_id, t("backup.list.missing", lang), [])
+                return []
+            self._edit_or_send(
+                chat_id,
+                msg_id,
+                t("backup.list.del_confirm", lang, name=bidi_ltr(html.escape(info.name))),
+                [
+                    [
+                        {"text": t("backup.list.del_yes", lang), "data": f"bkp:del_ok:{bid}"},
+                        {"text": t("backup.list.del_no", lang), "data": "bkp:list:0"},
+                    ]
+                ],
+            )
+            return []
+        if tail.startswith("del_ok:"):
+            deleted = svc.delete_stored_backup(tail[7:])
+            if deleted is None:
+                self._edit_or_send(chat_id, msg_id, t("backup.list.missing", lang), [])
+                return []
+            self.ctx.send_local(
+                chat_id,
+                t("backup.list.deleted", lang, name=bidi_ltr(html.escape(deleted.name))),
+            )
+            body, buttons = render_backup_list(svc, lang, page=0)
+            self._edit_or_send(chat_id, msg_id, body, buttons)
+            return []
+
+        # Restore two-step confirmation callbacks.
+        if tail.startswith("rst_no:"):
+            popped = svc.pop_pending_restore(tail[7:], chat_id)
+            if popped is not None:
+                zp = popped.get("zip_path")
+                if zp:
+                    from pathlib import Path
+
+                    p = Path(str(zp))
+                    if p.exists() and not p.is_symlink():
+                        p.unlink(missing_ok=True)
+            self._edit_or_send(chat_id, msg_id, t("backup.restore.cancelled", lang), [])
+            return []
+        if tail.startswith("rst_ok:"):
+            tok = tail[7:]
+            pending = svc.get_pending_restore(tok, chat_id)
+            if pending is None or pending.get("step") != "confirm_initial":
+                self._edit_or_send(chat_id, msg_id, t("callback.stale", lang), [])
+                return []
+            code_files = [str(f) for f in (pending.get("code_files") or []) if f]
+            if code_files:
+                advanced = svc.advance_restore_to_code_confirm(tok, chat_id)
+                if advanced is None:
+                    self._edit_or_send(chat_id, msg_id, t("callback.stale", lang), [])
+                    return []
+                file_lines = "\n".join(
+                    f"• <code>{bidi_ltr(html.escape(cf))}</code>" for cf in code_files[:20]
+                )
+                if len(code_files) > 20:
+                    file_lines += f"\n• +{len(code_files) - 20}"
+                self._edit_or_send(
+                    chat_id,
+                    msg_id,
+                    t("backup.restore.code_prompt", lang, files=file_lines),
+                    [
+                        [
+                            {
+                                "text": t("backup.restore.btn.include_code", lang),
+                                "data": f"bkp:rst_code_yes:{tok}",
+                            },
+                            {
+                                "text": t("backup.restore.btn.skip_code", lang),
+                                "data": f"bkp:rst_code_no:{tok}",
+                            },
+                        ],
+                        [
+                            {
+                                "text": t("backup.restore.btn.cancel", lang),
+                                "data": f"bkp:rst_no:{tok}",
+                            }
+                        ],
+                    ],
+                )
+                return []
+            popped = svc.pop_pending_restore(tok, chat_id, expected_step="confirm_initial")
+            if popped is None:
+                self._edit_or_send(chat_id, msg_id, t("callback.stale", lang), [])
+                return []
+            imp_res = svc.run_staged_import(popped, include_code=False)
+            self._render_restore_outcome(chat_id, msg_id, imp_res, lang)
+            return []
+        if tail.startswith("rst_code_yes:"):
+            tok = tail[13:]
+            popped = svc.pop_pending_restore(tok, chat_id, expected_step="confirm_code")
+            if popped is None:
+                self._edit_or_send(chat_id, msg_id, t("callback.stale", lang), [])
+                return []
+            imp_res = svc.run_staged_import(popped, include_code=True)
+            self._render_restore_outcome(chat_id, msg_id, imp_res, lang)
+            return []
+        if tail.startswith("rst_code_no:"):
+            tok = tail[12:]
+            popped = svc.pop_pending_restore(tok, chat_id, expected_step="confirm_code")
+            if popped is None:
+                self._edit_or_send(chat_id, msg_id, t("callback.stale", lang), [])
+                return []
+            imp_res = svc.run_staged_import(popped, include_code=False)
+            self._render_restore_outcome(chat_id, msg_id, imp_res, lang)
+            return []
+
+        self.ctx.send_local(chat_id, t("callback.stale", lang))
+        return []
