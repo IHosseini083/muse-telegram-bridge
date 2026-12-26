@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import fnmatch
+import io
+import math
 import os
+import posixpath
 import re
+import tokenize
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -23,19 +27,306 @@ from telegram_bridge.logging_utils import (
 )
 
 __all__ = [
+    "CODE_FILE_EXTENSIONS",
     "NAMED_SECRET_PATTERNS",
     "OUTBOUND_CONTENT_METHODS",
     "SECRET_RE",
     "OwnerFirewall",
     "SecretGuard",
+    "is_code_file",
     "sanitize_code_lang",
     "sanitize_temp_filename",
     "validate_cli_path",
     "validate_https_url",
 ]
 
+CODE_FILE_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        ".py",
+        ".pyw",
+        ".sh",
+        ".bash",
+        ".zsh",
+        ".fish",
+        ".js",
+        ".mjs",
+        ".cjs",
+        ".ts",
+        ".mts",
+        ".cts",
+        ".rb",
+        ".pl",
+        ".php",
+        ".ps1",
+        ".bat",
+        ".cmd",
+        ".lua",
+        ".awk",
+        ".sed",
+    }
+)
+_NON_CODE_SHEBANG_EXTS: frozenset[str] = frozenset({".md", ".txt", ".yaml", ".yml", ".json"})
+
 _LANG_SAFE_RE = re.compile(r"[^a-zA-Z0-9_+-]")
 _ASCII_RUN_RE = re.compile(rb"[\x20-\x7e]{6,}")
+
+_REGEX_ESCAPE_RE = re.compile(r"\\[dDwWsSbBAZ]")
+_REGEX_GROUP_RE = re.compile(r"\(\?(?:[:imsx]|=|!|<=|<!|P<)")
+_REGEX_CLASS_RE = re.compile(r"\[(?:\^|[A-Za-z0-9]-[A-Za-z0-9]|\\[dwsDWS])[^\]]*\]")
+_REGEX_QUANT_RE = re.compile(r"\{\d+(?:,\d*)?\}|\\[dwsDWS][*+?]")
+_PEM_HEADER_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
+_PEM_END_RE = re.compile(r"-----END [A-Z0-9 ]*PRIVATE KEY-----")
+
+# High-confidence concrete credentials that MUST NEVER be masked inside a code literal.
+_CONCRETE_CREDENTIAL_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])\d{6,15}:[A-Za-z0-9_-]{30,}(?![A-Za-z0-9_-])"
+    r"|\b(?:sk|rk)-(?:proj-|ant-|live_|test_)?[A-Za-z0-9_-]{20,}"
+    r"|\b(?:sk|rk)_live_[A-Za-z0-9]{16,}"
+    r"|\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,})"
+    r"|\b(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}\b"
+    r"|\bAIza[0-9A-Za-z_-]{30,}"
+    r"|\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"
+    r"|\bglpat-[A-Za-z0-9_-]{20,}"
+    r"|\bxox[abprs]-[A-Za-z0-9-]{10,}"
+    r"|\bhf_[A-Za-z0-9]{20,}"
+    r"|(?i:\bv1\.0-[0-9a-f]{24}-[0-9a-f]{100,}\b)"
+    r"|(?i:\bcf(?:at|ut|pt)_[A-Za-z0-9_-]{20,})"
+    r"|-----END [A-Z0-9 ]*PRIVATE KEY-----"
+    r"|(?i:\b(?:vless|vmess|trojan|ss)://[A-Za-z0-9_+=-]{8,}@[A-Za-z0-9.-]+:\d+)"
+)
+
+_GENERIC_MASK_RE = re.compile(
+    r"(?P<jsre>(?<=[:=,(;\s])/(?:\\.|[^/\\\r\n])+/[gimsuy]*)"
+    r"|(?P<qstr>\"(?:\\.|[^\"\\\r\n])*\"|'(?:\\.|[^'\\\r\n])*')"
+)
+
+_ASSIGN_CANDIDATE_RE = re.compile(
+    r"(?i)(?:(?<![A-Za-z0-9_])(?:password|passwd|api[_-]?key|secret|token)"
+    r"|(?<![\w\u200c])(?:رمز[\s\u200c]*عبور|کلمه[\s\u200c]*عبور|گذرواژه|رمز|پسورد|توکن))"
+    r"['\"]?\s*[:=：]\s*(?P<prefix>[fFrRbBuU]{0,2})(?P<quote>['\"`])?"
+    r"(?(quote)(?P<qval>(?:\\.|(?!(?P=quote))[^\r\n])*)(?P=quote)|(?P<uval>[^\s'\"`,;\)]+))"
+)
+
+_CODE_EXPR_CHARS: frozenset[str] = frozenset("()[]{}.$,;=: |&<>?*\\")
+_PURE_IDENT_RE = re.compile(r"^[A-Za-z_]+$")
+_SNAKE_IDENT_RE = re.compile(r"^(?:[a-z]+(?:_[a-z0-9]+)+|[A-Z]+(?:_[A-Z0-9]+)+)$")
+_PLACEHOLDER_WORDS: frozenset[str] = frozenset(
+    {
+        "none",
+        "null",
+        "nil",
+        "true",
+        "false",
+        "undefined",
+        "changeme",
+        "placeholder",
+        "example",
+        "dummy",
+        "sample",
+        "your_token",
+        "your_password",
+        "your_api_key",
+        "your_secret",
+        "todo",
+        "replace_me",
+        "redacted",
+        "secret_here",
+        "password_here",
+        "token_here",
+    }
+)
+
+
+def is_code_file(arcname: str, content: bytes = b"") -> bool:
+    """Return True if a path or content represents executable script/code."""
+    ext = posixpath.splitext(arcname)[1].lower()
+    if ext in CODE_FILE_EXTENSIONS:
+        return True
+    return bool(content.startswith(b"#!") and ext not in _NON_CODE_SHEBANG_EXTS)
+
+
+def _regex_construct_count(decoded: str) -> int:
+    count = 0
+    if _REGEX_ESCAPE_RE.search(decoded):
+        count += 1
+    if _REGEX_GROUP_RE.search(decoded):
+        count += 1
+    if _REGEX_CLASS_RE.search(decoded):
+        count += 1
+    if _REGEX_QUANT_RE.search(decoded):
+        count += 1
+    return count
+
+
+def _looks_like_regex_pattern(
+    decoded: str,
+    *,
+    in_compile_call: bool,
+    is_raw_string: bool = False,
+) -> bool:
+    if not decoded or _CONCRETE_CREDENTIAL_RE.search(decoded):
+        return False
+    if in_compile_call and _PEM_HEADER_RE.search(decoded) and not _PEM_END_RE.search(decoded):
+        return True
+    count = _regex_construct_count(decoded)
+    if in_compile_call:
+        return count >= 1
+    return count >= 2 or (is_raw_string and count >= 1)
+
+
+def _split_string_token(token_text: str) -> tuple[bool, str]:
+    idx = 0
+    while idx < len(token_text) and token_text[idx] in "rRbBuUfF":
+        idx += 1
+    prefix = token_text[:idx].lower()
+    body = token_text[idx:]
+    is_raw = "r" in prefix
+    for quote in ('"""', "'''", '"', "'"):
+        if body.startswith(quote) and body.endswith(quote) and len(body) >= 2 * len(quote):
+            return is_raw, body[len(quote) : -len(quote)]
+    return is_raw, body
+
+
+def _mask_lines_span(lines: list[str], start: tuple[int, int], end: tuple[int, int]) -> None:
+    s_row, s_col = start[0] - 1, start[1]
+    e_row, e_col = end[0] - 1, end[1]
+    if s_row < 0 or e_row >= len(lines):
+        return
+    if s_row == e_row:
+        line = lines[s_row]
+        lines[s_row] = line[:s_col] + (" " * (e_col - s_col)) + line[e_col:]
+        return
+    first = lines[s_row]
+    nl_first = "\n" if first.endswith("\n") else ""
+    first_body = first[:-1] if nl_first else first
+    lines[s_row] = first_body[:s_col] + (" " * max(0, len(first_body) - s_col)) + nl_first
+    for row in range(s_row + 1, e_row):
+        mid = lines[row]
+        nl_mid = "\n" if mid.endswith("\n") else ""
+        mid_body = mid[:-1] if nl_mid else mid
+        lines[row] = (" " * len(mid_body)) + nl_mid
+    last = lines[e_row]
+    lines[e_row] = (" " * e_col) + last[e_col:]
+
+
+def _mask_generic_regex_literals(text: str) -> str:
+    def _repl(match: re.Match[str]) -> str:
+        raw = match.group(0)
+        inner = raw[1 : raw.rfind("/")] if match.group("jsre") is not None else raw[1:-1]
+        if _looks_like_regex_pattern(inner, in_compile_call=False, is_raw_string=False):
+            return re.sub(r"[^\r\n]", " ", raw)
+        return raw
+
+    return _GENERIC_MASK_RE.sub(_repl, text)
+
+
+def _mask_code_regex_literals(text: str, *, filename: str | None = None) -> str:
+    ext = posixpath.splitext(filename or "")[1].lower()
+    if ext and ext not in (".py", ".pyw"):
+        return _mask_generic_regex_literals(text)
+    lines = text.splitlines(keepends=True)
+    if not lines:
+        return text
+    spans_to_mask: list[tuple[tuple[int, int], tuple[int, int]]] = []
+    paren_stack: list[bool] = []
+    prev_name = ""
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO(text).readline):
+            if tok.type == tokenize.NAME:
+                prev_name = tok.string
+            elif tok.type == tokenize.OP and tok.string == "(":
+                paren_stack.append(prev_name == "compile")
+                prev_name = ""
+            elif tok.type == tokenize.OP and tok.string == ")":
+                if paren_stack:
+                    paren_stack.pop()
+                prev_name = ""
+            elif tok.type == tokenize.STRING:
+                is_raw, decoded = _split_string_token(tok.string)
+                in_compile = any(paren_stack)
+                if _looks_like_regex_pattern(
+                    decoded, in_compile_call=in_compile, is_raw_string=is_raw
+                ):
+                    spans_to_mask.append((tok.start, tok.end))
+                prev_name = ""
+            elif tok.type not in (tokenize.NL, tokenize.NEWLINE, tokenize.COMMENT, tokenize.INDENT):
+                prev_name = ""
+    except (tokenize.TokenError, IndentationError):
+        return _mask_generic_regex_literals(text)
+
+    if not spans_to_mask:
+        return text
+    for start, end in spans_to_mask:
+        _mask_lines_span(lines, start, end)
+    return "".join(lines)
+
+
+def _shannon_entropy(val: str) -> float:
+    if not val:
+        return 0.0
+    freq: dict[str, int] = {}
+    for ch in val:
+        freq[ch] = freq.get(ch, 0) + 1
+    length = len(val)
+    return -sum((cnt / length) * math.log2(cnt / length) for cnt in freq.values())
+
+
+def _is_placeholder_value(val: str) -> bool:
+    stripped = val.strip()
+    if not stripped or len(stripped) < 8:
+        return True
+    low = stripped.lower()
+    if low in _PLACEHOLDER_WORDS:
+        return True
+    if stripped.startswith("[REDACTED"):
+        return True
+    if stripped.startswith("<") and stripped.endswith(">"):
+        return True
+    if stripped.startswith("$"):
+        return True
+    return bool(re.fullmatch(r"[.*xX_\-]+", stripped))
+
+
+def _is_high_entropy_bare_token(val: str) -> bool:
+    if len(val) < 12:
+        return False
+    if any(ch in _CODE_EXPR_CHARS for ch in val):
+        return False
+    if _PURE_IDENT_RE.match(val) or _SNAKE_IDENT_RE.match(val):
+        return False
+    has_letter = any(ch.isalpha() for ch in val)
+    has_digit_or_sym = any(ch.isdigit() or (not ch.isalnum() and ch != "_") for ch in val)
+    if not (has_letter and has_digit_or_sym):
+        return False
+    threshold = 3.4 if len(val) < 20 else 3.2
+    return _shannon_entropy(val) >= threshold
+
+
+def _count_password_token_assignments(text: str, *, is_code: bool) -> int:
+    count = 0
+    for match in _ASSIGN_CANDIDATE_RE.finditer(text):
+        quote = match.group("quote")
+        val = match.group("qval") if quote is not None else match.group("uval")
+        if val is None:
+            continue
+        if _is_placeholder_value(val):
+            continue
+        if _looks_like_regex_pattern(val, in_compile_call=False, is_raw_string=False):
+            continue
+        if not is_code:
+            count += 1
+            continue
+        if quote is not None:
+            if any(ch.isspace() for ch in val):
+                continue
+            if "{" in val and "}" in val:
+                continue
+            if quote in ('"', "`") and ("${" in val or "$(" in val):
+                continue
+            count += 1
+        elif _is_high_entropy_bare_token(val):
+            count += 1
+    return count
 
 
 class OwnerFirewall:
@@ -257,32 +548,59 @@ class SecretGuard:
             method, payload, filenames=filenames, pattern=self._pattern
         )
 
-    def scan_text_patterns(self, text: str | None) -> list[tuple[str, int]]:
+    def scan_text_patterns(
+        self,
+        text: str | None,
+        *,
+        is_code: bool = False,
+        filename: str | None = None,
+    ) -> list[tuple[str, int]]:
         """Scan text for named secret patterns and return `(pattern_name, count)` pairs only."""
         if not text:
             return []
+        scan_text = _mask_code_regex_literals(text, filename=filename) if is_code else text
         hits: list[tuple[str, int]] = []
         for pat_name, rx in NAMED_SECRET_PATTERNS:
-            count = len(rx.findall(text))
+            if pat_name == "password_token_assignment":
+                count = _count_password_token_assignments(scan_text, is_code=is_code)
+            else:
+                count = len(rx.findall(scan_text))
             if count > 0:
                 hits.append((pat_name, count))
-        if not hits and self._pattern is not SECRET_RE and self._pattern.search(text):
-            hits.append(("custom_secret", len(self._pattern.findall(text))))
+        if not hits and self._pattern is not SECRET_RE and self._pattern.search(scan_text):
+            hits.append(("custom_secret", len(self._pattern.findall(scan_text))))
         return hits
 
-    def scan_bytes_patterns(self, data: bytes) -> list[tuple[str, int]]:
+    def scan_bytes_patterns(
+        self,
+        data: bytes,
+        *,
+        filename: str | None = None,
+        is_code: bool | None = None,
+    ) -> list[tuple[str, int]]:
         """Scan raw bytes (including ASCII runs in binary files) for named secret patterns."""
         if not data:
             return []
+        code_flag = (
+            is_code
+            if is_code is not None
+            else (is_code_file(filename, data) if filename else False)
+        )
         if b"\x00" not in data:
-            return self.scan_text_patterns(data.decode("utf-8", errors="ignore"))
+            return self.scan_text_patterns(
+                data.decode("utf-8", errors="ignore"),
+                is_code=code_flag,
+                filename=filename,
+            )
         runs = [m.group(0).decode("ascii", errors="ignore") for m in _ASCII_RUN_RE.finditer(data)]
         utf8_text = data.decode("utf-8", errors="ignore")
         counts: dict[str, int] = {}
         for txt in ("\n".join(runs), utf8_text):
             if not txt:
                 continue
-            for pat_name, count in self.scan_text_patterns(txt):
+            for pat_name, count in self.scan_text_patterns(
+                txt, is_code=code_flag, filename=filename
+            ):
                 prev = counts.get(pat_name, 0)
                 if count > prev:
                     counts[pat_name] = count

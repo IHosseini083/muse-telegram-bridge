@@ -1342,12 +1342,12 @@ FA_CATALOG: dict[str, str] = {
     "backup.btn.split_send": "✂️ ارسال چندبخشی",
     "backup.split.part_caption": "📦 بخش {idx} از {total} · حجم: {size}",
     "backup.secret_abort.export": (
-        "⛔ <b>بکاپ لغو شد (الگوی راز پیدا شد)</b>\n"
+        "⛔ <b>بکاپ لغو شد (الگوی راز پیدا شد — {total} مورد)</b>\n"
         "هیچ فایلی ساخته نشد. موارد شناسایی‌شده (فقط فایل و نام الگو):\n{hits}\n\n"
         "<i>اسکن راز فقط الگوهای شناخته‌شده را می‌بیند و تضمین مطلق نیست.</i>"
     ),
     "backup.secret_abort.import": (
-        "⛔ <b>بازیابی لغو شد (الگوی راز داخل زیپ)</b>\n"
+        "⛔ <b>بازیابی لغو شد (الگوی راز داخل زیپ — {total} مورد)</b>\n"
         "هیچ فایلی نوشته نشد. موارد شناسایی‌شده (فقط فایل و نام الگو):\n{hits}\n\n"
         "<i>اسکن راز فقط الگوهای شناخته‌شده را می‌بیند و تضمین مطلق نیست.</i>"
     ),
@@ -2722,12 +2722,12 @@ EN_CATALOG: dict[str, str] = {
     "backup.btn.split_send": "✂️ Split send",
     "backup.split.part_caption": "📦 Part {idx} of {total} · Size: {size}",
     "backup.secret_abort.export": (
-        "⛔ <b>Backup aborted (secret pattern detected)</b>\n"
+        "⛔ <b>Backup aborted (secret pattern detected — {total} hit(s))</b>\n"
         "No zip was written. Matches (file and pattern name only):\n{hits}\n\n"
         "<i>Secret scanning checks known patterns only and is not a guarantee.</i>"
     ),
     "backup.secret_abort.import": (
-        "⛔ <b>Restore aborted (secret pattern inside zip)</b>\n"
+        "⛔ <b>Restore aborted (secret pattern inside zip — {total} hit(s))</b>\n"
         "No files were written. Matches (file and pattern name only):\n{hits}\n\n"
         "<i>Secret scanning checks known patterns only and is not a guarantee.</i>"
     ),

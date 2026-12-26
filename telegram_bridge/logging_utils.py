@@ -198,7 +198,8 @@ NAMED_SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         re.compile(
             r"(?i)\bv1\.0-[0-9a-f]{24}-[0-9a-f]{100,}\b"
             r"|\bcf(?:at|ut|pt)_[A-Za-z0-9_-]{20,}"
-            r"|\b(?:cloudflare|cf)[_-](?:api[_-]?)?(?:token|key)\s*[:=]\s*['\"]?[A-Za-z0-9_-]{20,}"
+            r"|\b(?:cloudflare|cf)[_-](?:api[_-]?)?(?:token|key)\s*[:=]\s*"
+            r"(?:['\"][A-Za-z0-9_-]{20,}['\"]|[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_.\[\(]))"
         ),
     ),
     ("bearer_token", re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/-]{20,}=*")),

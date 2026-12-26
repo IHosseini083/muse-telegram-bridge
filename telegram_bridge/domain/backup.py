@@ -19,7 +19,6 @@ import io
 import json
 import logging
 import os
-import posixpath
 import re
 import secrets
 import shutil
@@ -46,7 +45,11 @@ from telegram_bridge.config import (
 )
 from telegram_bridge.domain.language import LanguageService
 from telegram_bridge.domain.reminders import VALID_RECURRENCES, compute_next_occurrence
-from telegram_bridge.domain.security import NAMED_SECRET_PATTERNS, SecretGuard
+from telegram_bridge.domain.security import (
+    NAMED_SECRET_PATTERNS,
+    SecretGuard,
+    is_code_file,
+)
 from telegram_bridge.errors import classify_api_error
 from telegram_bridge.logging_utils import get_logger, log_event, scrub_secrets
 from telegram_bridge.models import ButtonRows
@@ -78,33 +81,6 @@ BACKUP_MAX_TOTAL_UNCOMPRESSED_BYTES: int = 200 * 1024 * 1024  # 200 MB
 BACKUP_RATIO_CHECK_MIN_BYTES: int = 64 * 1024  # 64 KB
 BACKUP_MAX_COMPRESSION_RATIO: float = 100.0
 _READ_CHUNK_BYTES: int = 64 * 1024
-
-CODE_FILE_EXTENSIONS: frozenset[str] = frozenset(
-    {
-        ".py",
-        ".pyw",
-        ".sh",
-        ".bash",
-        ".zsh",
-        ".fish",
-        ".js",
-        ".mjs",
-        ".cjs",
-        ".ts",
-        ".mts",
-        ".cts",
-        ".rb",
-        ".pl",
-        ".php",
-        ".ps1",
-        ".bat",
-        ".cmd",
-        ".lua",
-        ".awk",
-        ".sed",
-    }
-)
-_NON_CODE_SHEBANG_EXTS: frozenset[str] = frozenset({".md", ".txt", ".yaml", ".yml", ".json"})
 
 _FORBIDDEN_DIRS: frozenset[str] = frozenset(
     {
@@ -580,14 +556,6 @@ def is_allowed_archive_path(arcname: str, *, tier: str = "full") -> tuple[bool, 
     return False, "not_allowlisted"
 
 
-def is_code_file(arcname: str, content: bytes = b"") -> bool:
-    """Return True if an archive path or content represents executable script/code."""
-    ext = posixpath.splitext(arcname)[1].lower()
-    if ext in CODE_FILE_EXTENSIONS:
-        return True
-    return bool(content.startswith(b"#!") and ext not in _NON_CODE_SHEBANG_EXTS)
-
-
 # ---------- Secret Scanner ----------
 
 
@@ -600,7 +568,9 @@ def scan_entries_for_secrets(
     guard = secret_guard if secret_guard is not None else SecretGuard()
     hits: list[SecretHit] = []
     for name, data in entries:
-        for pat_name, count in guard.scan_bytes_patterns(data):
+        for pat_name, count in guard.scan_bytes_patterns(
+            data, filename=name, is_code=is_code_file(name, data)
+        ):
             hits.append(SecretHit(file=name, pattern=pat_name, count=count))
     return hits
 
@@ -614,7 +584,7 @@ def format_secret_hits(hits: Iterable[SecretHit], *, limit: int = 8) -> str:
         for hit in items[:limit]
     ]
     if len(items) > limit:
-        lines.append(f"• +{len(items) - limit}")
+        lines.append(f"• … +{len(items) - limit} (total: {len(items)})")
     return "\n".join(lines)
 
 
@@ -1939,6 +1909,7 @@ class BackupService:
                     t(
                         "backup.secret_abort.export",
                         ui_lang,
+                        total=format_digits(len(exp.secret_hits), ui_lang),
                         hits=format_secret_hits(exp.secret_hits),
                     ),
                 )
@@ -2423,6 +2394,7 @@ class BackupService:
                     t(
                         "backup.secret_abort.import",
                         lang,
+                        total=format_digits(len(ver.secret_hits), lang),
                         hits=format_secret_hits(ver.secret_hits),
                     ),
                     reply_to=msg_id,
