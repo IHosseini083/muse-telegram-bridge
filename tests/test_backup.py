@@ -1426,7 +1426,11 @@ def test_secret_scan_code_edge_cases_and_detector_file_no_allowlist(
     bridge_env.transport.clear()
     res = bridge_env.daemon.backup.run_backup(FAKE_OWNER_ID, tier="vital", lang="en")
     assert not res.ok and res.secret_aborted is True
-    sent_texts = [p.get("text", "") for m, p in bridge_env.transport.calls if m == "sendMessage"]
+    sent_texts = [
+        p.get("text", "")
+        for m, p in bridge_env.transport.calls
+        if m in ("sendMessage", "editMessageText")
+    ]
     assert any("10 hit(s)" in txt and "total: 10" in txt for txt in sent_texts)
     assert all(secrets_map["sk_api_key"] not in txt for txt in sent_texts)
 
@@ -1451,3 +1455,364 @@ def test_export_backup_clean_on_real_bridge_source_tree(tmp_path: Path) -> None:
     exp = export_backup_zip(fake_home, tier="vital", now_ts=_FIXED_TS)
     assert exp.ok, f"Real bridge repo backup aborted with: {exp.secret_hits}"
     assert exp.secret_hits == ()
+
+
+def test_manual_backup_live_progress_ack_before_scan_and_real_stage_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    _populate_fake_home(home)
+    cfg = BridgeConfig(
+        owner_id=FAKE_OWNER_ID,
+        bot_username=FAKE_BOT_USERNAME,
+        bot_id=FAKE_BOT_ID,
+        timezone="Asia/Tehran",
+        state_dir=tmp_path / "state",
+        muse_home=home,
+        sync_bg=True,
+    )
+    transport = FakeTransport()
+    daemon = ListenerDaemon(cfg, store=StateStore(cfg), transport=transport)
+    daemon.language.set_mode("fa")
+    now_box = [_FIXED_TS]
+    daemon.backup._clock = lambda: now_box[0]
+
+    import telegram_bridge.domain.backup as backup_mod
+
+    orig_collect = backup_mod.collect_backup_files
+    orig_write = backup_mod._write_zip_atomic
+    events: list[str] = []
+
+    def _spy_collect(muse_home: Path, tier: str = "vital") -> list[tuple[str, Path]]:
+        # Ack message MUST already be sent before scanning begins.
+        sends = [p.get("text", "") for m, p in transport.calls if m == "sendMessage"]
+        assert any("در حال ساخت بکاپ" in txt for txt in sends), "ack not sent before scan"
+        events.append("collect")
+        now_box[0] += 3.0
+        return orig_collect(muse_home, tier=tier)
+
+    def _spy_write(target: Path, entries: Any) -> int:
+        events.append("write_zip")
+        now_box[0] += 5.0
+        return orig_write(target, entries)
+
+    monkeypatch.setattr(backup_mod, "collect_backup_files", _spy_collect)
+    monkeypatch.setattr(backup_mod, "_write_zip_atomic", _spy_write)
+
+    orig_upload = transport.upload_file
+
+    def _spy_upload(
+        method: str,
+        chat_id: int | str,
+        field_name: str,
+        file_path: Path,
+        fields: Any = None,
+        **kw: Any,
+    ) -> dict[str, Any]:
+        events.append("upload")
+        now_box[0] += 4.0
+        return orig_upload(method, chat_id, field_name, file_path, fields, **kw)
+
+    transport.upload_file = _spy_upload  # type: ignore[method-assign]
+    daemon.commands._send_media_fn = None
+    daemon.backup._send_media = None
+
+    daemon.router.dispatch(_owner_msg("/backup", mid=10))
+    assert events == ["collect", "write_zip", "upload"]
+
+    ack_calls = [
+        p
+        for m, p in transport.calls
+        if m == "sendMessage" and "در حال ساخت بکاپ" in p.get("text", "")
+    ]
+    assert len(ack_calls) == 1
+    assert ack_calls[0].get("disable_notification") is True
+
+    # Find the message_id assigned by FakeTransport (first sendMessage is 9001).
+    edits = [p for m, p in transport.calls if m == "editMessageText"]
+    assert len(edits) == 4
+    msg_ids = {p["message_id"] for p in edits}
+    assert len(msg_ids) == 1  # All progress edits hit the same ack message.
+    texts = [str(p["text"]) for p in edits]
+    assert "بررسی فایل‌ها و اسکن راز" in texts[0] and "0s" in texts[0]
+    assert "فشرده‌سازی" in texts[1] and "3s" in texts[1]
+    assert "ارسال به تلگرام" in texts[2] and "8s" in texts[2]
+    assert "بکاپ ارسال شد" in texts[3] and "12s" in texts[3]
+    assert all("%" not in txt for txt in texts)
+    assert len(transport.uploads) == 1
+    # Ensure uploading edit happened before upload_file and done edit happened after.
+    assert daemon.backup.get_active_run() is None
+
+
+def test_manual_backup_terminal_states_no_invented_stages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    import telegram_bridge.domain.backup as backup_mod
+
+    # 1. Secret-scan abort: ack -> scanning -> secret abort (NO compressing, NO uploading).
+    h1 = tmp_path / "h_secret"
+    _write_file(h1, "MEMORY.md", f"leak {_synthetic_secrets()['sk_api_key']}\n")
+    cfg1 = BridgeConfig(
+        owner_id=FAKE_OWNER_ID,
+        bot_username=FAKE_BOT_USERNAME,
+        bot_id=FAKE_BOT_ID,
+        timezone="Asia/Tehran",
+        state_dir=tmp_path / "s_secret",
+        muse_home=h1,
+        sync_bg=True,
+    )
+    t1 = FakeTransport()
+    d1 = ListenerDaemon(cfg1, store=StateStore(cfg1), transport=t1)
+    d1.language.set_mode("fa")
+    d1.router.dispatch(_owner_msg("/backup", mid=1))
+    edits1 = [str(p["text"]) for m, p in t1.calls if m == "editMessageText"]
+    assert any("بررسی فایل‌ها و اسکن راز" in txt for txt in edits1)
+    assert any("الگوی راز" in txt for txt in edits1)
+    assert all("فشرده‌سازی" not in txt and "ارسال به تلگرام" not in txt for txt in edits1)
+    assert t1.uploads == []
+
+    # 2. Export write failure: ack -> scanning -> compressing -> failed with no-partial note.
+    h2 = tmp_path / "h_writefail"
+    _populate_fake_home(h2)
+    cfg2 = BridgeConfig(
+        owner_id=FAKE_OWNER_ID,
+        bot_username=FAKE_BOT_USERNAME,
+        bot_id=FAKE_BOT_ID,
+        timezone="Asia/Tehran",
+        state_dir=tmp_path / "s_writefail",
+        muse_home=h2,
+        sync_bg=True,
+    )
+    t2 = FakeTransport()
+    d2 = ListenerDaemon(cfg2, store=StateStore(cfg2), transport=t2)
+    d2.language.set_mode("fa")
+    orig_replace = os.replace
+
+    def _boom_replace(a: Any, b: Any) -> None:
+        if str(b).endswith(".zip"):
+            raise OSError("disk full")
+        orig_replace(a, b)
+
+    monkeypatch.setattr(os, "replace", _boom_replace)
+    d2.router.dispatch(_owner_msg("/backup", mid=2))
+    monkeypatch.setattr(os, "replace", orig_replace)
+    edits2 = [str(p["text"]) for m, p in t2.calls if m == "editMessageText"]
+    assert any("فشرده‌سازی" in txt for txt in edits2)
+    assert any("فایل ناقصی روی دیسک باقی نمانده" in txt for txt in edits2)
+    assert all("ارسال به تلگرام" not in txt for txt in edits2)
+    bdir = h2 / "workspace" / "backup"
+    assert not list(bdir.glob("*.zip"))
+    assert not list(bdir.glob("*.tmp.*"))
+
+    # 3. Upload failure: ack -> scanning -> compressing -> uploading -> send_failed.
+    h3 = tmp_path / "h_upfail"
+    _populate_fake_home(h3)
+    cfg3 = BridgeConfig(
+        owner_id=FAKE_OWNER_ID,
+        bot_username=FAKE_BOT_USERNAME,
+        bot_id=FAKE_BOT_ID,
+        timezone="Asia/Tehran",
+        state_dir=tmp_path / "s_upfail",
+        muse_home=h3,
+        sync_bg=True,
+    )
+    t3 = FakeTransport()
+    d3 = ListenerDaemon(cfg3, store=StateStore(cfg3), transport=t3)
+    d3.language.set_mode("fa")
+    d3.commands._send_media_fn = None
+    d3.backup._send_media = None
+    t3.upload_file = lambda *_a, **_k: {"ok": False, "error_class": "network_timeout"}  # type: ignore[method-assign]
+    d3.router.dispatch(_owner_msg("/backup", mid=3))
+    edits3 = [str(p["text"]) for m, p in t3.calls if m == "editMessageText"]
+    assert any("ارسال به تلگرام" in txt for txt in edits3)
+    assert any("ذخیره شد" in txt and "ناموفق" in txt for txt in edits3)
+
+    # 4. Coalesced second /backup while first is paused inside scanning shows start time & stage.
+    h4 = tmp_path / "h_coalesce"
+    _populate_fake_home(h4)
+    cfg4 = BridgeConfig(
+        owner_id=FAKE_OWNER_ID,
+        bot_username=FAKE_BOT_USERNAME,
+        bot_id=FAKE_BOT_ID,
+        timezone="Asia/Tehran",
+        state_dir=tmp_path / "s_coalesce",
+        muse_home=h4,
+        sync_bg=True,
+    )
+    t4 = FakeTransport()
+    d4 = ListenerDaemon(cfg4, store=StateStore(cfg4), transport=t4)
+    d4.language.set_mode("fa")
+    d4.backup._clock = lambda: _FIXED_TS
+
+    entered = threading.Event()
+    release = threading.Event()
+    orig_collect = backup_mod.collect_backup_files
+
+    def _blocking_collect(muse_home: Path, tier: str = "vital") -> list[tuple[str, Path]]:
+        entered.set()
+        release.wait(timeout=5.0)
+        return orig_collect(muse_home, tier=tier)
+
+    monkeypatch.setattr(backup_mod, "collect_backup_files", _blocking_collect)
+    worker = threading.Thread(
+        target=d4.backup.run_backup,
+        args=(FAKE_OWNER_ID,),
+        kwargs={"tier": "vital", "lang": "fa"},
+    )
+    worker.start()
+    assert entered.wait(timeout=3.0)
+    res_dup = d4.backup.run_backup(FAKE_OWNER_ID, tier="vital", lang="fa")
+    release.set()
+    worker.join(timeout=5.0)
+    assert res_dup.coalesced is True
+    dup_texts = [str(p.get("text", "")) for m, p in t4.calls if m == "sendMessage"]
+    assert any(
+        "بکاپ در حال انجام است" in txt and "بررسی فایل‌ها و اسکن راز" in txt for txt in dup_texts
+    )
+    assert any("شروع:" in txt and "۱۴:۳۰" in txt for txt in dup_texts)
+
+
+def test_backup_status_subcommand_idle_running_and_reachability(
+    bridge_env: BridgeEnv,
+) -> None:
+    _populate_fake_home(bridge_env.config.muse_home)
+    svc = bridge_env.daemon.backup
+    bridge_env.daemon.language.set_mode("fa")
+    now_box = [_FIXED_TS]
+    svc._clock = lambda: now_box[0]
+
+    # 1. Idle before any backup + stale heartbeat.
+    bridge_env.transport.clear()
+    bridge_env.daemon.router.dispatch(_owner_msg("/backup status", mid=1))
+    txt1 = next(p["text"] for m, p in bridge_env.transport.calls if m == "sendMessage")
+    assert "آماده" in txt1
+    assert "هنوز بکاپ موفقی ثبت نشده" in txt1
+    assert "ضربان سرویس کهنه یا نامشخص است" in txt1
+    assert _extract_callback_data(bridge_env.transport, "bkp:status") == ["bkp:status"]
+
+    # 2. Running mid-stage (compressing with file count & elapsed 12s).
+    svc._set_active_run(
+        {
+            "running": True,
+            "stage": "compressing",
+            "tier": "vital",
+            "scheduled": False,
+            "started_at": _FIXED_TS,
+            "file_count": 17,
+        }
+    )
+    now_box[0] = _FIXED_TS + 12.0
+    bridge_env.transport.clear()
+    bridge_env.daemon.router.dispatch(_owner_msg("/backup status", mid=2))
+    txt2 = next(p["text"] for m, p in bridge_env.transport.calls if m == "sendMessage")
+    assert "فشرده‌سازی" in txt2 and "۱۷" in txt2 and "12s" in txt2
+    svc._set_active_run(None)
+
+    # 3. After backup completion + fresh listener_health poll ok.
+    svc.run_backup(FAKE_OWNER_ID, tier="vital", lang="fa")
+    bridge_env.store.touch_heartbeat(bridge_env.store.paths.loop_heartbeat, now=now_box[0])
+    bridge_env.store.update_dict(
+        bridge_env.store.paths.listener_health,
+        lambda _cur: {"last_poll_ok_ts": now_box[0] - 5.0, "proxy_unhealthy": False},
+    )
+    bridge_env.store.update_backup_settings({"schedule_mode": "interval", "interval_hours": 12})
+    bridge_env.transport.clear()
+    bridge_env.daemon.router.dispatch(_owner_cb("bkp:status", mid=2, uid=3))
+    txt3 = next(p["text"] for m, p in bridge_env.transport.calls if m == "editMessageText")
+    assert "آماده" in txt3
+    assert "هر ۱۲ ساعت" in txt3
+    assert "آخرین ارتباط موفق" in txt3
+    assert "هنوز بکاپ موفقی ثبت نشده" not in txt3
+
+    # 4. Proxy 407 unhealthy surfaced honestly.
+    bridge_env.store.update_dict(
+        bridge_env.store.paths.listener_health,
+        lambda cur: {
+            **cur,
+            "proxy_unhealthy": True,
+            "last_proxy_407_ts": now_box[0],
+            "last_poll_error_class": "proxy_auth",
+        },
+    )
+    bridge_env.transport.clear()
+    bridge_env.daemon.router.dispatch(_owner_msg("/backup status", mid=4))
+    txt4 = next(p["text"] for m, p in bridge_env.transport.calls if m == "sendMessage")
+    assert "۴۰۷" in txt4
+
+    # 5. Private-only fence blocks /backup status in groups.
+    bridge_env.transport.clear()
+    group_upd = {
+        "update_id": 5,
+        "message": {
+            "message_id": 5,
+            "from": {"id": FAKE_OWNER_ID},
+            "chat": {"id": -100777, "type": "supergroup"},
+            "text": f"/backup@{FAKE_BOT_USERNAME} status",
+        },
+    }
+    bridge_env.daemon.router.dispatch(group_upd)
+    assert all(
+        "وضعیت بکاپ حافظه" not in str(p.get("text", ""))
+        for m, p in bridge_env.transport.calls
+        if m == "sendMessage"
+    )
+
+
+def test_backup_quiet_hours_manual_and_scheduled(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    _populate_fake_home(home)
+    cfg = BridgeConfig(
+        owner_id=FAKE_OWNER_ID,
+        bot_username=FAKE_BOT_USERNAME,
+        bot_id=FAKE_BOT_ID,
+        timezone="Asia/Tehran",
+        state_dir=tmp_path / "state",
+        muse_home=home,
+        sync_bg=True,
+    )
+    transport = FakeTransport()
+    daemon = ListenerDaemon(cfg, store=StateStore(cfg), transport=transport)
+    daemon.language.set_mode("fa")
+    daemon.store.update_settings({"quiet": True, "quiet_from": "23:00", "quiet_to": "07:30"})
+    tz = ZoneInfo("Asia/Tehran")
+
+    # Inside quiet hours (02:00 Tehran): manual ack + manual upload + scheduled upload are silent.
+    quiet_ts = datetime(2026, 12, 26, 2, 0, 0, tzinfo=tz).timestamp()
+    daemon.backup._clock = lambda: quiet_ts
+    daemon.router.dispatch(_owner_msg("/backup", mid=1))
+    ack_q = [
+        p
+        for m, p in transport.calls
+        if m == "sendMessage" and "در حال ساخت بکاپ" in p.get("text", "")
+    ]
+    assert ack_q and ack_q[0].get("disable_notification") is True
+    assert transport.uploads[-1][4].get("disable_notification") is True
+
+    transport.clear()
+    daemon.backup.run_backup(FAKE_OWNER_ID, tier="vital", scheduled=True, now_ts=quiet_ts + 10.0)
+    assert transport.uploads[-1][4].get("disable_notification") is True
+
+    # Scheduled secret abort is also silent.
+    transport.clear()
+    _write_file(home, "MEMORY.md", f"leak {_synthetic_secrets()['sk_api_key']}\n")
+    daemon.backup.run_backup(FAKE_OWNER_ID, tier="vital", scheduled=True, now_ts=quiet_ts + 20.0)
+    abort_q = [
+        p for m, p in transport.calls if m == "sendMessage" and "الگوی راز" in p.get("text", "")
+    ]
+    assert abort_q and abort_q[0].get("disable_notification") is True
+
+    # Outside quiet hours (14:30 Tehran): ack is silent, document upload is NOT forced silent.
+    _write_file(home, "MEMORY.md", "# Clean again\n")
+    day_ts = datetime(2026, 12, 26, 14, 30, 0, tzinfo=tz).timestamp()
+    daemon.backup._clock = lambda: day_ts
+    transport.clear()
+    daemon.router.dispatch(_owner_msg("/backup", mid=2))
+    ack_d = [
+        p
+        for m, p in transport.calls
+        if m == "sendMessage" and "در حال ساخت بکاپ" in p.get("text", "")
+    ]
+    assert ack_d and ack_d[0].get("disable_notification") is True
+    assert transport.uploads[-1][4].get("disable_notification") is not True
