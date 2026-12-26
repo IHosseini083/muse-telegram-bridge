@@ -177,6 +177,7 @@ def _make_cfg(tmp_path: Path, state_name: str = "state") -> tuple[BridgeConfig, 
         bot_username=FAKE_BOT_USERNAME,
         bot_id=FAKE_BOT_ID,
         timezone="Asia/Tehran",
+        install_dir=tmp_path / "no_install",
         state_dir=tmp_path / state_name,
         muse_home=home,
         sync_bg=True,
@@ -213,14 +214,18 @@ def test_error_classification_and_proxy_scrubbing() -> None:
     assert "[REDACTED_PROXY_AUTH]" in scrubbed
 
 
-def test_daemon_poll_407_marks_proxy_unhealthy_and_recovery_resets(tmp_path: Path) -> None:
+def test_daemon_poll_407_marks_proxy_unhealthy_and_recovery_resets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
     cfg, store = _make_cfg(tmp_path)
     transport = FakeTransport()
     daemon = ListenerDaemon(cfg, store=store, transport=transport)
+    spawned: list[bool] = []
+    monkeypatch.setattr(daemon, "_spawn_ensure_listener", lambda: (spawned.append(True), True)[1])
     store.touch_heartbeat(store.paths.listener_heartbeat)
     store.touch_heartbeat(store.paths.loop_heartbeat)
 
-    # First 407 records consecutive=1 (below threshold=2).
+    # First 407 records consecutive=1 (below threshold=2) and MUST NOT self-restart.
     transport.queue_response(
         "getUpdates",
         {
@@ -229,13 +234,16 @@ def test_daemon_poll_407_marks_proxy_unhealthy_and_recovery_resets(tmp_path: Pat
             "description": "OSError: Tunnel connection failed: 407 Proxy Authentication Required",
         },
     )
-    _n, delay1 = daemon.poll_once()
+    with caplog.at_level("WARNING", logger="telegram_bridge.daemon"):
+        _n, delay1 = daemon.poll_once()
     assert delay1 == cfg.timing.proxy_407_error_sleep_s
+    assert spawned == []
+    assert not daemon._stop_event.is_set()
     h1 = store.read_dict(store.paths.listener_health)
     assert h1["consecutive_proxy_407"] == 1
     assert h1["proxy_unhealthy"] is False
 
-    # Second 407 flips proxy_unhealthy=True even while listener.heartbeat stays fresh!
+    # Second 407 flips proxy_unhealthy=True, logs proxy_auth_self_restart, spawns ensure, stops.
     transport.queue_response(
         "getUpdates",
         {
@@ -244,8 +252,12 @@ def test_daemon_poll_407_marks_proxy_unhealthy_and_recovery_resets(tmp_path: Pat
             "description": "OSError: Tunnel connection failed: 407 Proxy Authentication Required",
         },
     )
-    _n, delay2 = daemon.poll_once()
-    assert delay2 == cfg.timing.proxy_407_error_sleep_s
+    with caplog.at_level("WARNING", logger="telegram_bridge.daemon"):
+        _n, delay2 = daemon.poll_once()
+    assert delay2 == 0.0
+    assert spawned == [True]
+    assert daemon._stop_event.is_set()
+    assert any(rec.getMessage() == "proxy_auth_self_restart" for rec in caplog.records)
     h2 = store.read_dict(store.paths.listener_health)
     assert h2["consecutive_proxy_407"] == 2
     assert h2["proxy_unhealthy"] is True
@@ -744,3 +756,356 @@ def test_ensure_listener_sh_harness_and_real_connect_proxy_rotation_poll_recover
         assert float(h_recovered["last_poll_ok_ts"]) > 0.0
     finally:
         proxy.close()
+
+
+def _spawn_lock_holder(
+    lock_path: Path, ready_file: Path, release_file: Path
+) -> subprocess.Popen[str]:
+    """Launch a child holding `lock_path` via `try_file_lock` until `release_file` exists."""
+    code = (
+        "import time\n"
+        "from pathlib import Path\n"
+        "from telegram_bridge.state.locking import try_file_lock\n"
+        f"lp = Path({str(lock_path)!r})\n"
+        f"rf = Path({str(ready_file)!r})\n"
+        f"rel = Path({str(release_file)!r})\n"
+        "with try_file_lock(lp) as acq:\n"
+        "    assert acq, 'holder failed to acquire lock'\n"
+        "    rf.write_text('held', encoding='utf-8')\n"
+        "    while not rel.exists():\n"
+        "        time.sleep(0.02)\n"
+    )
+    repo_root = Path(__file__).resolve().parents[1]
+    env = {**os.environ, "PYTHONPATH": f"{repo_root}{os.pathsep}{os.environ.get('PYTHONPATH', '')}"}
+    return subprocess.Popen(  # noqa: S603
+        [os.sys.executable, "-c", code],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+
+
+def _wait_for_file(path: Path, timeout_s: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout_s
+    while not path.exists():
+        assert time.monotonic() < deadline, f"timed out waiting for {path}"
+        time.sleep(0.02)
+
+
+def test_singleton_lock_across_processes(tmp_path: Path) -> None:
+    from telegram_bridge.entrypoints.ensure_listener import singleton_lock_held
+
+    lock_path = tmp_path / "state" / "listener.singleton.lock"
+    ready = tmp_path / "ready"
+    release = tmp_path / "release"
+    assert singleton_lock_held(lock_path) is False
+
+    holder = _spawn_lock_holder(lock_path, ready, release)
+    try:
+        _wait_for_file(ready)
+        assert singleton_lock_held(lock_path) is True
+        release.write_text("go", encoding="utf-8")
+        assert holder.wait(timeout=5.0) == 0
+    finally:
+        if holder.poll() is None:
+            release.write_text("go", encoding="utf-8")
+            holder.kill()
+            holder.wait(timeout=2.0)
+
+    assert singleton_lock_held(lock_path) is False
+
+
+def test_second_daemon_exits_without_polling_when_singleton_held(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    cfg, store = _make_cfg(tmp_path)
+    store.ensure_dir()
+    lock_path = store.paths.listener_singleton_lock
+    ready = tmp_path / "ready_daemon"
+    release = tmp_path / "release_daemon"
+
+    holder = _spawn_lock_holder(lock_path, ready, release)
+    try:
+        _wait_for_file(ready)
+        transport = FakeTransport()
+        daemon2 = ListenerDaemon(cfg, store=store, transport=transport)
+        with caplog.at_level("WARNING", logger="telegram_bridge.daemon"):
+            daemon2.run_forever()
+        assert transport.calls == []
+        assert any(rec.getMessage() == "listener_singleton_held" for rec in caplog.records)
+        rec = next(r for r in caplog.records if r.getMessage() == "listener_singleton_held")
+        assert getattr(rec, "bridge_fields", {}).get("pid") == os.getpid()
+    finally:
+        release.write_text("go", encoding="utf-8")
+        holder.wait(timeout=5.0)
+
+
+def test_spawn_ensure_listener_behavior_and_threshold(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg, store = _make_cfg(tmp_path)
+    daemon = ListenerDaemon(cfg, store=store, transport=FakeTransport())
+    # Missing script returns False cleanly.
+    assert daemon._spawn_ensure_listener() is False
+
+    # Present script spawns detached with DEVNULL and suppresses OSError.
+    script = cfg.install_dir / "bin" / "ensure-listener.sh"
+    script.parent.mkdir(parents=True, exist_ok=True)
+    script.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+    seen_kwargs: list[dict[str, Any]] = []
+
+    def _fake_popen(argv: list[str], **kw: Any) -> Any:
+        seen_kwargs.append({"argv": argv, **kw})
+        return object()
+
+    monkeypatch.setattr("telegram_bridge.entrypoints.daemon.subprocess.Popen", _fake_popen)
+    assert daemon._spawn_ensure_listener() is True
+    assert len(seen_kwargs) == 1
+    assert seen_kwargs[0]["argv"] == ["bash", str(script)]
+    assert seen_kwargs[0]["start_new_session"] is True
+    assert seen_kwargs[0]["stdout"] == subprocess.DEVNULL
+    assert seen_kwargs[0]["stderr"] == subprocess.DEVNULL
+
+    def _boom_popen(*_a: Any, **_k: Any) -> Any:
+        raise OSError("spawn blocked")
+
+    monkeypatch.setattr("telegram_bridge.entrypoints.daemon.subprocess.Popen", _boom_popen)
+    assert daemon._spawn_ensure_listener() is False
+
+
+def test_ensure_external_listener_noop_and_unhealthy_lock_wait(tmp_path: Path) -> None:
+    cfg, store = _make_cfg(tmp_path)
+    store.ensure_dir()
+    tmpfs_root = tmp_path / "fake_tmpfs"
+    tmpfs_root.mkdir(mode=0o700)
+    cmds: list[list[str]] = []
+
+    def _run_inactive(argv: Sequence[str]) -> tuple[int, str, str]:
+        cmds.append(list(argv))
+        if "is-active" in argv:
+            return 3, "", ""
+        if argv[0] == "systemd-run":
+            return 0, "", ""
+        if "show" in argv and "MainPID" in argv:
+            return 0, "4321\n", ""
+        return 0, "", ""
+
+    lock_path = store.paths.listener_singleton_lock
+    ready = tmp_path / "ready_ext"
+    release = tmp_path / "release_ext"
+    holder = _spawn_lock_holder(lock_path, ready, release)
+    try:
+        _wait_for_file(ready)
+        # (d) Healthy external listener -> noop/external_listener, zero spawns.
+        ctrl = EnsureController(
+            cfg,
+            store,
+            env={"HOME": str(tmp_path)},
+            tmpfs_root=tmpfs_root,
+            run_cmd=_run_inactive,
+            probe_fn=lambda _u, _h, _t: ProxyProbeResult("ok", 200, "ok"),
+            sleep_fn=lambda _s: None,
+        )
+        dec_ext = ctrl.ensure()
+        assert dec_ext.action == "noop"
+        assert dec_ext.exit_code == 0
+        assert dec_ext.reason == "external_listener"
+        assert not any(c[0] == "systemd-run" for c in cmds)
+
+        # (e1) Unhealthy external listener that NEVER releases within 20s -> failed.
+        now_box = [1_800_000_000.0]
+        store.update_dict(
+            store.paths.listener_health,
+            lambda _cur: {"proxy_unhealthy": True, "last_proxy_407_ts": now_box[0]},
+        )
+        ctrl_timeout = EnsureController(
+            cfg,
+            store,
+            env={"HOME": str(tmp_path)},
+            tmpfs_root=tmpfs_root,
+            run_cmd=_run_inactive,
+            probe_fn=lambda _u, _h, _t: ProxyProbeResult("ok", 200, "ok"),
+            clock_fn=lambda: now_box[0],
+            sleep_fn=lambda s: now_box.__setitem__(0, now_box[0] + s),
+        )
+        dec_to = ctrl_timeout.ensure()
+        assert dec_to.action == "failed"
+        assert dec_to.exit_code == 1
+        assert dec_to.reason == "singleton_lock_not_released"
+        assert not any(c[0] == "systemd-run" for c in cmds)
+
+        # (e2) Unhealthy external listener releases lock while waiting -> starts cleanly.
+        cmds.clear()
+
+        def _release_soon() -> None:
+            time.sleep(0.15)
+            release.write_text("go", encoding="utf-8")
+
+        t_rel = threading.Thread(target=_release_soon, daemon=True)
+        t_rel.start()
+        dec_started = EnsureController(
+            cfg,
+            store,
+            env={"HOME": str(tmp_path)},
+            tmpfs_root=tmpfs_root,
+            run_cmd=_run_inactive,
+            probe_fn=lambda _u, _h, _t: ProxyProbeResult("ok", 200, "ok"),
+        ).ensure()
+        t_rel.join(timeout=3.0)
+        holder.wait(timeout=5.0)
+        assert dec_started.action == "started"
+        assert dec_started.exit_code == 0
+        assert any(c[0] == "systemd-run" for c in cmds)
+    finally:
+        if holder.poll() is None:
+            release.write_text("go", encoding="utf-8")
+            holder.kill()
+            holder.wait(timeout=2.0)
+
+    # (e3) Inactive + proxy_unhealthy + caller ALSO 407 -> backoff_blocked + single notify.
+    notes: list[tuple[int, str]] = []
+    cmds.clear()
+    stale_env = {"HOME": str(tmp_path), "https_proxy": "http://u_stale:p_stale@example.com:3128"}
+    store.update_dict(
+        store.paths.listener_health,
+        lambda _cur: {
+            "proxy_unhealthy": True,
+            "last_proxy_407_ts": 1_800_000_010.0,
+            "recreate_attempts": 1,
+            "recreate_notified_ts": 0.0,
+        },
+    )
+    ctrl_407 = EnsureController(
+        cfg,
+        store,
+        env=stale_env,
+        tmpfs_root=tmpfs_root,
+        run_cmd=_run_inactive,
+        probe_fn=lambda _u, _h, _t: ProxyProbeResult("proxy_auth_407", 407, "proxy_auth_407"),
+        notify_fn=lambda attempts, reason: (notes.append((attempts, reason)), True)[1],
+        clock_fn=lambda: 1_800_000_020.0,
+        sleep_fn=lambda _s: None,
+    )
+    d_blk1 = ctrl_407.ensure()
+    d_blk2 = ctrl_407.ensure()
+    assert d_blk1.action == "backoff_blocked" and d_blk1.reason == "caller_proxy_407"
+    assert d_blk2.action == "backoff_blocked" and d_blk2.reason == "caller_proxy_407"
+    assert len(notes) == 1
+    assert "p_stale" not in notes[0][1]
+    assert not any(c[0] == "systemd-run" for c in cmds)
+
+
+def test_ensure_recreate_waits_for_singleton_release_after_stop(tmp_path: Path) -> None:
+    cfg, store = _make_cfg(tmp_path)
+    store.ensure_dir()
+    tmpfs_root = tmp_path / "fake_tmpfs"
+    tmpfs_root.mkdir(mode=0o700)
+    fresh_env = {"HOME": str(tmp_path), "https_proxy": "http://u_ok:p_ok@example.com:3128"}
+    old_env = {"HOME": str(tmp_path), "https_proxy": "http://u_old:p_old@example.com:3128"}
+    store.update_dict(
+        store.paths.listener_health,
+        lambda _cur: {
+            "pid": 1234,
+            "proxy_env_fp": compute_proxy_fingerprint(old_env, store.paths.proxy_fp_key),
+            "proxy_unhealthy": True,
+            "last_proxy_407_ts": 1_800_000_000.0,
+        },
+    )
+
+    lock_path = store.paths.listener_singleton_lock
+    ready = tmp_path / "ready_rec"
+    release = tmp_path / "release_rec"
+    holder = _spawn_lock_holder(lock_path, ready, release)
+    events: list[str] = []
+    try:
+        _wait_for_file(ready)
+
+        def _run_rec(argv: Sequence[str]) -> tuple[int, str, str]:
+            if "is-active" in argv:
+                return 0, "", ""
+            if "show" in argv and "MainPID" in argv:
+                return 0, "1234\n", ""
+            if "stop" in argv:
+                events.append("stop")
+
+                # Release asynchronously AFTER stop returns to prove ensure waits before reset/run.
+                def _delayed_exit() -> None:
+                    time.sleep(0.25)
+                    events.append("lock_released")
+                    release.write_text("go", encoding="utf-8")
+
+                threading.Thread(target=_delayed_exit, daemon=True).start()
+                return 0, "", ""
+            if "reset-failed" in argv:
+                events.append("reset-failed")
+                return 0, "", ""
+            if argv[0] == "systemd-run":
+                events.append("systemd-run")
+                return 0, "", ""
+            return 0, "", ""
+
+        dec = EnsureController(
+            cfg,
+            store,
+            env=fresh_env,
+            tmpfs_root=tmpfs_root,
+            run_cmd=_run_rec,
+            probe_fn=lambda _u, _h, _t: ProxyProbeResult("ok", 200, "ok"),
+            read_proc_env_fn=lambda _pid: dict(old_env),
+            clock_fn=time.time,
+        ).ensure()
+        holder.wait(timeout=5.0)
+        assert dec.action == "recreated"
+        assert events == ["stop", "lock_released", "reset-failed", "systemd-run"]
+    finally:
+        if holder.poll() is None:
+            release.write_text("go", encoding="utf-8")
+            holder.kill()
+            holder.wait(timeout=2.0)
+
+    # Also verify timeout after stop refuses to call reset-failed / systemd-run.
+    ready2 = tmp_path / "ready_rec2"
+    release2 = tmp_path / "release_rec2"
+    holder2 = _spawn_lock_holder(lock_path, ready2, release2)
+    cmds2: list[list[str]] = []
+    now_box = [1_800_000_100.0]
+    try:
+        _wait_for_file(ready2)
+        store.update_dict(
+            store.paths.listener_health,
+            lambda cur: {
+                **cur,
+                "proxy_unhealthy": True,
+                "last_proxy_407_ts": now_box[0],
+                "recreate_backoff_until": 0.0,
+                "recreate_attempts": 0,
+            },
+        )
+
+        def _run_stuck(argv: Sequence[str]) -> tuple[int, str, str]:
+            cmds2.append(list(argv))
+            if "is-active" in argv:
+                return 0, "", ""
+            if "show" in argv and "MainPID" in argv:
+                return 0, "1234\n", ""
+            return 0, "", ""
+
+        dec_stuck = EnsureController(
+            cfg,
+            store,
+            env=fresh_env,
+            tmpfs_root=tmpfs_root,
+            run_cmd=_run_stuck,
+            probe_fn=lambda _u, _h, _t: ProxyProbeResult("ok", 200, "ok"),
+            read_proc_env_fn=lambda _pid: dict(old_env),
+            clock_fn=lambda: now_box[0],
+            sleep_fn=lambda s: now_box.__setitem__(0, now_box[0] + s),
+        ).ensure()
+        assert dec_stuck.action == "failed"
+        assert dec_stuck.reason == "singleton_lock_not_released"
+        assert not any("reset-failed" in c for c in cmds2)
+        assert not any(c[0] == "systemd-run" for c in cmds2)
+    finally:
+        release2.write_text("go", encoding="utf-8")
+        holder2.wait(timeout=5.0)
