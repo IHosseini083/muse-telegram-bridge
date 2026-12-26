@@ -26,6 +26,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Secret scanning routes through `SecretGuard` (`NAMED_SECRET_PATTERNS`) and checks known patterns only (not a guarantee against unrecognized secrets).
 - `MANIFEST.sha256` detects corruption, not tampering (no cryptographic signature); only restore trusted zips.
 
+## [2.1.1] - 2026-12-26
+
+### Fixed
+- Version parity: `telegram_bridge/__init__.py` synced with `pyproject.toml` so the in-bot updater accepts the release.
+- GitHub Release workflow with SHA256SUMS and build provenance attestation (PR #35).
+
 ## [2.1.0] - 2026-12-26
 
 ### Added
