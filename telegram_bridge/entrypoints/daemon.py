@@ -45,12 +45,15 @@ from telegram_bridge.domain.updater import (
     UpdateRuntimeOps,
     UpdateService,
 )
+from telegram_bridge.entrypoints.ensure_listener import compute_proxy_fingerprint
 from telegram_bridge.entrypoints.gateway import TelegramGateway, compute_profile_hash
 from telegram_bridge.errors import (
     ErrorClass,
     FutureSchemaError,
+    classify_api_error,
     classify_exception,
     compute_backoff_s,
+    is_proxy_auth_error,
 )
 from telegram_bridge.logging_utils import (
     PollSuppressionTracker,
@@ -123,6 +126,9 @@ class ListenerDaemon:
         self._last_error = ""
         self._last_error_class = ""
         self._consecutive_poll_timeouts = 0
+        self._consecutive_proxy_407 = 0
+        self._last_poll_ok_ts = 0.0
+        self._last_health_persist_ts = 0.0
         self._poll_loop_mono = float(self._mono())
         self._poll_in_flight = False
         self._watchdog_last_probe_mono = float(self._mono())
@@ -275,6 +281,56 @@ class ListenerDaemon:
         self._last_error = scrub_secrets(message)[:200]
         if error_class:
             self._last_error_class = error_class
+
+    def _record_listener_health(
+        self,
+        *,
+        now_ts: float | None = None,
+        ok: bool | None = None,
+        proxy_407: bool = False,
+        error_class: str = "",
+        force: bool = False,
+    ) -> None:
+        current_ts = float(now_ts if now_ts is not None else time.time())
+        if (
+            ok is True
+            and not force
+            and self._consecutive_proxy_407 == 0
+            and self._last_health_persist_ts > 0.0
+            and (current_ts - self._last_health_persist_ts) < 30.0
+        ):
+            return
+        self._last_health_persist_ts = current_ts
+        with suppress(Exception):
+            fp = compute_proxy_fingerprint(os.environ, self.store.paths.proxy_fp_key)
+            pid = os.getpid()
+            threshold = self.config.timing.proxy_407_unhealthy_threshold
+            consecutive = self._consecutive_proxy_407
+
+            def _apply(cur: dict[str, Any]) -> dict[str, Any]:
+                nxt = dict(cur)
+                nxt["pid"] = pid
+                nxt["proxy_env_fp"] = fp
+                nxt["updated_at"] = current_ts
+                if ok is True:
+                    nxt["last_poll_ok_ts"] = current_ts
+                    nxt["consecutive_proxy_407"] = 0
+                    nxt["proxy_unhealthy"] = False
+                    nxt["last_poll_error_class"] = ""
+                    nxt["recreate_attempts"] = 0
+                    nxt["recreate_backoff_until"] = 0.0
+                    nxt["recreate_notified_ts"] = 0.0
+                    nxt["recreate_exhausted"] = False
+                elif proxy_407:
+                    nxt["consecutive_proxy_407"] = consecutive
+                    nxt["last_proxy_407_ts"] = current_ts
+                    nxt["last_poll_error_class"] = ErrorClass.PROXY_AUTH.value
+                    nxt["proxy_unhealthy"] = consecutive >= threshold
+                elif error_class:
+                    nxt["last_poll_error_class"] = error_class
+                return nxt
+
+            self.store.update_dict(self.store.paths.listener_health, _apply)
 
     def _has_sensitive_unfinished_work(
         self, pending_keys: Sequence[str], current_ts: float
@@ -1001,6 +1057,26 @@ class ListenerDaemon:
             desc = str(resp.get("description") or "getUpdates failed")
             code = resp.get("error_code")
             err_class = str(resp.get("error_class") or "")
+            if (
+                err_class == ErrorClass.PROXY_AUTH.value
+                or is_proxy_auth_error(resp)
+                or classify_api_error(resp) == ErrorClass.PROXY_AUTH
+            ):
+                self._consecutive_proxy_407 += 1
+                self.set_last_error(
+                    f"getUpdates (407): {desc}", error_class=ErrorClass.PROXY_AUTH.value
+                )
+                log_event(
+                    _LOGGER,
+                    logging.WARNING,
+                    "proxy_auth_error",
+                    consecutive=self._consecutive_proxy_407,
+                    description=scrub_secrets(desc)[:160],
+                )
+                self._record_listener_health(
+                    proxy_407=True, error_class=ErrorClass.PROXY_AUTH.value, force=True
+                )
+                return False, self.config.timing.proxy_407_error_sleep_s
             if code == 401:
                 self.set_last_error(f"getUpdates (401): {desc}", error_class="auth")
                 return False, self.config.timing.auth_error_sleep_s
@@ -1024,15 +1100,19 @@ class ListenerDaemon:
             return False, None
 
         self._consecutive_poll_timeouts = 0
+        self._last_poll_ok_ts = time.time()
         with self._watchdog_lock:
             self._watchdog_strikes = 0
         if self._last_error_class in (
             ErrorClass.NETWORK_TIMEOUT.value,
             ErrorClass.TELEGRAM_5XX.value,
             ErrorClass.RATE_LIMIT.value,
+            ErrorClass.PROXY_AUTH.value,
         ):
             self._last_error = ""
             self._last_error_class = ""
+        self._record_listener_health(now_ts=self._last_poll_ok_ts, ok=True)
+        self._consecutive_proxy_407 = 0
 
         raw_updates = resp.get("result")
         updates = raw_updates if isinstance(raw_updates, list) else []
@@ -1229,6 +1309,7 @@ class ListenerDaemon:
         """Start background maintenance threads and run the sole getUpdates loop."""
         self.config.validate_runtime()
         self.store.ensure_dir()
+        self._record_listener_health(force=True)
         configure_logging(
             log_file=self.store.paths.bridge_log,
             max_bytes=self.config.limits.log_max_bytes,

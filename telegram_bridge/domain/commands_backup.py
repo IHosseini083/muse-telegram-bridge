@@ -5,8 +5,9 @@ from __future__ import annotations
 import html
 import logging
 import re
+import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -19,12 +20,14 @@ from telegram_bridge.config import (
     MAX_BACKUP_KEEP_N,
     MIN_BACKUP_INTERVAL_HOURS,
     MIN_BACKUP_KEEP_N,
+    BridgeConfig,
 )
 from telegram_bridge.domain.backup import (
     BackupService,
     ImportResult,
     compute_next_due_ts,
     format_backup_timestamps,
+    format_elapsed_duration,
     format_size_bytes,
     list_stored_backups,
 )
@@ -37,6 +40,7 @@ from telegram_bridge.logging_utils import get_logger, log_event
 from telegram_bridge.models import ButtonRows, InboxItem
 from telegram_bridge.presentation.i18n import bidi_ltr, format_digits, t
 from telegram_bridge.presentation.keyboards import build_keyboard
+from telegram_bridge.state.store import StateStore
 
 _LOGGER = get_logger("telegram_bridge.backup.commands")
 
@@ -365,6 +369,144 @@ def render_backup_list(
     return body, rows
 
 
+def render_backup_status(
+    service: BackupService,
+    store: StateStore,
+    config: BridgeConfig,
+    lang: str,
+    *,
+    get_last_error: Callable[[], str] | None = None,
+    now_ts: float | None = None,
+) -> tuple[str, ButtonRows]:
+    """Render honest live `/backup status` with run stage, last backup, schedule & reachability."""
+    current_ts = float(service._clock() if now_ts is None else now_ts)
+    bcfg = service.get_config()
+    tz_name = str(bcfg["timezone"] or DEFAULT_BACKUP_TIMEZONE)
+
+    active = service.get_active_run()
+    if active is not None:
+        stage_raw = str(active.get("stage") or "running")
+        if stage_raw not in ("starting", "scanning", "compressing", "uploading"):
+            stage_raw = "running"
+        stage_lbl = t(f"backup.stage.{stage_raw}", lang)
+        tier_raw = str(active.get("tier") or bcfg["tier"])
+        tier_lbl = t(f"backup.tier.{tier_raw if tier_raw in ('vital', 'full') else 'vital'}", lang)
+        started_raw = active.get("started_at")
+        started_ts = float(started_raw) if isinstance(started_raw, (int, float)) else current_ts
+        started_str = format_backup_timestamps(started_ts, tz_name).human_with_tz(lang)
+        elapsed_str = format_elapsed_duration(max(0.0, current_ts - started_ts), lang)
+        file_count = active.get("file_count")
+        if isinstance(file_count, int) and not isinstance(file_count, bool):
+            state_str = t(
+                "backup.status.state_running_files",
+                lang,
+                stage=stage_lbl,
+                count=format_digits(file_count, lang),
+                tier=tier_lbl,
+                started=started_str,
+                elapsed=elapsed_str,
+            )
+        else:
+            state_str = t(
+                "backup.status.state_running",
+                lang,
+                stage=stage_lbl,
+                tier=tier_lbl,
+                started=started_str,
+                elapsed=elapsed_str,
+            )
+    else:
+        disabled_note = "" if service.is_enabled() else t("backup.status.disabled_note", lang)
+        state_str = t("backup.status.state_idle", lang, disabled_note=disabled_note)
+
+    last_info = service.get_last_success_info()
+    if last_info is not None and float(last_info.get("ts") or 0.0) > 0.0:
+        last_ts = float(last_info["ts"])
+        li_ts = format_backup_timestamps(last_ts, tz_name)
+        last_tier = str(last_info.get("tier") or bcfg["tier"])
+        last_tier_lbl = t(
+            f"backup.tier.{last_tier if last_tier in ('vital', 'full') else 'vital'}", lang
+        )
+        raw_size = last_info.get("size_bytes")
+        size_part = (
+            f" · {bidi_ltr(format_size_bytes(int(raw_size)))}"
+            if isinstance(raw_size, (int, float))
+            else ""
+        )
+        last_str = (
+            f"{li_ts.human_with_tz(lang)} ({bidi_ltr(li_ts.gregorian_iso)}) — "
+            f"{last_tier_lbl}{size_part}"
+        )
+    else:
+        last_str = t("backup.status.last_none", lang)
+
+    sched_str = format_schedule_summary(bcfg, lang)
+    due_ts = compute_next_due_ts(bcfg, now_ts=current_ts)
+    if due_ts is not None:
+        nxt_info = format_backup_timestamps(due_ts, tz_name)
+        next_str = f"{nxt_info.human_with_tz(lang)} ({bidi_ltr(nxt_info.gregorian_iso)})"
+    else:
+        next_str = t("backup.schedule.next_none", lang)
+
+    health = store.read_dict(store.paths.listener_health)
+    loop_age = store.file_age(store.paths.loop_heartbeat, current_ts)
+    last_err = (get_last_error() if get_last_error is not None else "") or ""
+    last_err_class = str(health.get("last_poll_error_class") or "")
+    last_poll_ok_ts = float(health.get("last_poll_ok_ts") or 0.0)
+    last_407_ts = float(health.get("last_proxy_407_ts") or 0.0)
+    proxy_unhealthy = bool(health.get("proxy_unhealthy")) and (last_407_ts >= last_poll_ok_ts)
+
+    if proxy_unhealthy or "407" in last_err or last_err_class == "proxy_auth":
+        reach_str = t("backup.status.reach.proxy_407", lang)
+    elif loop_age is not None and loop_age <= config.timing.loop_hb_stale_s:
+        if (
+            last_poll_ok_ts > 0.0
+            and (current_ts - last_poll_ok_ts) <= config.timing.loop_hb_stale_s
+        ):
+            reach_str = t(
+                "backup.status.reach.poll_ok",
+                lang,
+                ago=format_elapsed_duration(max(0.0, current_ts - last_poll_ok_ts), lang),
+            )
+        elif last_err:
+            reach_str = t(
+                "backup.status.reach.degraded",
+                lang,
+                reason=bidi_ltr(html.escape(last_err[:80])),
+            )
+        else:
+            reach_str = t("backup.status.reach.active_no_ts", lang)
+    elif last_err:
+        reach_str = t(
+            "backup.status.reach.degraded",
+            lang,
+            reason=bidi_ltr(html.escape(last_err[:80])),
+        )
+    else:
+        reach_str = t("backup.status.reach.stale", lang)
+
+    body = t(
+        "backup.status.title",
+        lang,
+        state=state_str,
+        last_backup=last_str,
+        schedule=sched_str,
+        next_run=next_str,
+        reachability=reach_str,
+    )
+    buttons: ButtonRows = [
+        [
+            {"text": t("backup.status.btn.refresh", lang), "data": "bkp:status"},
+            {"text": t("backup.schedule.btn.now", lang), "data": "bkp:run:vital"},
+        ],
+        [
+            {"text": t("panel.btn.backup", lang), "data": "bkp:sch:view"},
+            {"text": t("backup.schedule.btn.list", lang), "data": "bkp:list:0"},
+        ],
+    ]
+    return body, buttons
+
+
 class BackupCommands:
     """Handles `/backup`, NL schedule confirmation, custom hours input, and `bkp:` callbacks."""
 
@@ -422,18 +564,56 @@ class BackupCommands:
         )
         return updated
 
+    def _launch_manual_backup(
+        self,
+        chat_id: int | str,
+        tier: str,
+        lang: str,
+        *,
+        reply_to: int | str | None = None,
+    ) -> None:
+        svc = self.service
+        if self.ctx.config.sync_bg:
+            svc.run_backup(chat_id, tier=tier, scheduled=False, lang=lang, reply_to=reply_to)
+            return
+
+        def _worker() -> None:
+            try:
+                svc.run_backup(chat_id, tier=tier, scheduled=False, lang=lang, reply_to=reply_to)
+            except Exception as exc:
+                log_event(
+                    _LOGGER,
+                    logging.ERROR,
+                    "backup_failed",
+                    scheduled=False,
+                    error=str(exc)[:160],
+                )
+
+        threading.Thread(target=_worker, name="tg-backup-manual", daemon=True).start()
+
     def _cmd_backup(
-        self, _msg: Mapping[str, Any], chat_id: int | str, args: str, lang: str
+        self, msg: Mapping[str, Any], chat_id: int | str, args: str, lang: str
     ) -> list[InboxItem]:
         svc = self.service
+        reply_to = msg.get("message_id")
         stripped = args.strip()
         if not stripped or stripped.lower() == "vital":
-            svc.run_backup(chat_id, tier="vital", scheduled=False, lang=lang)
+            self._launch_manual_backup(chat_id, "vital", lang, reply_to=reply_to)
             return []
         parts = stripped.split()
         sub = parts[0].lower()
         if sub == "full" and len(parts) == 1:
-            svc.run_backup(chat_id, tier="full", scheduled=False, lang=lang)
+            self._launch_manual_backup(chat_id, "full", lang, reply_to=reply_to)
+            return []
+        if sub == "status" and len(parts) == 1:
+            body, buttons = render_backup_status(
+                svc,
+                self.ctx.store,
+                self.ctx.config,
+                lang,
+                get_last_error=self.ctx.get_last_error,
+            )
+            self.ctx.send_local(chat_id, body, buttons=buttons)
             return []
         if sub == "list":
             body, buttons = render_backup_list(svc, lang, page=0)
@@ -623,10 +803,20 @@ class BackupCommands:
             return []
 
         if tail == "run:vital":
-            svc.run_backup(chat_id, tier="vital", scheduled=False, lang=lang)
+            self._launch_manual_backup(chat_id, "vital", lang, reply_to=None)
             return []
         if tail == "run:full":
-            svc.run_backup(chat_id, tier="full", scheduled=False, lang=lang)
+            self._launch_manual_backup(chat_id, "full", lang, reply_to=None)
+            return []
+        if tail == "status":
+            body, buttons = render_backup_status(
+                svc,
+                self.ctx.store,
+                self.ctx.config,
+                lang,
+                get_last_error=self.ctx.get_last_error,
+            )
+            self._edit_or_send(chat_id, msg_id, body, buttons)
             return []
         if tail.startswith("split:"):
             svc.send_split_backup(chat_id, tail[6:], lang)

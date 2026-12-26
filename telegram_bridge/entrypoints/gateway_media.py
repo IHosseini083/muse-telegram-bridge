@@ -192,6 +192,7 @@ class GatewayMedia:
         title: str | None = None,
         length: int | None = None,
         emoji: str | None = None,
+        silent: bool = False,
     ) -> ApiResponse:
         """Upload media (photo/video/animation/document/voice/audio/video_note/sticker)."""
         task_id = task if task is not None else reply_to
@@ -243,6 +244,8 @@ class GatewayMedia:
                 self.thinking.finalize_bubble(chat_id, th_state, outcome="completed")
 
             extra: dict[str, Any] = {}
+            if silent:
+                extra["disable_notification"] = True
             overflow_caption: str | None = None
             supports_caption = kind in (
                 "photo",

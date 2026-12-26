@@ -340,6 +340,12 @@ class BridgeTiming:
     backup_min_interval_s: float = 1.0  # Per-chat backup flood-safety spacing
     backup_restore_ttl_s: float = 600.0  # 10 min TTL for staged restore confirmations
     backup_nl_confirm_ttl_s: float = 600.0  # 10 min TTL for NL schedule confirmations
+    proxy_probe_timeout_s: float = 5.0
+    proxy_407_error_sleep_s: float = 15.0
+    proxy_407_unhealthy_threshold: int = 2
+    proxy_recreate_base_backoff_s: float = 30.0
+    proxy_recreate_max_backoff_s: float = 300.0
+    proxy_recreate_max_attempts: int = 3
 
 
 @dataclass(frozen=True, slots=True)
@@ -621,6 +627,14 @@ class BridgePaths:
     @property
     def backup_run_lock(self) -> Path:
         return self.state_dir / "backup_run.lock"
+
+    @property
+    def listener_health(self) -> Path:
+        return self.state_dir / "listener_health.json"
+
+    @property
+    def proxy_fp_key(self) -> Path:
+        return self.state_dir / "proxy_fp.key"
 
 
 def validate_api_host(
