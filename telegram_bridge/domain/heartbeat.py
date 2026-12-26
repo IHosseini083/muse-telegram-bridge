@@ -1199,10 +1199,6 @@ class HeartbeatService:
             return HealthDiagnosis(
                 "telegram_outage", "verdict.auth_error", "diag.fault.telegram_outage"
             )
-        if last_error_class == ErrorClass.PROXY_AUTH.value:
-            return HealthDiagnosis(
-                "telegram_outage", "verdict.proxy_auth_error", "diag.fault.telegram_outage"
-            )
         if last_error_class == ErrorClass.CONFLICT.value:
             return HealthDiagnosis(
                 "telegram_outage", "verdict.conflict", "diag.fault.telegram_outage"

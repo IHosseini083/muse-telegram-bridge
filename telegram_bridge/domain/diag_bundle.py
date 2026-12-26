@@ -84,21 +84,6 @@ def build_redacted_diag_bundle(
             "update_check_interval_hours",
         )
     }
-    raw_backup = settings.get("backup")
-    if isinstance(raw_backup, dict):
-        redacted_settings["backup"] = {
-            k: raw_backup.get(k)
-            for k in (
-                "enabled",
-                "schedule_mode",
-                "interval_hours",
-                "keep_n",
-                "send_zip",
-                "tier",
-                "timezone",
-            )
-            if k in raw_backup
-        }
 
     state_files: list[dict[str, Any]] = []
     if store.paths.state_dir.exists():

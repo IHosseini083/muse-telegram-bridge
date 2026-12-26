@@ -61,8 +61,8 @@ ALLOWED_LITERAL_EMAILS_BY_FILE: dict[str, frozenset[str]] = {
 # Synthetic test tokens strictly confined to tests/.
 ALLOWED_TEST_TOKENS: frozenset[str] = frozenset(
     {
-        "123456789:" + "AAEabcdefghijklmnopqrstuvwxyz0123",
-        "123456789:" + "AAEabcdefghijklmnopqrstuvwxyz012-",
+        "123456789:AAEabcdefghijklmnopqrstuvwxyz0123",
+        "123456789:AAEabcdefghijklmnopqrstuvwxyz012-",
         "99999:SURROGATE_TOKEN_VALUE",
     }
 )

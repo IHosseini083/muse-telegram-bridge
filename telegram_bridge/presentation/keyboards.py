@@ -29,8 +29,6 @@ from telegram_bridge.config import (
     UPDATE_CHECK_INTERVAL_CHOICES,
     VOICE_REPLY_MODES,
     TelegramLimits,
-    is_backup_enabled,
-    is_backup_env_disabled,
     is_ephemeral_env_disabled,
     is_rich_env_disabled,
     is_stream_env_disabled,
@@ -128,7 +126,6 @@ def build_panel_buttons(lang: str = DEFAULT_LOCALE) -> ButtonRows:
         ],
         [
             {"text": t("panel.btn.schedules", lang), "data": "sch:list"},
-            {"text": t("panel.btn.backup", lang), "data": "bkp:sch:view"},
         ],
     ]
 
@@ -746,24 +743,6 @@ def build_settings_buttons(
                     ),
                     "data": "set:auto_topic",
                 }
-            ],
-            [
-                {
-                    "text": (
-                        t("settings.backup_locked", ui_lang)
-                        if is_backup_env_disabled()
-                        else t(
-                            "settings.backup",
-                            ui_lang,
-                            on=_on(is_backup_enabled(settings)),
-                        )
-                    ),
-                    "data": "set:backup_enabled",
-                },
-                {
-                    "text": t("panel.btn.backup", ui_lang),
-                    "data": "bkp:sch:view",
-                },
             ],
             [{"text": t("settings.btn.back", ui_lang), "data": "set:sec:main"}],
         ]

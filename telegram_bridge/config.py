@@ -110,36 +110,6 @@ QUIET_HOUR_CHOICES: tuple[str, ...] = (
 )
 LENGTH_CHOICES: tuple[str, ...] = ("short", "normal", "detailed")
 
-DEFAULT_BACKUP_ENABLED: bool = True
-DEFAULT_BACKUP_TIMEZONE: str = "UTC"
-DEFAULT_BACKUP_SCHEDULE_MODE: Literal["off", "interval", "daily", "weekly"] = "off"
-DEFAULT_BACKUP_INTERVAL_HOURS: int = 24
-MIN_BACKUP_INTERVAL_HOURS: int = 1
-MAX_BACKUP_INTERVAL_HOURS: int = 720
-BACKUP_INTERVAL_CHOICES: tuple[int, ...] = (6, 12, 24, 48)
-DEFAULT_BACKUP_DAILY_TIME: str = "03:00"
-BACKUP_DAILY_TIME_CHOICES: tuple[str, ...] = (
-    "00:00",
-    "03:00",
-    "06:00",
-    "09:00",
-    "12:00",
-    "18:00",
-    "21:00",
-    "23:00",
-)
-DEFAULT_BACKUP_WEEKLY_DAY: int = 4  # Python weekday: 0=Mon..6=Sun; 4=Friday
-DEFAULT_BACKUP_WEEKLY_TIME: str = "03:00"
-DEFAULT_BACKUP_KEEP_N: int = 7
-MIN_BACKUP_KEEP_N: int = 1
-MAX_BACKUP_KEEP_N: int = 100
-BACKUP_KEEP_N_CHOICES: tuple[int, ...] = (3, 5, 7, 14, 30)
-DEFAULT_BACKUP_SEND_ZIP: bool = True
-DEFAULT_BACKUP_TIER: Literal["vital", "full"] = "vital"
-BACKUP_LATE_THRESHOLD_S: float = 300.0
-BACKUP_SCHEDULE_MODES: tuple[str, ...] = ("off", "interval", "daily", "weekly")
-BACKUP_TIERS: tuple[str, ...] = ("vital", "full")
-
 _HOSTNAME_RE = re.compile(r"^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
 _CREDENTIAL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 _UPDATE_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
@@ -337,15 +307,6 @@ class BridgeTiming:
     transcript_ttl_s: float = 86400.0  # 24h TTL for voice transcript echo action records
     asleep_ack_cooldown_s: float = 300.0  # Rate-limit quiet-mode asleep queued acks (1/5 min)
     dashboard_refresh_interval_s: float = 30.0  # Min seconds between pinned dashboard edits
-    backup_min_interval_s: float = 1.0  # Per-chat backup flood-safety spacing
-    backup_restore_ttl_s: float = 600.0  # 10 min TTL for staged restore confirmations
-    backup_nl_confirm_ttl_s: float = 600.0  # 10 min TTL for NL schedule confirmations
-    proxy_probe_timeout_s: float = 5.0
-    proxy_407_error_sleep_s: float = 15.0
-    proxy_407_unhealthy_threshold: int = 2
-    proxy_recreate_base_backoff_s: float = 30.0
-    proxy_recreate_max_backoff_s: float = 300.0
-    proxy_recreate_max_attempts: int = 3
 
 
 @dataclass(frozen=True, slots=True)
@@ -616,30 +577,6 @@ class BridgePaths:
     def probe105_status(self) -> Path:
         return self.state_dir / "probe105_status.json"
 
-    @property
-    def backup_state(self) -> Path:
-        return self.state_dir / "backup_state.json"
-
-    @property
-    def backup_staging_dir(self) -> Path:
-        return self.state_dir / "backup_staging"
-
-    @property
-    def backup_run_lock(self) -> Path:
-        return self.state_dir / "backup_run.lock"
-
-    @property
-    def listener_health(self) -> Path:
-        return self.state_dir / "listener_health.json"
-
-    @property
-    def listener_singleton_lock(self) -> Path:
-        return self.state_dir / "listener.singleton.lock"
-
-    @property
-    def proxy_fp_key(self) -> Path:
-        return self.state_dir / "proxy_fp.key"
-
 
 def validate_api_host(
     host: str,
@@ -740,7 +677,6 @@ class BridgeConfig:
     allow_custom_update_repo: bool = False
     install_dir: Path = field(default_factory=lambda: Path(__file__).resolve().parent.parent)
     state_dir: Path = field(default_factory=lambda: Path(os.path.expanduser(DEFAULT_STATE_DIR)))
-    muse_home: Path = field(default_factory=Path.home)
     sync_bg: bool = False
     cli_mode: bool = False
     limits: TelegramLimits = field(default_factory=TelegramLimits)
@@ -856,7 +792,6 @@ class BridgeConfig:
             "history_retention_days": DEFAULT_HISTORY_RETENTION_DAYS,
             "archive_retention_days": DEFAULT_ARCHIVE_RETENTION_DAYS,
             "dead_letter_retention_days": DEFAULT_DEAD_LETTER_RETENTION_DAYS,
-            "backup": cast(Any, default_backup_settings(self.timezone or DEFAULT_BACKUP_TIMEZONE)),
         }
 
     def default_settings(self) -> dict[str, Any]:
@@ -926,10 +861,6 @@ class BridgeConfig:
             if raw_install_dir
             else Path(__file__).resolve().parent.parent
         )
-        raw_muse_home = (
-            os.environ.get("TG_MUSE_HOME") or str(local.get("muse_home") or "")
-        ).strip()
-        muse_home = Path(os.path.expanduser(raw_muse_home)) if raw_muse_home else Path.home()
         raw_cli_roots_env = os.environ.get("TG_ALLOWED_CLI_ROOTS", "").strip()
         if raw_cli_roots_env:
             allowed_cli_roots = tuple(
@@ -962,7 +893,6 @@ class BridgeConfig:
             allow_custom_update_repo=allow_custom_update_repo,
             install_dir=install_dir,
             state_dir=Path(os.path.expanduser(final_state_raw)),
-            muse_home=muse_home,
             sync_bg=sync_bg,
             cli_mode=cli_mode,
         )
@@ -1249,140 +1179,3 @@ def normalize_digest_max_per_day(value: Any) -> int:
     else:
         return DEFAULT_DIGEST_MAX_PER_DAY
     return max(1, min(20, val))
-
-
-def default_backup_settings(timezone: str = DEFAULT_BACKUP_TIMEZONE) -> dict[str, Any]:
-    """Return a fresh copy of the default `settings.backup` dictionary."""
-    tz_clean = (timezone or "").strip() or DEFAULT_BACKUP_TIMEZONE
-    try:
-        validate_timezone(tz_clean)
-    except ValidationError:
-        tz_clean = DEFAULT_BACKUP_TIMEZONE
-    return {
-        "enabled": DEFAULT_BACKUP_ENABLED,
-        "schedule_mode": DEFAULT_BACKUP_SCHEDULE_MODE,
-        "interval_hours": DEFAULT_BACKUP_INTERVAL_HOURS,
-        "daily_time": DEFAULT_BACKUP_DAILY_TIME,
-        "weekly_day": DEFAULT_BACKUP_WEEKLY_DAY,
-        "weekly_time": DEFAULT_BACKUP_WEEKLY_TIME,
-        "keep_n": DEFAULT_BACKUP_KEEP_N,
-        "send_zip": DEFAULT_BACKUP_SEND_ZIP,
-        "tier": DEFAULT_BACKUP_TIER,
-        "timezone": tz_clean,
-        "last_success_ts": 0.0,
-        "last_scheduled_ts": 0.0,
-        "schedule_armed_ts": 0.0,
-        "last_abort_ts": 0.0,
-        "last_abort_due_ts": 0.0,
-    }
-
-
-def is_backup_env_disabled() -> bool:
-    """Return True when TG_NO_BACKUP=1 hard-overrides settings.backup.enabled."""
-    return os.environ.get("TG_NO_BACKUP", "").strip() == "1"
-
-
-def _normalize_bounded_int(value: Any, fallback: int, *, low: int, high: int) -> int:
-    if isinstance(value, bool):
-        return fallback
-    if isinstance(value, int):
-        val = value
-    elif isinstance(value, str) and value.strip():
-        cleaned = value.strip().translate(_PERSIAN_ARABIC_DIGITS_CFG)
-        if not cleaned.isdigit():
-            return fallback
-        val = int(cleaned)
-    else:
-        return fallback
-    return max(low, min(high, val))
-
-
-def _normalize_backup_hhmm(value: Any, fallback: str) -> str:
-    if not isinstance(value, str):
-        return fallback
-    cleaned = value.strip().translate(_PERSIAN_ARABIC_DIGITS_CFG)
-    parts = cleaned.split(":", 1)
-    if len(parts) != 2 or not (parts[0].isdigit() and parts[1].isdigit()):
-        return fallback
-    hour, minute = int(parts[0]), int(parts[1])
-    if not (0 <= hour <= 23 and 0 <= minute <= 59):
-        return fallback
-    return f"{hour:02d}:{minute:02d}"
-
-
-def _normalize_non_negative_float(value: Any, fallback: float = 0.0) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return fallback
-    val = float(value)
-    return val if val >= 0.0 else fallback
-
-
-def normalize_backup_settings(
-    raw: Any,
-    *,
-    fallback_tz: str = DEFAULT_BACKUP_TIMEZONE,
-) -> dict[str, Any]:
-    """Normalize and safely default a persisted `settings.backup` dictionary."""
-    base = default_backup_settings(fallback_tz)
-    if not isinstance(raw, Mapping):
-        return base
-
-    enabled = normalize_bool_setting(raw.get("enabled"), DEFAULT_BACKUP_ENABLED)
-    raw_mode = str(raw.get("schedule_mode") or DEFAULT_BACKUP_SCHEDULE_MODE).strip().lower()
-    schedule_mode = raw_mode if raw_mode in BACKUP_SCHEDULE_MODES else DEFAULT_BACKUP_SCHEDULE_MODE
-    interval_hours = _normalize_bounded_int(
-        raw.get("interval_hours"),
-        DEFAULT_BACKUP_INTERVAL_HOURS,
-        low=MIN_BACKUP_INTERVAL_HOURS,
-        high=MAX_BACKUP_INTERVAL_HOURS,
-    )
-    daily_time = _normalize_backup_hhmm(raw.get("daily_time"), DEFAULT_BACKUP_DAILY_TIME)
-    weekly_day = _normalize_bounded_int(
-        raw.get("weekly_day"),
-        DEFAULT_BACKUP_WEEKLY_DAY,
-        low=0,
-        high=6,
-    )
-    weekly_time = _normalize_backup_hhmm(raw.get("weekly_time"), DEFAULT_BACKUP_WEEKLY_TIME)
-    keep_n = _normalize_bounded_int(
-        raw.get("keep_n"),
-        DEFAULT_BACKUP_KEEP_N,
-        low=MIN_BACKUP_KEEP_N,
-        high=MAX_BACKUP_KEEP_N,
-    )
-    send_zip = normalize_bool_setting(raw.get("send_zip"), DEFAULT_BACKUP_SEND_ZIP)
-    raw_tier = str(raw.get("tier") or DEFAULT_BACKUP_TIER).strip().lower()
-    tier = raw_tier if raw_tier in BACKUP_TIERS else DEFAULT_BACKUP_TIER
-
-    tz_raw = raw.get("timezone")
-    tz_val = str(tz_raw).strip() if isinstance(tz_raw, str) and tz_raw.strip() else base["timezone"]
-    try:
-        validate_timezone(tz_val)
-    except ValidationError:
-        tz_val = base["timezone"]
-
-    return {
-        "enabled": enabled,
-        "schedule_mode": schedule_mode,
-        "interval_hours": interval_hours,
-        "daily_time": daily_time,
-        "weekly_day": weekly_day,
-        "weekly_time": weekly_time,
-        "keep_n": keep_n,
-        "send_zip": send_zip,
-        "tier": tier,
-        "timezone": tz_val,
-        "last_success_ts": _normalize_non_negative_float(raw.get("last_success_ts"), 0.0),
-        "last_scheduled_ts": _normalize_non_negative_float(raw.get("last_scheduled_ts"), 0.0),
-        "schedule_armed_ts": _normalize_non_negative_float(raw.get("schedule_armed_ts"), 0.0),
-        "last_abort_ts": _normalize_non_negative_float(raw.get("last_abort_ts"), 0.0),
-        "last_abort_due_ts": _normalize_non_negative_float(raw.get("last_abort_due_ts"), 0.0),
-    }
-
-
-def is_backup_enabled(settings: Mapping[str, Any]) -> bool:
-    """Return True when backup is allowed by both env kill-switch and settings.backup.enabled."""
-    if is_backup_env_disabled():
-        return False
-    cfg = normalize_backup_settings(settings.get("backup"))
-    return bool(cfg["enabled"])

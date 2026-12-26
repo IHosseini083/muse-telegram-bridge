@@ -29,7 +29,6 @@ class FakeTransport:
         self.uploads: list[tuple[str, int | str, str, Path, dict[str, Any]]] = []
         self.albums: list[tuple[int | str, list[dict[str, Any]], list[Path], dict[str, Any]]] = []
         self.downloads: list[tuple[str, Path]] = []
-        self.file_blobs: dict[str, bytes] = {}
         self.responses: dict[str, list[ApiResponse]] = {}
         self.bot_commands: dict[str, list[dict[str, Any]]] = {}
         self._msg_seq = 9000
@@ -115,10 +114,8 @@ class FakeTransport:
 
     def download_file(self, file_id: str, out_path: Path) -> ApiResponse:
         self.downloads.append((file_id, out_path))
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        blob = self.file_blobs.get(file_id, b"fake-bytes")
-        out_path.write_bytes(blob)
-        return {"ok": True, "path": str(out_path), "bytes": len(blob)}
+        out_path.write_bytes(b"fake-bytes")
+        return {"ok": True, "path": str(out_path), "bytes": 10}
 
 
 @dataclass
@@ -132,15 +129,12 @@ class BridgeEnv:
 
 @pytest.fixture
 def bridge_env(tmp_path: Path) -> BridgeEnv:
-    fake_home = tmp_path / "muse_home"
-    fake_home.mkdir(parents=True, exist_ok=True)
     cfg = BridgeConfig(
         owner_id=FAKE_OWNER_ID,
         bot_username=FAKE_BOT_USERNAME,
         bot_id=FAKE_BOT_ID,
         timezone="Asia/Tehran",
         state_dir=tmp_path / "state",
-        muse_home=fake_home,
         sync_bg=True,
         cli_mode=False,
     )

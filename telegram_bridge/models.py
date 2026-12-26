@@ -215,26 +215,6 @@ class ApprovalRecord(TypedDict, total=False):
     notified_at: float
 
 
-class BackupSettings(TypedDict, total=False):
-    """Persisted memory backup configuration and scheduling state under `settings.backup`."""
-
-    enabled: bool
-    schedule_mode: str
-    interval_hours: int
-    daily_time: str
-    weekly_day: int
-    weekly_time: str
-    keep_n: int
-    send_zip: bool
-    tier: str
-    timezone: str
-    last_success_ts: float
-    last_scheduled_ts: float
-    schedule_armed_ts: float
-    last_abort_ts: float
-    last_abort_due_ts: float
-
-
 class UserSettings(TypedDict, total=False):
     """Merged user settings stored in `settings.json`."""
 
@@ -288,7 +268,6 @@ class UserSettings(TypedDict, total=False):
     history_retention_days: int
     archive_retention_days: int
     dead_letter_retention_days: int
-    backup: BackupSettings
 
 
 class ApiResult(TypedDict, total=False):

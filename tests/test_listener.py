@@ -109,7 +109,7 @@ def run_suite() -> list[str]:
         stranger_updates: list[dict[str, Any]] = [
             msg(stranger),
             msg(stranger, "/menu"),
-            msg(stranger, "123456789:" + "AAEabcdefghijklmnopqrstuvwxyz0123"),
+            msg(stranger, "123456789:AAEabcdefghijklmnopqrstuvwxyz0123"),
             msg(stranger, "", voice={"file_id": "v"}),
             {
                 "update_id": 1,
@@ -192,7 +192,7 @@ def run_suite() -> list[str]:
         # secret guard
         calls.clear()
         items = listener.dispatch(
-            msg(owner, "token 123456789:" + "AAEabcdefghijklmnopqrstuvwxyz0123", mid=21)
+            msg(owner, "token 123456789:AAEabcdefghijklmnopqrstuvwxyz0123", mid=21)
         )
         check("secret redacted stub", bool(items) and items[0]["text"] == "[REDACTED-SECRET]")
         check("secret deleteMessage", any(c[0] == "deleteMessage" for c in calls))

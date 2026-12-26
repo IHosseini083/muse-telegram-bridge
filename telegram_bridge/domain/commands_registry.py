@@ -8,7 +8,6 @@ from typing import Any
 
 from telegram_bridge.config import BridgeConfig
 from telegram_bridge.domain.approvals import ApprovalService
-from telegram_bridge.domain.backup import BackupService
 from telegram_bridge.domain.digest import DigestService
 from telegram_bridge.domain.heartbeat import HeartbeatService
 from telegram_bridge.domain.language import LanguageService
@@ -145,7 +144,6 @@ class CommandContext:
     updater: Any = None
     scheduler: ScheduleService | None = None
     semantic_index: LocalSemanticIndex | None = None
-    backup: BackupService | None = None
 
 
 CommandFn = Callable[[Mapping[str, Any], int | str, str, str], list[InboxItem]]
