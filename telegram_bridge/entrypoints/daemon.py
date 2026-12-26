@@ -8,6 +8,7 @@ import queue
 import re
 import signal
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -65,6 +66,7 @@ from telegram_bridge.logging_utils import (
 from telegram_bridge.models import InboxItem
 from telegram_bridge.presentation.i18n import bidi_ltr, t
 from telegram_bridge.presentation.keyboards import build_keyboard, build_update_buttons
+from telegram_bridge.state.locking import try_file_lock
 from telegram_bridge.state.metrics import MetricsStore
 from telegram_bridge.state.store import _IDEMPOTENCY_TTL_S, StateStore
 from telegram_bridge.transport.client import TelegramClient
@@ -1076,6 +1078,17 @@ class ListenerDaemon:
                 self._record_listener_health(
                     proxy_407=True, error_class=ErrorClass.PROXY_AUTH.value, force=True
                 )
+                restart_threshold = max(2, int(self.config.timing.proxy_407_unhealthy_threshold))
+                if self._consecutive_proxy_407 >= restart_threshold:
+                    log_event(
+                        _LOGGER,
+                        logging.WARNING,
+                        "proxy_auth_self_restart",
+                        consecutive=self._consecutive_proxy_407,
+                    )
+                    self._spawn_ensure_listener()
+                    self.request_stop()
+                    return False, 0.0
                 return False, self.config.timing.proxy_407_error_sleep_s
             if code == 401:
                 self.set_last_error(f"getUpdates (401): {desc}", error_class="auth")
@@ -1305,10 +1318,40 @@ class ListenerDaemon:
         self.sync_profile_on_startup()
         return notice_due
 
+    def _spawn_ensure_listener(self) -> bool:
+        """Spawn detached `bin/ensure-listener.sh` if present; suppress OSError."""
+        script = self.config.install_dir / "bin" / "ensure-listener.sh"
+        if not script.is_file():
+            return False
+        try:
+            subprocess.Popen(  # noqa: S603
+                ["bash", str(script)],  # noqa: S607
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+                env=dict(os.environ),
+            )
+            return True
+        except OSError:
+            return False
+
     def run_forever(self) -> None:
-        """Start background maintenance threads and run the sole getUpdates loop."""
+        """Validate runtime, acquire singleton lock for process lifetime, and run daemon."""
         self.config.validate_runtime()
         self.store.ensure_dir()
+        with try_file_lock(self.store.paths.listener_singleton_lock) as acquired:
+            if not acquired:
+                log_event(
+                    _LOGGER,
+                    logging.WARNING,
+                    "listener_singleton_held",
+                    pid=os.getpid(),
+                )
+                return
+            self._run_forever_locked()
+
+    def _run_forever_locked(self) -> None:
+        """Start background maintenance threads and run the sole getUpdates loop."""
         self._record_listener_health(force=True)
         configure_logging(
             log_file=self.store.paths.bridge_log,

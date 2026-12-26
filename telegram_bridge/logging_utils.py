@@ -143,6 +143,8 @@ EVENT_TAXONOMY: frozenset[str] = frozenset(
         "backup_coalesced",
         "backup_rate_limited",
         "proxy_auth_error",
+        "proxy_auth_self_restart",
+        "listener_singleton_held",
         "listener_recreate_triggered",
         "listener_recreate_backoff",
         "listener_recreate_failed",

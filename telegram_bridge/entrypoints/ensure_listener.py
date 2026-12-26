@@ -36,7 +36,7 @@ from typing import Any, Literal
 from telegram_bridge.config import BridgeConfig
 from telegram_bridge.logging_utils import get_logger, log_event, scrub_secrets
 from telegram_bridge.presentation.i18n import format_digits, t
-from telegram_bridge.state.locking import ensure_private_dir, set_private_mode
+from telegram_bridge.state.locking import ensure_private_dir, set_private_mode, try_file_lock
 from telegram_bridge.state.store import StateStore
 from telegram_bridge.transport.client import TelegramClient
 
@@ -99,7 +99,16 @@ _HEARTBEAT_STALE_S: float = 45.0
 _STARTUP_GRACE_S: float = 15.0
 _MAIN_PID_WAIT_S: float = 3.0
 _MAIN_PID_POLL_S: float = 0.05
+_EXTERNAL_UNHEALTHY_LOCK_WAIT_S: float = 20.0
+_RECREATE_LOCK_WAIT_S: float = 12.0
+_LOCK_POLL_S: float = 0.1
 _O_NOFOLLOW: int = getattr(os, "O_NOFOLLOW", 0)
+
+
+def singleton_lock_held(lock_path: Path) -> bool:
+    """Return True if the listener singleton lock is currently held by another process/thread."""
+    with try_file_lock(lock_path) as acquired:
+        return not acquired
 
 
 @dataclass(frozen=True, slots=True)
@@ -511,6 +520,136 @@ class EnsureController:
                 return 0
             self._sleep(_MAIN_PID_POLL_S)
 
+    def _wait_for_singleton_release(self, timeout_s: float) -> bool:
+        deadline = self._clock() + max(0.0, float(timeout_s))
+        while True:
+            if not singleton_lock_held(self.store.paths.listener_singleton_lock):
+                return True
+            remaining = deadline - self._clock()
+            if remaining <= 0.0:
+                return False
+            self._sleep(min(_LOCK_POLL_S, remaining))
+
+    def _evaluate_proxy_recreate_guard(
+        self,
+        *,
+        health: Mapping[str, Any],
+        caller_proxy: str,
+        caller_fp: str,
+        unit_is_407: bool,
+        hb_stale: bool,
+        reason: str,
+        now: float,
+    ) -> EnsureDecision | None:
+        if not caller_proxy and not unit_is_407 and not hb_stale:
+            return EnsureDecision(
+                action="noop",
+                exit_code=0,
+                reason="caller_no_proxy_keep_healthy",
+            )
+        caller_probe = (
+            self._probe(
+                caller_proxy,
+                self.config.api_host,
+                float(self.config.timing.proxy_probe_timeout_s),
+            )
+            if caller_proxy
+            else ProxyProbeResult(status="no_proxy", http_status=None, detail="no_proxy")
+        )
+        if caller_probe.status == "proxy_auth_407":
+            if not unit_is_407:
+                log_event(
+                    _LOGGER,
+                    logging.WARNING,
+                    "listener_recreate_backoff",
+                    reason="caller_proxy_407_keep_healthy",
+                )
+                return EnsureDecision(
+                    action="noop",
+                    exit_code=0,
+                    reason="caller_proxy_407_keep_healthy",
+                )
+            attempts = int(health.get("recreate_attempts") or 0)
+            self._maybe_notify_once(max(1, attempts), "caller_proxy_407", now)
+            log_event(
+                _LOGGER,
+                logging.WARNING,
+                "listener_recreate_backoff",
+                reason="caller_proxy_407",
+                attempts=attempts,
+            )
+            return EnsureDecision(
+                action="backoff_blocked",
+                exit_code=1,
+                reason="caller_proxy_407",
+                attempts=attempts,
+            )
+        if caller_probe.status == "unreachable" and not unit_is_407 and not hb_stale:
+            return EnsureDecision(
+                action="noop",
+                exit_code=0,
+                reason="caller_proxy_unreachable_keep_healthy",
+            )
+
+        last_rec_fp = str(health.get("last_recreate_fp") or "")
+        caller_valid = caller_probe.status in ("ok", "no_proxy")
+        attempts = int(health.get("recreate_attempts") or 0)
+        backoff_until = float(health.get("recreate_backoff_until") or 0.0)
+        if caller_valid and last_rec_fp and caller_fp != last_rec_fp:
+            self.store.update_dict(
+                self.store.paths.listener_health,
+                lambda cur: {
+                    **cur,
+                    "recreate_attempts": 0,
+                    "recreate_backoff_until": 0.0,
+                    "recreate_notified_ts": 0.0,
+                    "recreate_exhausted": False,
+                },
+            )
+            return None
+        if now < backoff_until:
+            log_event(
+                _LOGGER,
+                logging.INFO,
+                "listener_recreate_backoff",
+                reason=reason,
+                attempts=attempts,
+                remaining_s=round(backoff_until - now, 1),
+            )
+            return EnsureDecision(
+                action="backoff",
+                exit_code=1 if health.get("recreate_exhausted") else 0,
+                reason=reason,
+                attempts=attempts,
+                backoff_s=backoff_until - now,
+            )
+        if attempts >= self.config.timing.proxy_recreate_max_attempts:
+            cooldown = float(self.config.timing.proxy_recreate_max_backoff_s)
+            self.store.update_dict(
+                self.store.paths.listener_health,
+                lambda cur: {
+                    **cur,
+                    "recreate_exhausted": True,
+                    "recreate_backoff_until": now + cooldown,
+                },
+            )
+            self._maybe_notify_once(attempts, reason, now)
+            log_event(
+                _LOGGER,
+                logging.ERROR,
+                "listener_recreate_failed",
+                reason=reason,
+                attempts=attempts,
+            )
+            return EnsureDecision(
+                action="exhausted",
+                exit_code=1,
+                reason=reason,
+                attempts=attempts,
+                backoff_s=cooldown,
+            )
+        return None
+
     def ensure(self, *, force_recreate: bool = False) -> EnsureDecision:
         """Verify listener health & proxy freshness; recreate safely if stale or 407."""
         now = float(self._clock())
@@ -518,26 +657,54 @@ class EnsureController:
         caller_fp = compute_proxy_fingerprint(self.env, self.store.paths.proxy_fp_key)
         caller_proxy = self._caller_proxy_url()
         health = self.store.read_dict(self.store.paths.listener_health)
+        last_407_ts = float(health.get("last_proxy_407_ts") or 0.0)
+        last_ok_ts = float(health.get("last_poll_ok_ts") or 0.0)
+        health_proxy_unhealthy = bool(health.get("proxy_unhealthy")) and (last_407_ts >= last_ok_ts)
 
         is_active_rc, _out, _err = self._systemctl("is-active", "--quiet", self.unit)
         is_active = is_active_rc == 0
         reason = "inactive"
 
-        if is_active and force_recreate:
+        if not is_active:
+            if singleton_lock_held(self.store.paths.listener_singleton_lock):
+                if not health_proxy_unhealthy:
+                    return EnsureDecision(action="noop", exit_code=0, reason="external_listener")
+                if not self._wait_for_singleton_release(_EXTERNAL_UNHEALTHY_LOCK_WAIT_S):
+                    log_event(
+                        _LOGGER,
+                        logging.ERROR,
+                        "listener_recreate_failed",
+                        reason="singleton_lock_not_released",
+                        attempts=int(health.get("recreate_attempts") or 0),
+                    )
+                    return EnsureDecision(
+                        action="failed",
+                        exit_code=1,
+                        reason="singleton_lock_not_released",
+                    )
+            if health_proxy_unhealthy:
+                reason = "proxy_407"
+                guard_dec = self._evaluate_proxy_recreate_guard(
+                    health=health,
+                    caller_proxy=caller_proxy,
+                    caller_fp=caller_fp,
+                    unit_is_407=True,
+                    hb_stale=True,
+                    reason=reason,
+                    now=now,
+                )
+                if guard_dec is not None:
+                    return guard_dec
+        elif force_recreate:
             reason = "force_recreate"
-        elif is_active:
+        else:
             hb_ts = _read_hb_ts(self.store.paths.listener_heartbeat)
             hb_stale = (now - hb_ts) >= _HEARTBEAT_STALE_S
             main_pid = self._get_main_pid()
             health_pid_raw = health.get("pid")
             health_pid = int(health_pid_raw) if isinstance(health_pid_raw, (int, float)) else 0
             pid_matches = health_pid in (0, main_pid) or main_pid == 0
-
-            last_407_ts = float(health.get("last_proxy_407_ts") or 0.0)
-            last_ok_ts = float(health.get("last_poll_ok_ts") or 0.0)
-            unit_is_407 = (
-                bool(health.get("proxy_unhealthy")) and pid_matches and (last_407_ts >= last_ok_ts)
-            )
+            unit_is_407 = health_proxy_unhealthy and pid_matches
 
             unit_proxy_env = self._read_proc_env(main_pid) if main_pid > 0 else None
             if unit_proxy_env is not None:
@@ -556,118 +723,34 @@ class EnsureController:
                 reason = "heartbeat_stale"
             else:
                 reason = "proxy_407" if unit_is_407 else "proxy_env_stale"
-                if not caller_proxy and not unit_is_407 and not hb_stale:
-                    return EnsureDecision(
-                        action="noop",
-                        exit_code=0,
-                        reason="caller_no_proxy_keep_healthy",
-                    )
-                caller_probe = (
-                    self._probe(
-                        caller_proxy,
-                        self.config.api_host,
-                        float(self.config.timing.proxy_probe_timeout_s),
-                    )
-                    if caller_proxy
-                    else ProxyProbeResult(status="no_proxy", http_status=None, detail="no_proxy")
+                guard_dec = self._evaluate_proxy_recreate_guard(
+                    health=health,
+                    caller_proxy=caller_proxy,
+                    caller_fp=caller_fp,
+                    unit_is_407=unit_is_407,
+                    hb_stale=hb_stale,
+                    reason=reason,
+                    now=now,
                 )
-                if caller_probe.status == "proxy_auth_407":
-                    if not unit_is_407:
-                        log_event(
-                            _LOGGER,
-                            logging.WARNING,
-                            "listener_recreate_backoff",
-                            reason="caller_proxy_407_keep_healthy",
-                        )
-                        return EnsureDecision(
-                            action="noop",
-                            exit_code=0,
-                            reason="caller_proxy_407_keep_healthy",
-                        )
-                    attempts = int(health.get("recreate_attempts") or 0)
-                    self._maybe_notify_once(max(1, attempts), "caller_proxy_407", now)
-                    log_event(
-                        _LOGGER,
-                        logging.WARNING,
-                        "listener_recreate_backoff",
-                        reason="caller_proxy_407",
-                        attempts=attempts,
-                    )
-                    return EnsureDecision(
-                        action="backoff_blocked",
-                        exit_code=1,
-                        reason="caller_proxy_407",
-                        attempts=attempts,
-                    )
-                if caller_probe.status == "unreachable" and not unit_is_407 and not hb_stale:
-                    return EnsureDecision(
-                        action="noop",
-                        exit_code=0,
-                        reason="caller_proxy_unreachable_keep_healthy",
-                    )
-
-                last_rec_fp = str(health.get("last_recreate_fp") or "")
-                caller_valid = caller_probe.status in ("ok", "no_proxy")
-                attempts = int(health.get("recreate_attempts") or 0)
-                backoff_until = float(health.get("recreate_backoff_until") or 0.0)
-                if caller_valid and last_rec_fp and caller_fp != last_rec_fp:
-                    attempts = 0
-                    backoff_until = 0.0
-                    self.store.update_dict(
-                        self.store.paths.listener_health,
-                        lambda cur: {
-                            **cur,
-                            "recreate_attempts": 0,
-                            "recreate_backoff_until": 0.0,
-                            "recreate_notified_ts": 0.0,
-                            "recreate_exhausted": False,
-                        },
-                    )
-                elif now < backoff_until:
-                    log_event(
-                        _LOGGER,
-                        logging.INFO,
-                        "listener_recreate_backoff",
-                        reason=reason,
-                        attempts=attempts,
-                        remaining_s=round(backoff_until - now, 1),
-                    )
-                    return EnsureDecision(
-                        action="backoff",
-                        exit_code=1 if health.get("recreate_exhausted") else 0,
-                        reason=reason,
-                        attempts=attempts,
-                        backoff_s=backoff_until - now,
-                    )
-                elif attempts >= self.config.timing.proxy_recreate_max_attempts:
-                    cooldown = float(self.config.timing.proxy_recreate_max_backoff_s)
-                    self.store.update_dict(
-                        self.store.paths.listener_health,
-                        lambda cur: {
-                            **cur,
-                            "recreate_exhausted": True,
-                            "recreate_backoff_until": now + cooldown,
-                        },
-                    )
-                    self._maybe_notify_once(attempts, reason, now)
-                    log_event(
-                        _LOGGER,
-                        logging.ERROR,
-                        "listener_recreate_failed",
-                        reason=reason,
-                        attempts=attempts,
-                    )
-                    return EnsureDecision(
-                        action="exhausted",
-                        exit_code=1,
-                        reason=reason,
-                        attempts=attempts,
-                        backoff_s=cooldown,
-                    )
+                if guard_dec is not None:
+                    return guard_dec
 
         is_proxy_recreate = reason in ("proxy_407", "proxy_env_stale")
         if is_active:
             self._systemctl("stop", self.unit)
+            if not self._wait_for_singleton_release(_RECREATE_LOCK_WAIT_S):
+                log_event(
+                    _LOGGER,
+                    logging.ERROR,
+                    "listener_recreate_failed",
+                    reason="singleton_lock_not_released",
+                    attempts=int(health.get("recreate_attempts") or 0),
+                )
+                return EnsureDecision(
+                    action="failed",
+                    exit_code=1,
+                    reason="singleton_lock_not_released",
+                )
         self._systemctl("reset-failed", self.unit)
 
         envfile = write_tmpfs_envfile(self.env, tmpfs_root=self.tmpfs_root)

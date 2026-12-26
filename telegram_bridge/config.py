@@ -633,6 +633,10 @@ class BridgePaths:
         return self.state_dir / "listener_health.json"
 
     @property
+    def listener_singleton_lock(self) -> Path:
+        return self.state_dir / "listener.singleton.lock"
+
+    @property
     def proxy_fp_key(self) -> Path:
         return self.state_dir / "proxy_fp.key"
 
