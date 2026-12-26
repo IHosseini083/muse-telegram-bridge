@@ -54,8 +54,10 @@ from telegram_bridge.errors import classify_api_error
 from telegram_bridge.logging_utils import get_logger, log_event, scrub_secrets
 from telegram_bridge.models import ButtonRows
 from telegram_bridge.presentation.i18n import bidi_ltr, format_digits, t, to_persian_digits
+from telegram_bridge.presentation.keyboards import build_keyboard
 from telegram_bridge.state.locking import ensure_private_dir, set_private_mode, try_file_lock
 from telegram_bridge.state.store import StateStore, _fsync_dir
+from telegram_bridge.transport.client import is_quiet_time
 from telegram_bridge.transport.protocol import ApiResponse, TelegramTransport
 from telegram_bridge.tz import format_tz_label, format_utc_offset, validate_timezone
 
@@ -316,6 +318,21 @@ class ExportResult:
     secret_hits: tuple[SecretHit, ...] = ()
     error: str = ""
     created_at_ts: float = 0.0
+    partial_file_exists: bool = False
+
+
+def format_elapsed_duration(seconds: float, lang: str) -> str:
+    """Format elapsed seconds compactly without inventing percentages."""
+    secs = max(0, int(seconds))
+    mins, rem_s = divmod(secs, 60)
+    hrs, rem_m = divmod(mins, 60)
+    if hrs > 0:
+        raw = f"{hrs}h {rem_m:02d}m"
+    elif mins > 0:
+        raw = f"{mins}m {rem_s:02d}s"
+    else:
+        raw = f"{secs}s"
+    return bidi_ltr(raw) if lang == "fa" else raw
 
 
 @dataclass(frozen=True, slots=True)
@@ -876,11 +893,15 @@ def export_backup_zip(
     schedules_md: str = "",
     now_ts: float | None = None,
     secret_guard: SecretGuard | None = None,
+    on_stage: Callable[[str, int | None], None] | None = None,
 ) -> ExportResult:
     """Build a verified, secret-scanned, atomic backup zip for `muse_home`."""
     eff_tier = tier if tier in BACKUP_TIERS else "vital"
     current_ts = time.time() if now_ts is None else float(now_ts)
     out_dir = output_dir if output_dir is not None else backup_dir_for_home(muse_home)
+
+    if on_stage is not None:
+        on_stage("scanning", None)
 
     collected = collect_backup_files(muse_home, tier=eff_tier)
     # Reserve slots for README.md, SCHEDULES.md, EXPORT.json, MANIFEST.sha256.
@@ -962,6 +983,9 @@ def export_backup_zip(
             created_at_ts=current_ts,
         )
 
+    if on_stage is not None:
+        on_stage("compressing", len(data_entries))
+
     code_files = sorted(name for name, raw in data_entries.items() if is_code_file(name, raw))
     readme_bytes = _render_archive_readme(ts_info, eff_tier).encode("utf-8")
     export_meta: dict[str, Any] = {
@@ -992,11 +1016,13 @@ def export_backup_zip(
     try:
         zip_size = _write_zip_atomic(target_path, all_entries)
     except OSError as exc:
+        partial_exists = target_path.exists() or any(out_dir.glob(f".{filename}.tmp.*"))
         return ExportResult(
             ok=False,
             tier=eff_tier,
             error=f"write_failed:{exc}",
             created_at_ts=current_ts,
+            partial_file_exists=partial_exists,
         )
 
     return ExportResult(
@@ -1655,6 +1681,8 @@ class BackupService:
         self._clock = clock_fn
         self._sleep = sleep_fn
         self._run_lock = threading.Lock()
+        self._status_lock = threading.Lock()
+        self._active_run: dict[str, Any] | None = None
         self._rate_lock = threading.Lock()
         self._last_chat_op_ts: dict[str, float] = {}
         self._blocked_until_by_chat: dict[str, float] = {}
@@ -1684,6 +1712,105 @@ class BackupService:
 
     def _read_state(self) -> dict[str, Any]:
         return self.store.read_dict(self.store.paths.backup_state)
+
+    def _is_quiet_now(self, now_ts: float) -> bool:
+        now_dt = datetime.fromtimestamp(float(now_ts), ZoneInfo("UTC"))
+        return is_quiet_time(
+            self.store.get_settings(),
+            default_tz=self.config.timezone,
+            now_dt=now_dt,
+        )
+
+    def _set_active_run(self, info: dict[str, Any] | None) -> None:
+        with self._status_lock:
+            self._active_run = dict(info) if info is not None else None
+        self.store.update_dict(
+            self.store.paths.backup_state,
+            lambda cur: {**cur, "active_run": dict(info) if info is not None else None},
+        )
+
+    def get_active_run(self) -> dict[str, Any] | None:
+        """Return metadata for the currently active backup run, or None when idle."""
+        with self._status_lock:
+            if self._active_run is not None:
+                return dict(self._active_run)
+        if not self._run_lock.locked():
+            with try_file_lock(self.store.paths.backup_run_lock) as acquired:
+                if acquired:
+                    return None
+        raw = self._read_state().get("active_run")
+        return dict(raw) if isinstance(raw, Mapping) and raw.get("running") else None
+
+    def get_last_success_info(self) -> dict[str, Any] | None:
+        """Return metadata for the most recent successful backup, if known."""
+        raw = self._read_state().get("last_success")
+        if isinstance(raw, Mapping) and float(raw.get("ts") or 0.0) > 0.0:
+            return dict(raw)
+        bcfg = self.get_config()
+        last_ts = float(bcfg.get("last_success_ts") or 0.0)
+        stored = list_stored_backups(self.muse_home)
+        if stored:
+            newest = stored[0]
+            return {
+                "ts": last_ts if last_ts > 0.0 else newest.mtime_ts,
+                "size_bytes": newest.size_bytes,
+                "tier": newest.tier,
+                "filename": newest.name,
+            }
+        if last_ts > 0.0:
+            return {"ts": last_ts, "size_bytes": None, "tier": str(bcfg["tier"]), "filename": ""}
+        return None
+
+    def _edit_or_send_status(
+        self,
+        chat_id: int | str,
+        status_msg_id: int | None,
+        text: str,
+        *,
+        buttons: ButtonRows | None = None,
+        silent: bool = True,
+    ) -> int | None:
+        if isinstance(status_msg_id, int) and not isinstance(status_msg_id, bool):
+            markup = build_keyboard(
+                buttons if buttons is not None else [], limits=self.config.limits
+            )
+            res = self.transport.call(
+                "editMessageText",
+                {
+                    "chat_id": chat_id,
+                    "message_id": status_msg_id,
+                    "text": text,
+                    "parse_mode": "HTML",
+                    "reply_markup": markup,
+                },
+                no_log=True,
+            )
+            if res.get("ok"):
+                return status_msg_id
+        send_res = self._send_local(chat_id, text, buttons=buttons, silent=silent)
+        raw_res = send_res.get("result")
+        if isinstance(raw_res, Mapping):
+            mid = raw_res.get("message_id")
+            if isinstance(mid, int) and not isinstance(mid, bool):
+                return mid
+        return status_msg_id
+
+    def _format_coalesced_message(self, ui_lang: str) -> str:
+        active = self.get_active_run()
+        bcfg = self.get_config()
+        tz_name = str(bcfg["timezone"] or DEFAULT_BACKUP_TIMEZONE)
+        started_raw = active.get("started_at") if isinstance(active, Mapping) else None
+        if isinstance(started_raw, (int, float)) and float(started_raw) > 0.0:
+            started_str = format_backup_timestamps(float(started_raw), tz_name).human_with_tz(
+                ui_lang
+            )
+        else:
+            started_str = "—"
+        stage_raw = str((active or {}).get("stage") or "running")
+        if stage_raw not in ("starting", "scanning", "compressing", "uploading"):
+            stage_raw = "running"
+        stage_lbl = t(f"backup.stage.{stage_raw}", ui_lang)
+        return t("backup.already_running", ui_lang, started=started_str, stage=stage_lbl)
 
     def _try_acquire_rate(self, chat_id: int | str, now_ts: float) -> bool:
         ckey = str(chat_id)
@@ -1721,6 +1848,8 @@ class BackupService:
         chat_id: int | str,
         file_path: Path,
         caption: str,
+        *,
+        silent: bool = False,
     ) -> ApiResponse:
         if self._send_media is not None:
             return self._send_media(
@@ -1730,13 +1859,17 @@ class BackupService:
                 caption=caption,
                 no_log=True,
                 no_thinking=True,
+                silent=silent,
             )
+        fields: dict[str, Any] = {"caption": caption, "parse_mode": "HTML"}
+        if silent:
+            fields["disable_notification"] = True
         return self.transport.upload_file(
             "sendDocument",
             chat_id,
             "document",
             file_path,
-            {"caption": caption, "parse_mode": "HTML"},
+            fields,
             no_log=True,
         )
 
@@ -1823,6 +1956,7 @@ class BackupService:
         due_ts: float | None = None,
         lang: str | None = None,
         now_ts: float | None = None,
+        reply_to: int | str | None = None,
     ) -> BackupRunResult:
         """Build, prune, and deliver a Muse memory backup zip with coalescing & rate safety."""
         ui_lang = lang or self.language.resolve()
@@ -1831,14 +1965,19 @@ class BackupService:
 
         if not self.is_enabled():
             if not scheduled:
-                self._send_local(chat_id, t("backup.disabled", ui_lang))
+                self._send_local(chat_id, t("backup.disabled", ui_lang), reply_to=reply_to)
             return BackupRunResult(ok=False, disabled=True, error="disabled")
 
         current_ts = self._clock() if now_ts is None else float(now_ts)
         if not self._run_lock.acquire(blocking=False):
             log_event(_LOGGER, logging.INFO, "backup_coalesced", scheduled=scheduled)
             if not scheduled:
-                self._send_local(chat_id, t("backup.already_running", ui_lang))
+                self._send_local(
+                    chat_id,
+                    self._format_coalesced_message(ui_lang),
+                    reply_to=reply_to,
+                    silent=True,
+                )
             return BackupRunResult(ok=False, coalesced=True, error="already_running")
 
         try:
@@ -1846,11 +1985,16 @@ class BackupService:
                 if not locked:
                     log_event(_LOGGER, logging.INFO, "backup_coalesced", scheduled=scheduled)
                     if not scheduled:
-                        self._send_local(chat_id, t("backup.already_running", ui_lang))
+                        self._send_local(
+                            chat_id,
+                            self._format_coalesced_message(ui_lang),
+                            reply_to=reply_to,
+                            silent=True,
+                        )
                     return BackupRunResult(ok=False, coalesced=True, error="already_running")
                 if not scheduled and not self._try_acquire_rate(chat_id, current_ts):
                     log_event(_LOGGER, logging.INFO, "backup_rate_limited", source="local")
-                    self._send_local(chat_id, t("backup.rate_limited", ui_lang))
+                    self._send_local(chat_id, t("backup.rate_limited", ui_lang), reply_to=reply_to)
                     return BackupRunResult(ok=False, rate_limited=True, error="rate_limited")
                 return self._execute_backup_locked(
                     chat_id,
@@ -1860,6 +2004,7 @@ class BackupService:
                     due_ts=due_ts,
                     ui_lang=ui_lang,
                     current_ts=current_ts,
+                    reply_to=reply_to,
                 )
         finally:
             self._run_lock.release()
@@ -1874,28 +2019,134 @@ class BackupService:
         due_ts: float | None,
         ui_lang: str,
         current_ts: float,
+        reply_to: int | str | None = None,
     ) -> BackupRunResult:
         bcfg = self.get_config()
         eff_tier = tier if tier in BACKUP_TIERS else str(bcfg["tier"])
+        tier_lbl = t(f"backup.tier.{eff_tier}", ui_lang)
         tz_name = str(bcfg["timezone"] or DEFAULT_BACKUP_TIMEZONE)
-        sched_md = render_schedules_manifest(self.store, bcfg, tz_name, now_ts=current_ts)
+        quiet_now = self._is_quiet_now(current_ts)
+        status_msg_id: int | None = None
+        last_status_text: list[str] = [""]
 
-        exp = export_backup_zip(
-            self.muse_home,
-            tier=eff_tier,
-            tz_name=tz_name,
-            schedules_md=sched_md,
-            now_ts=current_ts,
-            secret_guard=self.secret_guard,
+        self._set_active_run(
+            {
+                "running": True,
+                "stage": "starting",
+                "tier": eff_tier,
+                "scheduled": scheduled,
+                "started_at": current_ts,
+                "file_count": None,
+            }
         )
-        if not exp.ok:
-            if exp.secret_hits:
+        try:
+            if not scheduled:
+                with contextlib.suppress(Exception):
+                    self.transport.call(
+                        "sendChatAction",
+                        {"chat_id": chat_id, "action": "typing"},
+                        no_log=True,
+                    )
+                ack_text = t("backup.progress.ack", ui_lang, tier=tier_lbl)
+                ack_res = self._send_local(
+                    chat_id,
+                    ack_text,
+                    reply_to=reply_to,
+                    silent=True,
+                )
+                last_status_text[0] = ack_text
+                raw_res = ack_res.get("result")
+                if isinstance(raw_res, Mapping):
+                    mid = raw_res.get("message_id")
+                    if isinstance(mid, int) and not isinstance(mid, bool):
+                        status_msg_id = mid
+
+            def _on_stage(stage: str, file_count: int | None) -> None:
+                nonlocal status_msg_id
+                self._set_active_run(
+                    {
+                        "running": True,
+                        "stage": stage,
+                        "tier": eff_tier,
+                        "scheduled": scheduled,
+                        "started_at": current_ts,
+                        "file_count": file_count,
+                    }
+                )
+                if scheduled:
+                    return
+                elapsed_str = format_elapsed_duration(max(0.0, self._clock() - current_ts), ui_lang)
+                if stage == "scanning":
+                    txt = t(
+                        "backup.progress.scanning",
+                        ui_lang,
+                        tier=tier_lbl,
+                        elapsed=elapsed_str,
+                    )
+                elif stage == "compressing":
+                    txt = t(
+                        "backup.progress.compressing",
+                        ui_lang,
+                        tier=tier_lbl,
+                        count=format_digits(file_count or 0, ui_lang),
+                        elapsed=elapsed_str,
+                    )
+                else:
+                    return
+                if txt != last_status_text[0]:
+                    status_msg_id = self._edit_or_send_status(
+                        chat_id, status_msg_id, txt, silent=True
+                    )
+                    last_status_text[0] = txt
+
+            sched_md = render_schedules_manifest(self.store, bcfg, tz_name, now_ts=current_ts)
+            exp = export_backup_zip(
+                self.muse_home,
+                tier=eff_tier,
+                tz_name=tz_name,
+                schedules_md=sched_md,
+                now_ts=current_ts,
+                secret_guard=self.secret_guard,
+                on_stage=_on_stage,
+            )
+            if not exp.ok:
+                if exp.secret_hits:
+                    log_event(
+                        _LOGGER,
+                        logging.WARNING,
+                        "backup_secret_aborted",
+                        scheduled=scheduled,
+                        hits=len(exp.secret_hits),
+                    )
+                    if scheduled:
+                        self.store.update_backup_settings(
+                            {
+                                "last_abort_ts": current_ts,
+                                "last_abort_due_ts": due_ts if due_ts is not None else current_ts,
+                            }
+                        )
+                    abort_txt = t(
+                        "backup.secret_abort.export",
+                        ui_lang,
+                        total=format_digits(len(exp.secret_hits), ui_lang),
+                        hits=format_secret_hits(exp.secret_hits),
+                    )
+                    if scheduled:
+                        self._send_local(chat_id, abort_txt, silent=True)
+                    else:
+                        self._edit_or_send_status(chat_id, status_msg_id, abort_txt, silent=True)
+                    return BackupRunResult(
+                        ok=False,
+                        secret_aborted=True,
+                        export=exp,
+                        error=exp.error,
+                    )
                 log_event(
                     _LOGGER,
-                    logging.WARNING,
-                    "backup_secret_aborted",
+                    logging.ERROR,
+                    "backup_failed",
                     scheduled=scheduled,
-                    hits=len(exp.secret_hits),
+                    error=scrub_secrets(exp.error)[:160],
                 )
                 if scheduled:
                     self.store.update_backup_settings(
@@ -1904,118 +2155,162 @@ class BackupService:
                             "last_abort_due_ts": due_ts if due_ts is not None else current_ts,
                         }
                     )
+                partial_note = t(
+                    "backup.failed.partial_present"
+                    if exp.partial_file_exists
+                    else "backup.failed.no_partial",
+                    ui_lang,
+                )
+                fail_txt = t(
+                    "backup.failed",
+                    ui_lang,
+                    reason=bidi_ltr(html.escape(exp.error[:120])),
+                    partial_note=partial_note,
+                )
+                if scheduled:
+                    self._send_local(chat_id, fail_txt, silent=True)
+                else:
+                    self._edit_or_send_status(chat_id, status_msg_id, fail_txt, silent=True)
+                return BackupRunResult(ok=False, export=exp, error=exp.error)
+
+            assert exp.path is not None
+            pruned = tuple(prune_backups(self.muse_home, int(bcfg["keep_n"])))
+            if pruned:
+                log_event(_LOGGER, logging.INFO, "backup_pruned", count=len(pruned))
+            patch: dict[str, Any] = {"last_success_ts": current_ts, "last_abort_due_ts": 0.0}
+            if scheduled:
+                patch["last_scheduled_ts"] = current_ts
+            self.store.update_backup_settings(patch)
+            self.store.update_dict(
+                self.store.paths.backup_state,
+                lambda cur: {
+                    **cur,
+                    "last_success": {
+                        "ts": current_ts,
+                        "size_bytes": exp.zip_bytes,
+                        "file_count": exp.file_count,
+                        "tier": eff_tier,
+                        "filename": exp.filename,
+                    },
+                },
+            )
+            log_event(
+                _LOGGER,
+                logging.INFO,
+                "backup_created",
+                tier=eff_tier,
+                files=exp.file_count,
+                bytes=exp.zip_bytes,
+                scheduled=scheduled,
+                late=is_late,
+            )
+
+            ts_info = format_backup_timestamps(current_ts, tz_name)
+            caption = self._caption_for_backup(
+                ts_info=ts_info,
+                tier=eff_tier,
+                file_count=exp.file_count,
+                zip_bytes=exp.zip_bytes,
+                scheduled=scheduled,
+                is_late=is_late,
+                lang=ui_lang,
+            )
+
+            if scheduled and not bool(bcfg["send_zip"]):
                 self._send_local(
                     chat_id,
                     t(
-                        "backup.secret_abort.export",
+                        "backup.auto.notify_only",
                         ui_lang,
-                        total=format_digits(len(exp.secret_hits), ui_lang),
-                        hits=format_secret_hits(exp.secret_hits),
+                        caption=caption,
+                        name=bidi_ltr(html.escape(exp.filename)),
                     ),
+                    silent=True,
                 )
-                return BackupRunResult(
-                    ok=False,
-                    secret_aborted=True,
-                    export=exp,
-                    error=exp.error,
-                )
-            log_event(
-                _LOGGER,
-                logging.ERROR,
-                "backup_failed",
-                scheduled=scheduled,
-                error=scrub_secrets(exp.error)[:160],
-            )
-            if scheduled:
-                self.store.update_backup_settings(
-                    {
-                        "last_abort_ts": current_ts,
-                        "last_abort_due_ts": due_ts if due_ts is not None else current_ts,
-                    }
-                )
-            self._send_local(
-                chat_id,
-                t("backup.failed", ui_lang, reason=bidi_ltr(html.escape(exp.error[:120]))),
-            )
-            return BackupRunResult(ok=False, export=exp, error=exp.error)
+                return BackupRunResult(ok=True, export=exp, pruned=pruned)
 
-        assert exp.path is not None
-        pruned = tuple(prune_backups(self.muse_home, int(bcfg["keep_n"])))
-        if pruned:
-            log_event(_LOGGER, logging.INFO, "backup_pruned", count=len(pruned))
-        patch: dict[str, Any] = {"last_success_ts": current_ts, "last_abort_due_ts": 0.0}
-        if scheduled:
-            patch["last_scheduled_ts"] = current_ts
-        self.store.update_backup_settings(patch)
-        log_event(
-            _LOGGER,
-            logging.INFO,
-            "backup_created",
-            tier=eff_tier,
-            files=exp.file_count,
-            bytes=exp.zip_bytes,
-            scheduled=scheduled,
-            late=is_late,
-        )
-
-        ts_info = format_backup_timestamps(current_ts, tz_name)
-        caption = self._caption_for_backup(
-            ts_info=ts_info,
-            tier=eff_tier,
-            file_count=exp.file_count,
-            zip_bytes=exp.zip_bytes,
-            scheduled=scheduled,
-            is_late=is_late,
-            lang=ui_lang,
-        )
-
-        if scheduled and not bool(bcfg["send_zip"]):
-            self._send_local(
-                chat_id,
-                t(
-                    "backup.auto.notify_only",
-                    ui_lang,
-                    caption=caption,
-                    name=bidi_ltr(html.escape(exp.filename)),
-                ),
-            )
-            return BackupRunResult(ok=True, export=exp, pruned=pruned)
-
-        upload_limit = self.config.limits.upload_max_bytes
-        if exp.zip_bytes > upload_limit:
-            tok = self._record_oversized(exp.path, eff_tier, current_ts)
-            btns: ButtonRows = []
-            row: list[dict[str, str]] = [
-                {"text": t("backup.btn.split_send", ui_lang), "data": f"bkp:split:{tok}"}
-            ]
-            if eff_tier == "full":
-                row.insert(0, {"text": t("backup.btn.try_vital", ui_lang), "data": "bkp:run:vital"})
-            btns.append(row)  # type: ignore[arg-type]
-            self._send_local(
-                chat_id,
-                t(
+            upload_limit = self.config.limits.upload_max_bytes
+            if exp.zip_bytes > upload_limit:
+                tok = self._record_oversized(exp.path, eff_tier, current_ts)
+                btns: ButtonRows = []
+                row: list[dict[str, str]] = [
+                    {"text": t("backup.btn.split_send", ui_lang), "data": f"bkp:split:{tok}"}
+                ]
+                if eff_tier == "full":
+                    row.insert(
+                        0, {"text": t("backup.btn.try_vital", ui_lang), "data": "bkp:run:vital"}
+                    )
+                btns.append(row)  # type: ignore[arg-type]
+                over_txt = t(
                     "backup.oversized",
                     ui_lang,
                     size=bidi_ltr(format_size_bytes(exp.zip_bytes)),
                     limit=bidi_ltr(format_size_bytes(upload_limit)),
-                ),
-                buttons=btns,
-            )
-            return BackupRunResult(ok=True, oversized=True, export=exp, pruned=pruned)
+                )
+                if scheduled:
+                    self._send_local(chat_id, over_txt, buttons=btns, silent=quiet_now or True)
+                else:
+                    self._edit_or_send_status(
+                        chat_id, status_msg_id, over_txt, buttons=btns, silent=True
+                    )
+                return BackupRunResult(ok=True, oversized=True, export=exp, pruned=pruned)
 
-        res = self._upload_document(chat_id, exp.path, caption)
-        if not res.get("ok"):
-            self._handle_upload_429(chat_id, res, current_ts)
-            err_cls = str(res.get("error_class") or classify_api_error(res).value)
-            log_event(_LOGGER, logging.WARNING, "backup_failed", error_class=err_cls)
-            self._send_local(
-                chat_id,
-                t("backup.send_failed", ui_lang, reason=bidi_ltr(html.escape(err_cls))),
+            self._set_active_run(
+                {
+                    "running": True,
+                    "stage": "uploading",
+                    "tier": eff_tier,
+                    "scheduled": scheduled,
+                    "started_at": current_ts,
+                    "file_count": exp.file_count,
+                    "zip_bytes": exp.zip_bytes,
+                }
             )
-            return BackupRunResult(ok=False, export=exp, pruned=pruned, error=err_cls)
+            if not scheduled:
+                elapsed_str = format_elapsed_duration(max(0.0, self._clock() - current_ts), ui_lang)
+                up_txt = t(
+                    "backup.progress.uploading",
+                    ui_lang,
+                    tier=tier_lbl,
+                    count=format_digits(exp.file_count, ui_lang),
+                    size=bidi_ltr(format_size_bytes(exp.zip_bytes)),
+                    elapsed=elapsed_str,
+                )
+                status_msg_id = self._edit_or_send_status(
+                    chat_id, status_msg_id, up_txt, silent=True
+                )
+                last_status_text[0] = up_txt
 
-        log_event(_LOGGER, logging.INFO, "backup_sent", bytes=exp.zip_bytes, scheduled=scheduled)
-        return BackupRunResult(ok=True, export=exp, pruned=pruned)
+            res = self._upload_document(chat_id, exp.path, caption, silent=quiet_now)
+            if not res.get("ok"):
+                self._handle_upload_429(chat_id, res, current_ts)
+                err_cls = str(res.get("error_class") or classify_api_error(res).value)
+                log_event(_LOGGER, logging.WARNING, "backup_failed", error_class=err_cls)
+                sf_txt = t("backup.send_failed", ui_lang, reason=bidi_ltr(html.escape(err_cls)))
+                if scheduled:
+                    self._send_local(chat_id, sf_txt, silent=True)
+                else:
+                    self._edit_or_send_status(chat_id, status_msg_id, sf_txt, silent=True)
+                return BackupRunResult(ok=False, export=exp, pruned=pruned, error=err_cls)
+
+            if not scheduled:
+                elapsed_str = format_elapsed_duration(max(0.0, self._clock() - current_ts), ui_lang)
+                done_txt = t(
+                    "backup.progress.done",
+                    ui_lang,
+                    tier=tier_lbl,
+                    count=format_digits(exp.file_count, ui_lang),
+                    size=bidi_ltr(format_size_bytes(exp.zip_bytes)),
+                    elapsed=elapsed_str,
+                )
+                self._edit_or_send_status(chat_id, status_msg_id, done_txt, silent=True)
+
+            log_event(
+                _LOGGER, logging.INFO, "backup_sent", bytes=exp.zip_bytes, scheduled=scheduled
+            )
+            return BackupRunResult(ok=True, export=exp, pruned=pruned)
+        finally:
+            self._set_active_run(None)
 
     def send_split_backup(self, chat_id: int | str, tok: str, lang: str) -> bool:
         """Split an oversized stored backup and upload each verifiable part safely."""
