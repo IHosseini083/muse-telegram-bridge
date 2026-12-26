@@ -28,6 +28,7 @@ from telegram_bridge.config import (
     UPDATE_CHECK_INTERVAL_CHOICES,
     VOICE_REPLY_MODES,
     BridgeConfig,
+    is_backup_env_disabled,
     is_voice_env_disabled,
     normalize_bool_setting,
     normalize_digest_max_per_day,
@@ -128,6 +129,7 @@ _PERSISTENT_PREFIXES: tuple[str, ...] = (
     "pre:",
     "prf:",
     "sch:",
+    "bkp:",
 )
 
 _PRIVATE_ONLY_CALLBACK_PREFIXES: tuple[str, ...] = (
@@ -151,6 +153,7 @@ _PRIVATE_ONLY_CALLBACK_PREFIXES: tuple[str, ...] = (
     "prf:",
     "rem:",
     "sch:",
+    "bkp:",
     "undo:",
     "lang:",
     "tz:",
@@ -468,6 +471,8 @@ class CallbackHandler:
             return self._handle_reminder(chat_id, msg_id, data, msg=msg)
         if data.startswith("sch:"):
             return self._handle_schedule(chat_id, msg_id, data)
+        if data.startswith("bkp:"):
+            return self.commands.backup_cmds.handle_callback(chat_id, msg_id, data, lang)
         if data.startswith("appr:"):
             return self._handle_approval(chat_id, msg_id, data)
         if data.startswith("cred_done:"):
@@ -919,6 +924,7 @@ class CallbackHandler:
             "auto_update": "system",
             "auto_apply": "system",
             "auto_topic": "system",
+            "backup_enabled": "system",
             "wake_notice": "advanced",
             "ephemeral": "advanced",
         }
@@ -1102,6 +1108,13 @@ class CallbackHandler:
         elif key in ("auto_update", "auto_apply"):
             cur_bool = normalize_bool_setting(current.get(key), False)
             updated = self.store.update_settings({key: not cur_bool})
+        elif key == "backup_enabled":
+            if is_backup_env_disabled():
+                updated = current
+            else:
+                cur_bkp = self.commands.backup.get_config()
+                self.store.update_backup_settings({"enabled": not bool(cur_bkp["enabled"])})
+                updated = self.store.get_settings()
         elif key == "update_check_interval_hours":
             cur_h = normalize_update_check_interval_hours(
                 current.get("update_check_interval_hours")

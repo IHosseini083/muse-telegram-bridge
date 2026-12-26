@@ -15,6 +15,7 @@ from telegram_bridge.config import (
     DEFAULT_ACTIONS,
     DEFAULT_SUGGEST,
     BridgeConfig,
+    is_backup_enabled,
     is_rich_enabled,
     is_streaming_enabled,
     is_voice_env_disabled,
@@ -24,6 +25,7 @@ from telegram_bridge.config import (
 from telegram_bridge.domain.approvals import ApprovalService
 from telegram_bridge.domain.callbacks import CallbackHandler
 from telegram_bridge.domain.commands import CommandHandler, message_to_item
+from telegram_bridge.domain.commands_backup import parse_backup_schedule_intent
 from telegram_bridge.domain.language import LanguageService
 from telegram_bridge.domain.reminders import ReminderService, format_reminder_when, parse_when
 from telegram_bridge.domain.security import OwnerFirewall, SecretGuard
@@ -872,6 +874,20 @@ class UpdateRouter:
                     chat_id, int(pending_mode.get("prompt_idx", -1)), text, lang
                 )
                 return []
+            if mode_name == "backup_custom_hours":
+                prompt_id = pending_mode.get("prompt_id")
+                if isinstance(prompt_id, int):
+                    self.transport.call(
+                        "editMessageReplyMarkup",
+                        {
+                            "chat_id": chat_id,
+                            "message_id": prompt_id,
+                            "reply_markup": build_keyboard([]),
+                        },
+                        no_log=True,
+                    )
+                self.commands.backup_cmds.apply_custom_hours_input(chat_id, text, lang)
+                return []
             mode_label = (
                 t(f"mode.{mode_name}", lang)
                 if mode_name in ("image", "video", "code", "search", "summary")
@@ -907,6 +923,24 @@ class UpdateRouter:
             elif mode_name == "summary":
                 item["mode_options"] = {"target": "text"}
             return [item]
+
+        # Private owner backup zip restore (runs before document quick-menu)
+        if (
+            message.get("document")
+            and not message.get("media_group_id")
+            and not message.get("photo")
+            and chat.get("type") == "private"
+            and is_backup_enabled(self.store.get_settings())
+        ):
+            raw_doc = message.get("document")
+            if isinstance(raw_doc, Mapping) and self.commands.backup.stage_restore_document(
+                chat_id,
+                message.get("message_id"),
+                raw_doc,
+                caption,
+                lang,
+            ):
+                return []
 
         # Photo without caption (single photo, not part of an album) -> quick menu
         if (
@@ -1176,6 +1210,26 @@ class UpdateRouter:
                         reply_to=message.get("message_id"),
                     )
                     return []
+
+        # Natural-language backup schedule intent (private owner plain text only -> confirm button)
+        if (
+            text
+            and chat.get("type") == "private"
+            and not message.get("photo")
+            and not message.get("document")
+            and not message.get("video")
+            and not message.get("reply_to_message")
+            and is_backup_enabled(self.store.get_settings())
+        ):
+            parsed_bkp = parse_backup_schedule_intent(text)
+            if parsed_bkp is not None:
+                self.commands.backup_cmds.propose_nl_schedule(
+                    chat_id,
+                    parsed_bkp,
+                    lang,
+                    reply_to=message.get("message_id"),
+                )
+                return []
 
         return [message_to_item(message)]
 

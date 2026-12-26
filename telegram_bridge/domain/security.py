@@ -12,6 +12,7 @@ from typing import Any
 from telegram_bridge.config import BridgeConfig, validate_https_url
 from telegram_bridge.errors import SecurityError
 from telegram_bridge.logging_utils import (
+    NAMED_SECRET_PATTERNS,
     OUTBOUND_CONTENT_METHODS,
     SECRET_RE,
     contains_secret,
@@ -22,6 +23,7 @@ from telegram_bridge.logging_utils import (
 )
 
 __all__ = [
+    "NAMED_SECRET_PATTERNS",
     "OUTBOUND_CONTENT_METHODS",
     "SECRET_RE",
     "OwnerFirewall",
@@ -33,6 +35,7 @@ __all__ = [
 ]
 
 _LANG_SAFE_RE = re.compile(r"[^a-zA-Z0-9_+-]")
+_ASCII_RUN_RE = re.compile(rb"[\x20-\x7e]{6,}")
 
 
 class OwnerFirewall:
@@ -253,6 +256,37 @@ class SecretGuard:
         return contains_secret_in_outbound(
             method, payload, filenames=filenames, pattern=self._pattern
         )
+
+    def scan_text_patterns(self, text: str | None) -> list[tuple[str, int]]:
+        """Scan text for named secret patterns and return `(pattern_name, count)` pairs only."""
+        if not text:
+            return []
+        hits: list[tuple[str, int]] = []
+        for pat_name, rx in NAMED_SECRET_PATTERNS:
+            count = len(rx.findall(text))
+            if count > 0:
+                hits.append((pat_name, count))
+        if not hits and self._pattern is not SECRET_RE and self._pattern.search(text):
+            hits.append(("custom_secret", len(self._pattern.findall(text))))
+        return hits
+
+    def scan_bytes_patterns(self, data: bytes) -> list[tuple[str, int]]:
+        """Scan raw bytes (including ASCII runs in binary files) for named secret patterns."""
+        if not data:
+            return []
+        if b"\x00" not in data:
+            return self.scan_text_patterns(data.decode("utf-8", errors="ignore"))
+        runs = [m.group(0).decode("ascii", errors="ignore") for m in _ASCII_RUN_RE.finditer(data)]
+        utf8_text = data.decode("utf-8", errors="ignore")
+        counts: dict[str, int] = {}
+        for txt in ("\n".join(runs), utf8_text):
+            if not txt:
+                continue
+            for pat_name, count in self.scan_text_patterns(txt):
+                prev = counts.get(pat_name, 0)
+                if count > prev:
+                    counts[pat_name] = count
+        return sorted(counts.items())
 
 
 _SENSITIVE_DIR_PREFIXES: tuple[Path, ...] = (
