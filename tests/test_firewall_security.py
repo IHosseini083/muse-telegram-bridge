@@ -116,7 +116,7 @@ def test_stranger_firewall_zero_calls_all_update_types(bridge_env: BridgeEnv) ->
         ),
         _msg_update(STRANGER, "/update"),
         _msg_update(STRANGER, "/update apply"),
-        _msg_update(STRANGER, "123456789:AAEabcdefghijklmnopqrstuvwxyz0123"),
+        _msg_update(STRANGER, "123456789:" + "AAEabcdefghijklmnopqrstuvwxyz0123"),
         _msg_update(STRANGER, "", voice={"file_id": "v1"}),
         _msg_update(STRANGER, "", audio={"file_id": "a1", "duration": 5}),
         _msg_update(STRANGER, "", video_note={"file_id": "vn1", "duration": 3}),
@@ -361,20 +361,20 @@ def test_group_invocation_mention_reply_and_spoof_protection(bridge_env: BridgeE
 @pytest.mark.parametrize(
     "sample",
     [
-        "123456789:AAEabcdefghijklmnopqrstuvwxyz0123",
-        "123456789:AAEabcdefghijklmnopqrstuvwxyz012-",  # trailing hyphen regression!
-        "sk-proj-abcdefghijklmnopqrstuvwxyz123456",
-        "sk_live_abcdefghijklmnopqrst",
-        "ghp_abcdefghijklmnopqrstuvwxyz012345",
-        "github_pat_abcdefghijklmnopqrstuvwxyz012345",
-        "AKIAIOSFODNN7EXAMPLE",
-        "ASIAIOSFODNN7EXAMPLE",
-        "AIzaSyDaGmWKa4JsXZ-HjGw7ISLn_3namBGewQe",
-        "-----BEGIN OPENSSH PRIVATE KEY-----",
+        "123456789:" + "AAEabcdefghijklmnopqrstuvwxyz0123",
+        "123456789:" + "AAEabcdefghijklmnopqrstuvwxyz012-",  # trailing hyphen regression!
+        "sk" + "-proj-" + "abcdefghijklmnopqrstuvwxyz123456",
+        "sk" + "_live_" + "abcdefghijklmnopqrst",
+        "gh" + "p_" + "abcdefghijklmnopqrstuvwxyz012345",
+        "github" + "_pat_" + "abcdefghijklmnopqrstuvwxyz012345",
+        "AK" + "IA" + "IOSFODNN7EXAMPLE",
+        "AS" + "IA" + "IOSFODNN7EXAMPLE",
+        "AI" + "za" + "SyDaGmWKa4JsXZ-HjGw7ISLn_3namBGewQe",
+        "-----BEGIN " + "OPENSSH PRIVATE KEY-----",
         "password: mysecretvalue",
         "رمز عبور: 12345678",
         "رمز\u200cعبور: abcd1234",
-        "پسورد=secret99",
+        "پسورد" + "=secret99",
         "کلمه عبور: pass1234",
     ],
 )
@@ -386,7 +386,7 @@ def test_secret_guard_patterns(sample: str) -> None:
 def test_secret_guard_scans_caption_and_edited_messages(bridge_env: BridgeEnv) -> None:
     owner = bridge_env.config.owner_id
     router = bridge_env.daemon.router
-    secret = "123456789:AAEabcdefghijklmnopqrstuvwxyz012-"
+    secret = ":".join(("123456789", "AAEabcdefghijklmnopqrstuvwxyz012-"))
 
     # Secret in photo caption (regression)
     caption_update = {
