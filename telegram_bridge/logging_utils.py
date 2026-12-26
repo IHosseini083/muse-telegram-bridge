@@ -142,6 +142,11 @@ EVENT_TAXONOMY: frozenset[str] = frozenset(
         "backup_restore_rolled_back",
         "backup_coalesced",
         "backup_rate_limited",
+        "proxy_auth_error",
+        "listener_recreate_triggered",
+        "listener_recreate_backoff",
+        "listener_recreate_failed",
+        "listener_recreate_succeeded",
     }
 )
 
@@ -221,6 +226,10 @@ NAMED_SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 # Matches Telegram bot token paths, credential surrogates, API/private keys, and
 # English/Persian password/token assignments (aligned with SECRET_RE).
 _SCRUB_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(r"((?:https?|socks5h?)://)([^:@/\s\"'<>]+):([^@/\s\"'<>]+)@"),
+        r"\1[REDACTED_PROXY_AUTH]@",
+    ),
     (re.compile(r"(/file)?/bot[^/\s\"'<>]+/"), r"\1/bot[REDACTED]/"),
     (re.compile(r"\bbot\d{6,15}:[A-Za-z0-9_-]{20,}"), "bot[REDACTED]"),
     (

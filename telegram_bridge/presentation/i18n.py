@@ -127,6 +127,10 @@ FA_CATALOG: dict[str, str] = {
     "verdict.waiting_wake": "🟡 منتظر بیدار شدن Muse — پیام‌ها در صف می‌مانند.",
     "verdict.rate_limited": "🟡 تلگرام موقتاً محدودیت سرعت اعمال کرده است.",
     "verdict.auth_error": "🔴 خطای احراز هویت ربات — اتصال توکن باید دوباره انجام شود.",
+    "verdict.proxy_auth_error": (
+        "🔴 خطای احراز هویت پراکسی (۴۰۷) — اعتبارنامه پراکسی کهنه است؛ "
+        "بازسازی خودکار سرویس در حال بررسی است."
+    ),
     "verdict.conflict": f"🔴 تداخل دریافت ({LRI}409{PDI}) — مصرف‌کننده تکراری یا وب‌هوک فعال است.",
     "verdict.degraded": "🟠 اختلال موقت در ارتباط با تلگرام یا اجرای کار.",
     "verdict.dormant": "⚪️ حالت خواب طولانی (بیش از ۱۲ ساعت بدون تعامل) — نیاز به بیدار کردن دستی.",
@@ -284,6 +288,16 @@ FA_CATALOG: dict[str, str] = {
     "err.safe.unknown": "لطفاً وضعیت آخرین کار را در پنل بررسی کن.",
     "err.auth.what": "احراز هویت ربات با تلگرام ناموفق بود.",
     "err.auth.next": "توکن ربات را فقط از طریق فرم امن Muse دوباره متصل کن.",
+    "err.proxy_auth.what": "احراز هویت پراکسی خروجی ناموفق بود (خطای ۴۰۷).",
+    "err.proxy_auth.next": (
+        "اعتبارنامه پراکسی احتمالاً چرخش کرده است؛ سرویس باید با متغیرهای تازه بازسازی شود."
+    ),
+    "listener.proxy_recreate_failed": (
+        "⚠️ <b>بازسازی خودکار سرویس ناموفق بود</b>\n"
+        "تعداد تلاش: {attempts}\n"
+        f"دلیل: <code>{LRI}{{reason}}{PDI}</code>\n"
+        "سرویس پس از رسیدن به سقف تلاش متوقف شد تا حلقه ری‌استارت ایجاد نشود."
+    ),
     "err.forbidden.what": "دسترسی به این چت یا عملیات مجاز نیست.",
     "err.forbidden.next": "در چت خصوصی خودت پیام بده یا ابتدا در ربات Start را بزن.",
     "err.conflict.what": "تداخل هم‌زمانی در دریافت پیام‌ها رخ داد.",
@@ -846,6 +860,9 @@ FA_CATALOG: dict[str, str] = {
     "status.next.waiting_wake": "پیام‌ها در صف می‌مانند و وقتی Muse بیدار شود بررسی می‌شوند.",
     "status.next.rate_limited": "چند لحظه صبر کن؛ تلگرام موقتاً محدودیت سرعت گذاشته است.",
     "status.next.auth_error": "اتصال توکن ربات مشکل دارد و باید دوباره تنظیم شود.",
+    "status.next.proxy_auth_error": (
+        "اگر بازسازی خودکار سرویس ناموفق ماند، از یک شل تازه ensure-listener.sh را اجرا کن."
+    ),
     "status.next.conflict": f"تداخل دریافت ({LRI}409{PDI})؛ فقط یک شنونده باید فعال باشد.",
     "status.next.degraded": (
         "ارتباط موقتاً ناپایدار است؛ جزئیات فنی را ببین یا کمی بعد دوباره چک کن."
@@ -1305,15 +1322,65 @@ FA_CATALOG: dict[str, str] = {
     "backup.tier.vital": "ضروری",
     "backup.tier.full": "کامل",
     "backup.disabled": "⚠️ قابلیت بکاپ در حال حاضر خاموش است (تنظیمات یا متغیر محیطی).",
-    "backup.already_running": "⏳ یک بکاپ هم‌اکنون در حال اجرا است؛ درخواستت با همان اجرا یکی شد.",
+    "backup.already_running": (
+        "⏳ بکاپ در حال انجام است.\n"
+        "شروع: {started} · مرحله: {stage}\n"
+        "درخواست جدید با همان اجرا یکی شد."
+    ),
     "backup.rate_limited": "⏳ لطفاً چند لحظه صبر کن و دوباره درخواست بکاپ بده.",
-    "backup.failed": "❌ ساخت بکاپ ناموفق بود: <code>{reason}</code>",
+    "backup.failed": "❌ ساخت بکاپ ناموفق بود: <code>{reason}</code>\n{partial_note}",
+    "backup.failed.no_partial": "فایل ناقصی روی دیسک باقی نمانده است.",
+    "backup.failed.partial_present": "⚠️ فایل ناقص روی دیسک باقی مانده است؛ لطفاً بررسی کن.",
+    "backup.stage.starting": "آماده‌سازی",
+    "backup.stage.scanning": "بررسی فایل‌ها و اسکن راز",
+    "backup.stage.compressing": "فشرده‌سازی",
+    "backup.stage.uploading": "ارسال به تلگرام",
+    "backup.stage.running": "در حال اجرا",
+    "backup.progress.ack": "⏳ در حال ساخت بکاپ…\nسطح: {tier}",
+    "backup.progress.scanning": (
+        "🔍 در حال بررسی فایل‌ها و اسکن راز…\nسطح: {tier} · زمان سپری‌شده: {elapsed}"
+    ),
+    "backup.progress.compressing": (
+        "📦 در حال فشرده‌سازی {count} فایل…\nسطح: {tier} · زمان سپری‌شده: {elapsed}"
+    ),
+    "backup.progress.uploading": (
+        "📤 در حال ارسال به تلگرام…\n"
+        "سطح: {tier} · {count} فایل · حجم: {size} · زمان سپری‌شده: {elapsed}"
+    ),
+    "backup.progress.done": (
+        "✅ بکاپ ارسال شد\nسطح: {tier} · {count} فایل · حجم: {size} · مدت: {elapsed}"
+    ),
+    "backup.status.title": (
+        "📊 <b>وضعیت بکاپ حافظه</b>\n"
+        "{state}\n"
+        "آخرین بکاپ موفق: {last_backup}\n"
+        "زمان‌بندی: {schedule}\n"
+        "اجرای بعدی: {next_run}\n"
+        "سرویس/اتصال تلگرام: {reachability}"
+    ),
+    "backup.status.state_idle": "وضعیت فعلی: آماده (بیکار){disabled_note}",
+    "backup.status.state_running": (
+        "وضعیت فعلی: ⏳ در حال اجرا — {stage}\nسطح: {tier} · شروع: {started} · سپری‌شده: {elapsed}"
+    ),
+    "backup.status.state_running_files": (
+        "وضعیت فعلی: ⏳ در حال اجرا — {stage} ({count} فایل)\n"
+        "سطح: {tier} · شروع: {started} · سپری‌شده: {elapsed}"
+    ),
+    "backup.status.disabled_note": " (غیرفعال)",
+    "backup.status.last_none": "هنوز بکاپ موفقی ثبت نشده",
+    "backup.status.btn.refresh": "🔄 به‌روزرسانی",
+    "backup.status.reach.proxy_407": "🔴 خطای احراز هویت پراکسی (۴۰۷) — اعتبارنامه کهنه",
+    "backup.status.reach.poll_ok": "🟢 فعال (آخرین ارتباط موفق: {ago} پیش)",
+    "backup.status.reach.active_no_ts": "🟡 سرویس فعال است (زمان آخرین ارتباط موفق هنوز ثبت نشده)",
+    "backup.status.reach.degraded": f"🟠 اختلال گزارش‌شده: <code>{LRI}{{reason}}{PDI}</code>",
+    "backup.status.reach.stale": "🔴 ضربان سرویس کهنه یا نامشخص است",
     "backup.send_failed": (
         "❌ فایل بکاپ ساخته و ذخیره شد، اما ارسال آن به تلگرام ناموفق بود: <code>{reason}</code>"
     ),
     "backup.usage": (
         f"استفاده:\n• {LRI}/backup{PDI} — بکاپ ضروری فوری\n"
         f"• {LRI}/backup full{PDI} — بکاپ کامل\n"
+        f"• {LRI}/backup status{PDI} — وضعیت لحظه‌ای بکاپ و اتصال\n"
         f"• {LRI}/backup schedule{PDI} — تنظیم زمان‌بندی\n"
         f"• {LRI}/backup list{PDI} — لیست بکاپ‌های ذخیره‌شده"
     ),
@@ -1501,6 +1568,10 @@ EN_CATALOG: dict[str, str] = {
     "verdict.waiting_wake": "🟡 Waiting for Muse to wake — messages stay queued.",
     "verdict.rate_limited": "🟡 Telegram is rate-limiting requests temporarily.",
     "verdict.auth_error": "🔴 Bot authentication failed — reconnect the token securely.",
+    "verdict.proxy_auth_error": (
+        "🔴 Proxy authentication failed (407) — proxy credentials appear stale; "
+        "listener recreation is pending."
+    ),
     "verdict.conflict": "🔴 Update conflict (409) — duplicate consumer or active webhook.",
     "verdict.degraded": "🟠 Temporary transport or task degradation detected.",
     "verdict.dormant": "⚪️ Dormant (>12h without owner activity) — manual wake required.",
@@ -1660,6 +1731,17 @@ EN_CATALOG: dict[str, str] = {
     "err.safe.unknown": "Check your latest task status in /panel.",
     "err.auth.what": "Bot authentication with Telegram failed.",
     "err.auth.next": "Reconnect the bot token via Muse's secure credential form.",
+    "err.proxy_auth.what": "Outbound proxy authentication failed (HTTP 407).",
+    "err.proxy_auth.next": (
+        "Proxy credentials may have rotated; the listener needs to be recreated with fresh "
+        "environment variables."
+    ),
+    "listener.proxy_recreate_failed": (
+        "⚠️ <b>Listener auto-recreation failed</b>\n"
+        "Attempts: {attempts}\n"
+        "Reason: <code>{reason}</code>\n"
+        "Stopped after hitting the retry cap to avoid a restart loop."
+    ),
     "err.forbidden.what": "This chat or action is not permitted.",
     "err.forbidden.next": "Message the bot in your private chat and ensure Start was pressed.",
     "err.conflict.what": "A concurrent update-consumer conflict occurred.",
@@ -2227,6 +2309,10 @@ EN_CATALOG: dict[str, str] = {
     "status.next.waiting_wake": "Messages are queued and will be processed when Muse wakes.",
     "status.next.rate_limited": "Wait a moment — Telegram temporarily rate-limited requests.",
     "status.next.auth_error": "Bot token authentication failed and needs to be reconnected.",
+    "status.next.proxy_auth_error": (
+        "If automatic listener recreation does not recover polling, run ensure-listener.sh "
+        "from a fresh shell."
+    ),
     "status.next.conflict": "Polling conflict (409) — only one listener may run.",
     "status.next.degraded": "Connection is temporarily degraded; check technical details.",
     "status.next.dormant": "Long sleep mode — send a fresh message to wake the bridge.",
@@ -2683,15 +2769,68 @@ EN_CATALOG: dict[str, str] = {
     "backup.tier.vital": "vital",
     "backup.tier.full": "full",
     "backup.disabled": "⚠️ Memory backup is currently disabled (settings or env kill-switch).",
-    "backup.already_running": "⏳ A backup is already running; your request was coalesced into it.",
+    "backup.already_running": (
+        "⏳ A backup is already in progress.\n"
+        "Started: {started} · Stage: {stage}\n"
+        "Your request was coalesced into it."
+    ),
     "backup.rate_limited": "⏳ Please wait a moment before requesting another backup.",
-    "backup.failed": "❌ Backup failed: <code>{reason}</code>",
+    "backup.failed": "❌ Backup failed: <code>{reason}</code>\n{partial_note}",
+    "backup.failed.no_partial": "No partial file remains on disk.",
+    "backup.failed.partial_present": "⚠️ A partial file may remain on disk; please check.",
+    "backup.stage.starting": "Starting",
+    "backup.stage.scanning": "Scanning files & secrets",
+    "backup.stage.compressing": "Compressing",
+    "backup.stage.uploading": "Uploading to Telegram",
+    "backup.stage.running": "Running",
+    "backup.progress.ack": "⏳ Starting backup…\nTier: {tier}",
+    "backup.progress.scanning": (
+        "🔍 Scanning files and checking secret patterns…\nTier: {tier} · Elapsed: {elapsed}"
+    ),
+    "backup.progress.compressing": (
+        "📦 Compressing {count} file(s)…\nTier: {tier} · Elapsed: {elapsed}"
+    ),
+    "backup.progress.uploading": (
+        "📤 Uploading to Telegram…\n"
+        "Tier: {tier} · {count} file(s) · Size: {size} · Elapsed: {elapsed}"
+    ),
+    "backup.progress.done": (
+        "✅ Backup delivered\nTier: {tier} · {count} file(s) · Size: {size} · Duration: {elapsed}"
+    ),
+    "backup.status.title": (
+        "📊 <b>Memory Backup Status</b>\n"
+        "{state}\n"
+        "Last successful backup: {last_backup}\n"
+        "Schedule: {schedule}\n"
+        "Next run: {next_run}\n"
+        "Listener/API reachability: {reachability}"
+    ),
+    "backup.status.state_idle": "Current state: Idle{disabled_note}",
+    "backup.status.state_running": (
+        "Current state: ⏳ Running — {stage}\n"
+        "Tier: {tier} · Started: {started} · Elapsed: {elapsed}"
+    ),
+    "backup.status.state_running_files": (
+        "Current state: ⏳ Running — {stage} ({count} file(s))\n"
+        "Tier: {tier} · Started: {started} · Elapsed: {elapsed}"
+    ),
+    "backup.status.disabled_note": " (disabled)",
+    "backup.status.last_none": "No successful backup recorded yet",
+    "backup.status.btn.refresh": "🔄 Refresh",
+    "backup.status.reach.proxy_407": "🔴 Proxy auth error (407) — credentials appear stale",
+    "backup.status.reach.poll_ok": "🟢 Active (last successful poll: {ago} ago)",
+    "backup.status.reach.active_no_ts": (
+        "🟡 Listener active (no successful poll timestamp recorded yet)"
+    ),
+    "backup.status.reach.degraded": "🟠 Degraded: <code>{reason}</code>",
+    "backup.status.reach.stale": "🔴 Listener heartbeat is stale or unknown",
     "backup.send_failed": (
         "❌ Backup was created and saved locally, but Telegram upload failed: <code>{reason}</code>"
     ),
     "backup.usage": (
         "Usage:\n• /backup — instant vital backup\n"
         "• /backup full — instant full backup\n"
+        "• /backup status — live backup & reachability status\n"
         "• /backup schedule — configure schedule\n"
         "• /backup list — list stored backups"
     ),

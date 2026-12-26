@@ -1022,6 +1022,20 @@ class LocalUpdateRuntimeOps:
                 _safe_rmtree_within(sandbox_tmp, sandbox_tmp.parent)
 
     def restart_listener(self, install_dir: Path) -> tuple[bool, str]:
+        script = install_dir / "bin" / "ensure-listener.sh"
+        bash_bin = shutil.which("bash")
+        if script.is_file() and not script.is_symlink() and bash_bin:
+            proc = subprocess.run(  # noqa: S603
+                [bash_bin, str(script), "--force-recreate"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            if proc.returncode == 0:
+                return True, "ensure-listener.sh --force-recreate ok"
+            detail = scrub_secrets((proc.stdout + "\n" + proc.stderr).strip())[-200:]
+            return False, detail or f"ensure-listener exit {proc.returncode}"
         systemctl_bin = shutil.which("systemctl")
         if systemctl_bin:
             proc = subprocess.run(  # noqa: S603
@@ -1033,20 +1047,6 @@ class LocalUpdateRuntimeOps:
             )
             if proc.returncode == 0:
                 return True, "systemctl restart ok"
-        script = install_dir / "bin" / "ensure-listener.sh"
-        bash_bin = shutil.which("bash")
-        if script.is_file() and not script.is_symlink() and bash_bin:
-            proc = subprocess.run(  # noqa: S603
-                [bash_bin, str(script)],
-                capture_output=True,
-                text=True,
-                timeout=30,
-                check=False,
-            )
-            if proc.returncode == 0:
-                return True, "ensure-listener.sh ok"
-            detail = scrub_secrets((proc.stdout + "\n" + proc.stderr).strip())[-200:]
-            return False, detail or f"ensure-listener exit {proc.returncode}"
         return False, "no restart mechanism available"
 
     def run_health_check(self, timeout_s: float) -> HealthCheckResult:
