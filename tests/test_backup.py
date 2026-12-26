@@ -1,0 +1,1219 @@
+"""Comprehensive tests for Muse memory backup, schedule, restore, and security invariants."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import stat
+import zipfile
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+from zoneinfo import ZoneInfo
+
+import pytest
+from telegram_bridge.config import BridgeConfig, TelegramLimits
+from telegram_bridge.domain.backup import (
+    BACKUP_MAX_ENTRIES,
+    BACKUP_MAX_FILE_BYTES,
+    BACKUP_MAX_TOTAL_UNCOMPRESSED_BYTES,
+    compute_next_due_ts,
+    export_backup_zip,
+    format_backup_timestamps,
+    gregorian_to_jalali,
+    import_backup_zip,
+    list_stored_backups,
+    prune_backups,
+    verify_backup_zip,
+)
+from telegram_bridge.domain.commands_backup import parse_backup_schedule_intent
+from telegram_bridge.domain.security import SecretGuard
+from telegram_bridge.entrypoints.daemon import ListenerDaemon
+from telegram_bridge.state.store import StateStore
+from tests.conftest import (
+    FAKE_BOT_ID,
+    FAKE_BOT_USERNAME,
+    FAKE_OWNER_ID,
+    FAKE_STRANGER_ID,
+    BridgeEnv,
+    FakeTransport,
+)
+
+# Fixed UTC timestamp: Saturday 2026-12-26 11:00 UTC == 14:30 Asia/Tehran == 1405-10-05.
+_FIXED_TS = datetime(2026, 12, 26, 11, 0, 0, tzinfo=ZoneInfo("UTC")).timestamp()
+
+
+def _write_file(root: Path, rel: str, content: str | bytes) -> Path:
+    path = root / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if isinstance(content, bytes):
+        path.write_bytes(content)
+    else:
+        path.write_text(content, encoding="utf-8")
+    return path
+
+
+def _populate_fake_home(home: Path, *, include_code: bool = False) -> None:
+    # Vital root files
+    _write_file(home, "MEMORY.md", "# Long-term memory\nRemember tea.\n")
+    _write_file(home, "USER.md", "# User preferences\nLanguage: fa\n")
+    _write_file(home, "IDENTITY.md", "# Identity\nMuse Demo\n")
+    _write_file(home, "SOUL.md", "# Soul\nHelpful and concise.\n")
+    _write_file(home, "AGENTS.md", "# Rules\nStay private.\n")
+    _write_file(home, "TOOLS.md", "# Tools\nStandard.\n")
+    _write_file(home, "PROACTIVE_PREFERENCES.md", "# Proactive\nQuiet hours.\n")
+    # Memory tree
+    _write_file(home, "memory/2026-12-26.md", "# Daily note\nBuilt backup.\n")
+    _write_file(home, "memory/people/alice.md", "# Alice\nFriend.\n")
+    _write_file(home, "memory/groups/team.md", "# Team\nProject.\n")
+    _write_file(home, "memory/topics/arch.md", "# Arch\nStdlib only.\n")
+    _write_file(home, "memory/ignore.txt", "non-markdown should be excluded\n")
+    # Alignment
+    _write_file(home, "dreams/alignment/derived/ALIGNMENT_SYNTHESIS.md", "# Synthesis\nAligned.\n")
+    # Custom skills & connectors
+    _write_file(home, "workspace/custom-skills/demo-skill/SKILL.md", "# Demo Skill\n")
+    _write_file(home, "workspace/custom-skills/demo-skill/skill.yaml", "name: demo\n")
+    _write_file(home, "workspace/custom-connectors/demo/CONNECTOR.md", "# Demo Conn\n")
+    _write_file(home, "workspace/custom-connectors/demo/connector.yaml", "id: demo\n")
+    if include_code:
+        _write_file(home, "workspace/custom-skills/demo-skill/helper.py", "print('ok')\n")
+        _write_file(home, "workspace/custom-connectors/demo/run.sh", "#!/bin/sh\necho ok\n")
+        _write_file(home, "workspace/custom-connectors/demo/ui.js", "console.log('ok');\n")
+    # Goals (vital GOAL.md vs full files/)
+    _write_file(home, "workspace/goals/alpha/GOAL.md", "# Goal Alpha\n")
+    _write_file(home, "workspace/goals/alpha/files/spec.md", "# Goal Alpha Spec\n")
+    # Notes (full tier only)
+    _write_file(home, "workspace/notes/idea.md", "# Idea Note\n")
+    # Config allowlist (skills.yaml only, never blanket config/)
+    _write_file(home, "config/skills.yaml", "enabled:\n  - demo\n")
+    _write_file(home, "config/other.yaml", "private: true\n")
+    # Denied items that must NEVER be exported
+    _write_file(home, "config.local.json", '{"owner_id": 111111111}\n')
+    _write_file(home, "workspace/custom-connectors/demo/state.json", '{"cursor": 9}\n')
+    _write_file(home, "workspace/custom-connectors/demo/config.local.json", "{}\n")
+    _write_file(home, ".env", "MODE=prod\n")
+    _write_file(home, "workspace/custom-skills/demo-skill/.env.local", "X=1\n")
+    _write_file(home, "workspace/custom-skills/demo-skill/my_secret.txt", "nope\n")
+    _write_file(home, "workspace/custom-connectors/demo/cert.pem", "cert\n")
+    _write_file(home, "workspace/custom-connectors/demo/priv.key", "key\n")
+    _write_file(home, ".ssh/id_rsa", "not-real\n")
+    _write_file(home, "workspace/custom-skills/demo-skill/__pycache__/x.pyc", b"\x00\x01")
+    _write_file(home, "workspace/custom-skills/demo-skill/node_modules/a/index.js", "x")
+    _write_file(home, "workspace/custom-skills/demo-skill/.git/HEAD", "ref: refs/heads/main\n")
+    _write_file(home, "workspace/custom-skills/demo-skill/.venv/bin/python", b"bin")
+    _write_file(home, "workspace/goals/alpha/files/photo.png", b"\x89PNG\r\n\x1a\n")
+    _write_file(home, "workspace/notes/transcripts/chat.md", "transcript\n")
+    _write_file(home, "memory/secrets/hidden.md", "hidden\n")
+
+
+def _owner_msg(text: str, mid: int = 1, **extra: Any) -> dict[str, Any]:
+    msg: dict[str, Any] = {
+        "message_id": mid,
+        "from": {"id": FAKE_OWNER_ID},
+        "chat": {"id": FAKE_OWNER_ID, "type": "private"},
+        "text": text,
+    }
+    msg.update(extra)
+    return {"update_id": mid, "message": msg}
+
+
+def _owner_cb(data: str, mid: int = 50, uid: int = 50) -> dict[str, Any]:
+    return {
+        "update_id": uid,
+        "callback_query": {
+            "id": f"cb_{uid}",
+            "from": {"id": FAKE_OWNER_ID},
+            "data": data,
+            "message": {"message_id": mid, "chat": {"id": FAKE_OWNER_ID, "type": "private"}},
+        },
+    }
+
+
+def _extract_callback_data(transport: FakeTransport, prefix: str) -> list[str]:
+    found: list[str] = []
+    for method, payload in transport.calls:
+        if method not in ("sendMessage", "editMessageText"):
+            continue
+        markup = payload.get("reply_markup")
+        if not isinstance(markup, dict):
+            continue
+        for row in markup.get("inline_keyboard", []):
+            for btn in row:
+                cdata = str(btn.get("callback_data") or "")
+                if cdata.startswith(prefix):
+                    found.append(cdata)
+    return found
+
+
+def _build_synthetic_zip(
+    path: Path,
+    entries: dict[str, bytes],
+    *,
+    tier: str = "vital",
+    tamper_manifest: dict[str, bytes] | None = None,
+    skip_manifest_entries: set[str] | None = None,
+    extra_unlisted: dict[str, bytes] | None = None,
+    symlink_entry: str | None = None,
+    duplicate_entry: tuple[str, bytes] | None = None,
+    override_export_bytes: bytes | None = None,
+) -> Path:
+    all_entries = dict(entries)
+    if "EXPORT.json" not in all_entries:
+        all_entries["EXPORT.json"] = json.dumps(
+            {
+                "schema_version": 1,
+                "tool": "muse-telegram-bridge",
+                "tier": tier,
+                "data_files_count": len(entries),
+            }
+        ).encode("utf-8")
+    if "README.md" not in all_entries:
+        all_entries["README.md"] = b"# Test backup\n"
+
+    manifest_lines: list[str] = []
+    for name in sorted(all_entries.keys()):
+        if skip_manifest_entries and name in skip_manifest_entries:
+            continue
+        data = all_entries[name]
+        manifest_lines.append(f"{hashlib.sha256(data).hexdigest()}  {len(data)}  {name}")
+    manifest_bytes = ("\n".join(manifest_lines) + "\n").encode("utf-8")
+
+    if override_export_bytes is not None:
+        all_entries["EXPORT.json"] = override_export_bytes
+    if tamper_manifest:
+        all_entries.update(tamper_manifest)
+    if extra_unlisted:
+        all_entries.update(extra_unlisted)
+
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for name, data in sorted(all_entries.items()):
+            zf.writestr(name, data)
+        zf.writestr("MANIFEST.sha256", manifest_bytes)
+        if duplicate_entry is not None:
+            zf.writestr(duplicate_entry[0], duplicate_entry[1])
+        if symlink_entry is not None:
+            sinfo = zipfile.ZipInfo(symlink_entry)
+            sinfo.create_system = 3
+            sinfo.external_attr = (stat.S_IFLNK | 0o777) << 16
+            zf.writestr(sinfo, "/etc/passwd")
+    return path
+
+
+def _synthetic_secrets() -> dict[str, str]:
+    """Build synthetic secret test strings dynamically so PII scanners stay clean."""
+    jwt_hdr = "eyJ" + "hbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"
+    jwt_pay = "eyJ" + "zdWIiOiIxMjM0NTY3ODkwIn0"
+    jwt_sig = "TJVA95OrM7E2cBab30RMHrHDcEfxjoYZgeFONFh7HgQ"
+    return {
+        "telegram_bot_token": "123456" + "789:" + "AAE" + "abcdefghij0123456789abcdefghij",
+        "sk_api_key": "sk" + "-proj-" + "A1B2C3D4E5F6G7H8I9J0K1L2",
+        "github_token": "gh" + "p_" + "A1B2C3D4E5F6G7H8I9J0K1L2M3N4O5P6",
+        "aws_access_key": "AK" + "IA" + "IOSFODNN7EXAMPLE",
+        "private_key_block": "-----BEGIN " + "RSA PRIVATE KEY-----",
+        "google_api_key": "AI" + "za" + "SyDummyKeyForUnitTestsOnly0123456789",
+        "jwt_token": f"{jwt_hdr}.{jwt_pay}.{jwt_sig}",
+        "cloudflare_token": "cf" + "at_" + "abcdefghijklmnopqrstuvwxyz012345",
+        "bearer_token": "Bearer " + "abcdef0123456789abcdef0123456789",
+        "password_token_assignment": "password" + ": " + "UltraSecretValue123!",
+        "proxy_link_vless": "vless" + "://11111111-1111-1111-1111-111111111111@example.com:443",
+        "proxy_link_vmess": "vmess" + "://eyJhZGQiOiJleGFtcGxlLmNvbSJ9",
+        "proxy_link_trojan": "trojan" + "://pass1234@example.com:443",
+        "proxy_link_ss": "ss" + "://YWVzLTI1Ni1nY206cGFzcw@example.com:8388",
+    }
+
+
+def test_jalali_conversion_and_timestamp_formatting() -> None:
+    assert gregorian_to_jalali(2024, 3, 20) == (1403, 1, 1)
+    assert gregorian_to_jalali(2025, 3, 20) == (1403, 12, 30)  # leap year 1403
+    assert gregorian_to_jalali(2026, 3, 21) == (1405, 1, 1)
+    assert gregorian_to_jalali(2026, 12, 26) == (1405, 10, 5)
+    info = format_backup_timestamps(_FIXED_TS, "Asia/Tehran")
+    assert info.filename_stamp == "1405-10-05-1430"
+    assert info.jalali_iso == "1405-10-05"
+    assert info.gregorian_iso == "2026-12-26 14:30"
+    assert info.tz_name == "Asia/Tehran"
+    assert info.utc_offset == "UTC+03:30"
+    assert info.tz_label == "Asia/Tehran, UTC+03:30"
+    assert "شنبه ۵ دی ۱۴۰۵" in info.jalali_human_fa
+    assert "۱۴:۳۰" in info.jalali_human_fa
+    assert "Asia/Tehran, UTC+03:30" in info.human_with_tz("fa")
+
+    # Jalali day-boundary check: 2026-12-26 21:00 UTC is 1405-10-06 in Tehran vs 1405-10-05 in UTC.
+    boundary_ts = datetime(2026, 12, 26, 21, 0, 0, tzinfo=ZoneInfo("UTC")).timestamp()
+    tehran_info = format_backup_timestamps(boundary_ts, "Asia/Tehran")
+    utc_info = format_backup_timestamps(boundary_ts, "UTC")
+    assert tehran_info.jalali_iso == "1405-10-06"
+    assert tehran_info.utc_offset == "UTC+03:30"
+    assert utc_info.jalali_iso == "1405-10-05"
+    assert utc_info.utc_offset == "UTC+00:00"
+
+
+def test_vital_vs_full_tiers_and_unconditional_denylist(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    _populate_fake_home(home, include_code=False)
+    # Also create a symlink inside memory/ pointing outside.
+    outside = tmp_path / "outside.md"
+    outside.write_text("outside", encoding="utf-8")
+    (home / "memory" / "link.md").symlink_to(outside)
+
+    vital = export_backup_zip(home, tier="vital", tz_name="Asia/Tehran", now_ts=_FIXED_TS)
+    assert vital.ok and vital.path is not None
+    with zipfile.ZipFile(vital.path, "r") as zf:
+        vital_names = set(zf.namelist())
+    assert "MEMORY.md" in vital_names
+    assert "memory/2026-12-26.md" in vital_names
+    assert "dreams/alignment/derived/ALIGNMENT_SYNTHESIS.md" in vital_names
+    assert "workspace/custom-skills/demo-skill/SKILL.md" in vital_names
+    assert "workspace/custom-connectors/demo/CONNECTOR.md" in vital_names
+    assert "workspace/goals/alpha/GOAL.md" in vital_names
+    assert "config/skills.yaml" in vital_names
+    assert "SCHEDULES.md" in vital_names
+    assert "EXPORT.json" in vital_names
+    assert "MANIFEST.sha256" in vital_names
+    # Full-only excluded from vital
+    assert "workspace/goals/alpha/files/spec.md" not in vital_names
+    assert "workspace/notes/idea.md" not in vital_names
+    # Unconditional denylist excluded from vital
+    for bad in (
+        "config/other.yaml",
+        "config.local.json",
+        "workspace/custom-connectors/demo/state.json",
+        "workspace/custom-connectors/demo/config.local.json",
+        ".env",
+        "workspace/custom-skills/demo-skill/.env.local",
+        "workspace/custom-skills/demo-skill/my_secret.txt",
+        "workspace/custom-connectors/demo/cert.pem",
+        "workspace/custom-connectors/demo/priv.key",
+        ".ssh/id_rsa",
+        "workspace/custom-skills/demo-skill/__pycache__/x.pyc",
+        "workspace/custom-skills/demo-skill/node_modules/a/index.js",
+        "workspace/custom-skills/demo-skill/.git/HEAD",
+        "workspace/custom-skills/demo-skill/.venv/bin/python",
+        "memory/ignore.txt",
+        "memory/link.md",
+        "memory/secrets/hidden.md",
+    ):
+        assert bad not in vital_names, f"{bad} leaked into vital backup"
+
+    full = export_backup_zip(home, tier="full", tz_name="Asia/Tehran", now_ts=_FIXED_TS + 60)
+    assert full.ok and full.path is not None
+    with zipfile.ZipFile(full.path, "r") as zf:
+        full_names = set(zf.namelist())
+    assert "workspace/goals/alpha/files/spec.md" in full_names
+    assert "workspace/notes/idea.md" in full_names
+    assert "workspace/goals/alpha/files/photo.png" not in full_names
+    assert "workspace/notes/transcripts/chat.md" not in full_names
+    assert "config.local.json" not in full_names
+    assert "workspace/custom-connectors/demo/state.json" not in full_names
+
+
+def test_full_telegram_round_trip_export_send_confirm_restore_verify(
+    bridge_env: BridgeEnv, tmp_path: Path
+) -> None:
+    """End-to-end: /backup -> upload zip -> owner sends zip -> confirm -> import into fresh home."""
+    src_home = bridge_env.config.muse_home
+    _populate_fake_home(src_home, include_code=False)
+    bridge_env.daemon.scheduler.add(
+        _FIXED_TS + 7200,
+        "Daily summary",
+        created_tz="Asia/Tehran",
+        recurrence="daily",
+        recur_hour=9,
+        recur_minute=0,
+    )
+    bridge_env.daemon.backup._clock = lambda: _FIXED_TS
+    bridge_env.daemon.language.set_mode("fa")
+
+    # 1. Owner runs /backup -> zip exported & uploaded via FakeTransport
+    bridge_env.transport.clear()
+    out = bridge_env.daemon.router.dispatch(_owner_msg("/backup", mid=1))
+    assert out == []
+    assert len(bridge_env.transport.uploads) == 1
+    method, cid, field, zip_path, fields = bridge_env.transport.uploads[0]
+    assert method == "sendDocument"
+    assert cid == FAKE_OWNER_ID
+    assert field == "document"
+    assert zip_path.name == "muse-backup-1405-10-05-1430.zip"
+    assert "۱۴۰۵" in fields["caption"]
+    assert "2026-12-26 14:30" in fields["caption"]
+    assert "Asia/Tehran, UTC+03:30" in fields["caption"]
+    assert "ضروری" in fields["caption"]
+    assert "پاک" in fields["caption"]
+
+    raw_zip = zip_path.read_bytes()
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        assert "SCHEDULES.md" in zf.namelist()
+        assert "Daily summary" in zf.read("SCHEDULES.md").decode("utf-8")
+
+    # 2. Restore into a fresh fake destination home with one pre-existing MEMORY.md
+    dst_home = tmp_path / "dst_home"
+    _write_file(dst_home, "MEMORY.md", "# Old memory\n")
+    dst_cfg = BridgeConfig(
+        owner_id=FAKE_OWNER_ID,
+        bot_username=FAKE_BOT_USERNAME,
+        bot_id=FAKE_BOT_ID,
+        timezone="Asia/Tehran",
+        state_dir=tmp_path / "dst_state",
+        muse_home=dst_home,
+        sync_bg=True,
+    )
+    dst_transport = FakeTransport()
+    dst_transport.file_blobs["restore_fid_1"] = raw_zip
+    dst_daemon = ListenerDaemon(dst_cfg, store=StateStore(dst_cfg), transport=dst_transport)
+    dst_daemon.backup._clock = lambda: _FIXED_TS + 120
+    dst_daemon.language.set_mode("fa")
+
+    # Owner sends zip document -> bot verifies & prompts confirm/cancel; nothing written yet!
+    doc_msg = _owner_msg(
+        "",
+        mid=10,
+        document={
+            "file_id": "restore_fid_1",
+            "file_name": zip_path.name,
+            "mime_type": "application/zip",
+            "file_size": len(raw_zip),
+        },
+    )
+    assert dst_daemon.router.dispatch(doc_msg) == []
+    assert (dst_home / "MEMORY.md").read_text(encoding="utf-8") == "# Old memory\n"
+    assert not (dst_home / "USER.md").exists()
+    confirm_btns = _extract_callback_data(dst_transport, "bkp:rst_ok:")
+    assert len(confirm_btns) == 1
+
+    # Owner taps Confirm -> pre-import backup created, all files restored byte-for-byte
+    dst_transport.clear()
+    assert dst_daemon.router.dispatch(_owner_cb(confirm_btns[0], mid=11, uid=11)) == []
+    assert (dst_home / "MEMORY.md").read_text(
+        encoding="utf-8"
+    ) == "# Long-term memory\nRemember tea.\n"
+    assert (dst_home / "USER.md").read_text(
+        encoding="utf-8"
+    ) == "# User preferences\nLanguage: fa\n"
+    assert (dst_home / "config/skills.yaml").read_text(encoding="utf-8") == "enabled:\n  - demo\n"
+    # Archive metadata files must NEVER be written into home
+    for meta in ("README.md", "EXPORT.json", "MANIFEST.sha256", "SCHEDULES.md"):
+        assert not (dst_home / meta).exists()
+    # Pre-import backup holds old MEMORY.md
+    pre_dirs = list((dst_home / "workspace" / "backup").glob("pre-import-*"))
+    assert len(pre_dirs) == 1
+    assert (pre_dirs[0] / "MEMORY.md").read_text(encoding="utf-8") == "# Old memory\n"
+
+
+def test_security_1_non_owner_and_group_isolation(bridge_env: BridgeEnv) -> None:
+    """Owner-only firewall: strangers get 0 calls; groups never receive backup data."""
+    _populate_fake_home(bridge_env.config.muse_home)
+    bridge_env.transport.clear()
+    stranger_doc = {
+        "update_id": 90,
+        "message": {
+            "message_id": 90,
+            "from": {"id": FAKE_STRANGER_ID},
+            "chat": {"id": FAKE_STRANGER_ID, "type": "private"},
+            "document": {
+                "file_id": "fid_s",
+                "file_name": "muse-backup-1405-10-05-1200.zip",
+                "mime_type": "application/zip",
+            },
+        },
+    }
+    assert bridge_env.daemon.router.dispatch(stranger_doc) == []
+    assert bridge_env.transport.calls == []
+    assert bridge_env.transport.uploads == []
+    assert bridge_env.transport.downloads == []
+
+    # Owner invoking /backup in a group -> blocked, zero uploads to group
+    group_cmd = {
+        "update_id": 91,
+        "message": {
+            "message_id": 91,
+            "from": {"id": FAKE_OWNER_ID},
+            "chat": {"id": -100777, "type": "supergroup", "title": "Team"},
+            "text": f"/backup@{FAKE_BOT_USERNAME}",
+            "entities": [
+                {"type": "bot_command", "offset": 0, "length": len(f"/backup@{FAKE_BOT_USERNAME}")}
+            ],
+        },
+    }
+    assert bridge_env.daemon.router.dispatch(group_cmd) == []
+    assert bridge_env.transport.uploads == []
+    assert any(m == "sendMessage" for m, _ in bridge_env.transport.calls)
+
+
+def test_security_2_code_files_require_second_explicit_confirmation(
+    bridge_env: BridgeEnv, tmp_path: Path
+) -> None:
+    src = tmp_path / "src_code"
+    _populate_fake_home(src, include_code=True)
+    exp = export_backup_zip(src, tier="vital", tz_name="Asia/Tehran", now_ts=_FIXED_TS)
+    assert exp.ok and exp.path is not None
+    raw_zip = exp.path.read_bytes()
+
+    dst = bridge_env.config.muse_home
+    bridge_env.transport.file_blobs["code_zip"] = raw_zip
+    now_box = [_FIXED_TS]
+    bridge_env.daemon.backup._clock = lambda: now_box[0]
+
+    # Case A: decline code files -> only non-code written
+    bridge_env.transport.clear()
+    doc_msg = _owner_msg(
+        "",
+        mid=20,
+        document={"file_id": "code_zip", "file_name": exp.filename, "mime_type": "application/zip"},
+    )
+    bridge_env.daemon.router.dispatch(doc_msg)
+    rst_ok = _extract_callback_data(bridge_env.transport, "bkp:rst_ok:")[0]
+    tok = rst_ok.split(":")[-1]
+
+    # Forged early bkp:rst_code_yes BEFORE first confirm MUST be rejected!
+    bridge_env.transport.clear()
+    bridge_env.daemon.router.dispatch(_owner_cb(f"bkp:rst_code_yes:{tok}", mid=21, uid=21))
+    assert not (dst / "MEMORY.md").exists()
+    assert not (dst / "workspace/custom-skills/demo-skill/helper.py").exists()
+
+    # Tap first confirm -> prompts second confirm listing ALL code files, writes NOTHING yet!
+    bridge_env.transport.clear()
+    bridge_env.daemon.router.dispatch(_owner_cb(rst_ok, mid=22, uid=22))
+    assert not (dst / "MEMORY.md").exists()
+    edits = [p["text"] for m, p in bridge_env.transport.calls if m == "editMessageText"]
+    assert any("helper.py" in txt and "run.sh" in txt and "ui.js" in txt for txt in edits)
+    skip_btn = _extract_callback_data(bridge_env.transport, "bkp:rst_code_no:")[0]
+
+    bridge_env.daemon.router.dispatch(_owner_cb(skip_btn, mid=23, uid=23))
+    assert (dst / "MEMORY.md").exists()
+    assert not (dst / "workspace/custom-skills/demo-skill/helper.py").exists()
+    assert not (dst / "workspace/custom-connectors/demo/run.sh").exists()
+    assert not (dst / "workspace/custom-connectors/demo/ui.js").exists()
+
+    # Case B: accept second confirmation -> writes code files too
+    now_box[0] += 5.0
+    bridge_env.transport.clear()
+    bridge_env.daemon.router.dispatch(
+        _owner_msg("", mid=30, document=doc_msg["message"]["document"])
+    )
+    rst_ok2 = _extract_callback_data(bridge_env.transport, "bkp:rst_ok:")[0]
+    bridge_env.transport.clear()
+    bridge_env.daemon.router.dispatch(_owner_cb(rst_ok2, mid=31, uid=31))
+    inc_btn = _extract_callback_data(bridge_env.transport, "bkp:rst_code_yes:")[0]
+    bridge_env.daemon.router.dispatch(_owner_cb(inc_btn, mid=32, uid=32))
+    assert (dst / "workspace/custom-skills/demo-skill/helper.py").is_file()
+    assert (dst / "workspace/custom-connectors/demo/run.sh").is_file()
+    assert (dst / "workspace/custom-connectors/demo/ui.js").is_file()
+
+
+def test_security_3_destination_symlink_escape_aborts_whole_import(tmp_path: Path) -> None:
+    src = tmp_path / "src"
+    _write_file(src, "MEMORY.md", "# Good\n")
+    _write_file(src, "memory/note.md", "# Note\n")
+    exp = export_backup_zip(src, now_ts=_FIXED_TS)
+    assert exp.ok and exp.path is not None
+
+    # Outside symlink dir
+    dst = tmp_path / "dst"
+    outside = tmp_path / "outside"
+    dst.mkdir()
+    outside.mkdir()
+    (dst / "memory").symlink_to(outside)
+
+    res = import_backup_zip(exp.path, dst, now_ts=_FIXED_TS)
+    assert not res.ok
+    assert res.error == "symlink_escape"
+    assert not (dst / "MEMORY.md").exists()
+    assert not (outside / "note.md").exists()
+
+    # Inside symlink pointing to non-allowlisted target
+    dst2 = tmp_path / "dst2"
+    dst2.mkdir()
+    non_allowed = _write_file(dst2, "config/other.yaml", "keep me\n")
+    (dst2 / "MEMORY.md").symlink_to(non_allowed)
+    res2 = import_backup_zip(exp.path, dst2, now_ts=_FIXED_TS)
+    assert not res2.ok
+    assert res2.error == "symlink_escape"
+    assert non_allowed.read_text(encoding="utf-8") == "keep me\n"
+
+
+def test_security_4_zip_limits_duplicates_bomb_and_symlink_entry(tmp_path: Path) -> None:
+    # Duplicate entry names
+    with pytest.warns(UserWarning, match="Duplicate name"):
+        dup_zip = _build_synthetic_zip(
+            tmp_path / "dup.zip",
+            {"MEMORY.md": b"ok"},
+            duplicate_entry=("MEMORY.md", b"evil"),
+        )
+    assert any("duplicate_entry" in p for p in verify_backup_zip(dup_zip).problems)
+
+    # Symlink entry inside zip
+    sym_zip = _build_synthetic_zip(
+        tmp_path / "sym.zip",
+        {"MEMORY.md": b"ok"},
+        symlink_entry="memory/link.md",
+    )
+    assert any("symlink_entry" in p for p in verify_backup_zip(sym_zip).problems)
+
+    # > 5000 entries
+    many_zip = tmp_path / "many.zip"
+    with zipfile.ZipFile(many_zip, "w", compression=zipfile.ZIP_STORED) as zf:
+        for i in range(BACKUP_MAX_ENTRIES + 1):
+            zf.writestr(f"memory/f{i}.md", b"x")
+    assert any("entry_limit_exceeded" in p for p in verify_backup_zip(many_zip).problems)
+
+    # > 10 MB single file
+    big_zip = _build_synthetic_zip(
+        tmp_path / "big.zip",
+        {"MEMORY.md": b"a" * (BACKUP_MAX_FILE_BYTES + 1)},
+    )
+    assert any("file_too_large" in p for p in verify_backup_zip(big_zip).problems)
+
+    # > 200 MB total uncompressed (21 x 10 MB)
+    huge_zip = tmp_path / "huge.zip"
+    chunk = b"z" * (BACKUP_MAX_FILE_BYTES)
+    with zipfile.ZipFile(huge_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for i in range((BACKUP_MAX_TOTAL_UNCOMPRESSED_BYTES // BACKUP_MAX_FILE_BYTES) + 1):
+            zf.writestr(f"memory/part{i}.md", chunk)
+    ver_huge = verify_backup_zip(huge_zip)
+    assert not ver_huge.ok
+    assert any(p in ("total_size_exceeded",) or "compression_ratio" in p for p in ver_huge.problems)
+
+    # Compression ratio sanity check (> 100x on >= 64 KB)
+    bomb_zip = _build_synthetic_zip(
+        tmp_path / "bomb.zip",
+        {"MEMORY.md": b"0" * (256 * 1024)},
+    )
+    assert any("compression_ratio_exceeded" in p for p in verify_backup_zip(bomb_zip).problems)
+
+
+@pytest.mark.parametrize(
+    "bad_path",
+    [
+        "../MEMORY.md",
+        "memory/../../etc/passwd",
+        "/etc/passwd",
+        "memory\\note.md",
+        "MEMORY.md.evil",
+        "config/secrets.yaml",
+        "config/other.yaml",
+        "memory_evil/note.md",
+        "workspace/custom-connectors/x/state.json",
+        "workspace/custom-connectors/x/config.local.json",
+    ],
+)
+def test_security_5_exact_allowlist_and_unsafe_paths(tmp_path: Path, bad_path: str) -> None:
+    zpath = _build_synthetic_zip(tmp_path / "bad_path.zip", {bad_path: b"x"})
+    ver = verify_backup_zip(zpath)
+    assert not ver.ok
+    assert ver.problems
+
+
+def test_security_6_secret_scan_all_patterns_export_and_import(tmp_path: Path) -> None:
+    secrets_map = _synthetic_secrets()
+    for pat_label, val in secrets_map.items():
+        # Export abort: no partial zip, file+pattern only
+        home = tmp_path / f"exp_{pat_label}"
+        _write_file(home, "MEMORY.md", f"leak line: {val}\n")
+        exp = export_backup_zip(home, now_ts=_FIXED_TS)
+        assert not exp.ok, f"export failed to block {pat_label}"
+        assert exp.secret_hits, f"missing hit metadata for {pat_label}"
+        assert exp.secret_hits[0].file == "MEMORY.md"
+        assert val not in str(exp)
+        bdir = home / "workspace" / "backup"
+        if bdir.exists():
+            assert list(bdir.glob("*.zip")) == []
+
+        # Import abort: zero writes, file+pattern only
+        zpath = _build_synthetic_zip(
+            tmp_path / f"imp_{pat_label}.zip", {"MEMORY.md": f"x {val}".encode()}
+        )
+        dst = tmp_path / f"dst_{pat_label}"
+        imp = import_backup_zip(zpath, dst, now_ts=_FIXED_TS)
+        assert not imp.ok, f"import failed to block {pat_label}"
+        assert imp.secret_hits
+        assert val not in str(imp)
+        assert not (dst / "MEMORY.md").exists()
+
+
+def test_security_7_manifest_covers_export_json_missing_extra_mismatch(tmp_path: Path) -> None:
+    src = tmp_path / "src"
+    _write_file(src, "MEMORY.md", "# Memory\n")
+    exp = export_backup_zip(src, now_ts=_FIXED_TS)
+    assert exp.ok and exp.path is not None
+    with zipfile.ZipFile(exp.path, "r") as zf:
+        manifest = zf.read("MANIFEST.sha256").decode("utf-8")
+    assert "  EXPORT.json\n" in manifest
+    assert "  README.md\n" in manifest
+    assert "  SCHEDULES.md\n" in manifest
+    assert "  MEMORY.md\n" in manifest
+
+    # Missing file
+    miss_zip = tmp_path / "miss.zip"
+    with zipfile.ZipFile(exp.path, "r") as zin, zipfile.ZipFile(miss_zip, "w") as zout:
+        for info in zin.infolist():
+            if info.filename != "MEMORY.md":
+                zout.writestr(info, zin.read(info.filename))
+    assert any("missing_file:MEMORY.md" in p for p in verify_backup_zip(miss_zip).problems)
+
+    # Extra unlisted file
+    extra_zip = _build_synthetic_zip(
+        tmp_path / "extra.zip",
+        {"MEMORY.md": b"ok"},
+        extra_unlisted={"USER.md": b"sneaky"},
+    )
+    assert any("extra_file:USER.md" in p for p in verify_backup_zip(extra_zip).problems)
+
+    # Mismatched data file hash
+    tamper_data = _build_synthetic_zip(
+        tmp_path / "tamper_data.zip",
+        {"MEMORY.md": b"orig"},
+        tamper_manifest={"MEMORY.md": b"mod!"},
+    )
+    assert any("hash_mismatch:MEMORY.md" in p for p in verify_backup_zip(tamper_data).problems)
+
+    # Mismatched EXPORT.json hash
+    tamper_export = _build_synthetic_zip(
+        tmp_path / "tamper_export.zip",
+        {"MEMORY.md": b"orig"},
+        override_export_bytes=b'{"tier":"full","tampered":true}',
+    )
+    assert any("hash_mismatch:EXPORT.json" in p for p in verify_backup_zip(tamper_export).problems)
+
+
+def test_security_8_atomic_export_and_import_rollback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Import rollback on write failure
+    src = tmp_path / "src"
+    _write_file(src, "AGENTS.md", "# New Agents\n")
+    _write_file(src, "MEMORY.md", "# New Memory\n")
+    _write_file(src, "USER.md", "# Brand New User\n")
+    exp = export_backup_zip(src, now_ts=_FIXED_TS)
+    assert exp.ok and exp.path is not None
+
+    dst = tmp_path / "dst"
+    _write_file(dst, "AGENTS.md", "# Old Agents\n")
+    _write_file(dst, "MEMORY.md", "# Old Memory\n")
+
+    calls = [0]
+
+    def _flaky_write(dest: Path, data: bytes) -> None:
+        calls[0] += 1
+        if calls[0] == 2:
+            raise OSError("disk full simulated")
+        dest.write_bytes(data)
+
+    imp = import_backup_zip(exp.path, dst, now_ts=_FIXED_TS, write_file_fn=_flaky_write)
+    assert not imp.ok
+    assert imp.rolled_back is True
+    assert (dst / "AGENTS.md").read_text(encoding="utf-8") == "# Old Agents\n"
+    assert (dst / "MEMORY.md").read_text(encoding="utf-8") == "# Old Memory\n"
+    assert not (dst / "USER.md").exists()
+    assert imp.pre_import_dir is not None and (imp.pre_import_dir / "AGENTS.md").is_file()
+
+    # Atomic export failure leaves no partial zip
+    out_dir = tmp_path / "atomic_out"
+    orig_replace = os.replace
+
+    def _boom_replace(a: Any, b: Any) -> None:
+        if str(b).endswith(".zip"):
+            raise OSError("rename failed")
+        orig_replace(a, b)
+
+    monkeypatch.setattr(os, "replace", _boom_replace)
+    failed_exp = export_backup_zip(src, output_dir=out_dir, now_ts=_FIXED_TS)
+    assert not failed_exp.ok
+    assert not list(out_dir.glob("*.zip"))
+    assert not list(out_dir.glob("*.tmp.*"))
+
+
+def test_security_9_coalescing_and_rate_limiting(bridge_env: BridgeEnv) -> None:
+    _populate_fake_home(bridge_env.config.muse_home)
+    svc = bridge_env.daemon.backup
+    now_box = [_FIXED_TS]
+    svc._clock = lambda: now_box[0]
+
+    # Hold run lock -> second concurrent request coalesces with "already running" reply
+    assert svc._run_lock.acquire(blocking=False)
+    try:
+        res_busy = svc.run_backup(FAKE_OWNER_ID, tier="vital", lang="fa")
+    finally:
+        svc._run_lock.release()
+    assert not res_busy.ok
+    assert res_busy.coalesced is True
+    assert any(
+        "در حال اجرا" in p.get("text", "")
+        for m, p in bridge_env.transport.calls
+        if m == "sendMessage"
+    )
+
+    # Coalesced call MUST NOT consume the rate-limit slot: res1 at the SAME timestamp succeeds,
+    # and rapid sequential res2 at the same timestamp is rate-limited.
+    bridge_env.transport.clear()
+    res1 = svc.run_backup(FAKE_OWNER_ID, tier="vital", lang="en")
+    assert res1.ok
+    res2 = svc.run_backup(FAKE_OWNER_ID, tier="vital", lang="en")
+    assert not res2.ok
+    assert res2.rate_limited is True
+
+    # Telegram 429 retry_after persisted cooldown
+    now_box[0] += 10.0
+    orig_upload = bridge_env.transport.upload_file
+
+    def _rl_upload(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        return {"ok": False, "error_code": 429, "parameters": {"retry_after": 30}}
+
+    bridge_env.transport.upload_file = _rl_upload  # type: ignore[method-assign]
+    bridge_env.daemon.commands._send_media_fn = None
+    svc._send_media = None
+    try:
+        res_429 = svc.run_backup(FAKE_OWNER_ID, tier="vital", lang="en")
+    finally:
+        bridge_env.transport.upload_file = orig_upload  # type: ignore[method-assign]
+    assert not res_429.ok
+    assert svc.run_backup(
+        FAKE_OWNER_ID, tier="vital", lang="en", now_ts=now_box[0] + 5.0
+    ).rate_limited
+
+    # Restore document path obeys per-chat rate limiting too (second upload at same ts blocked).
+    now_box[0] += 40.0
+    assert res1.export is not None and res1.export.path is not None
+    raw_zip = res1.export.path.read_bytes()
+    bridge_env.transport.file_blobs["rl_rst"] = raw_zip
+    doc_payload = {
+        "file_id": "rl_rst",
+        "file_name": res1.export.filename,
+        "mime_type": "application/zip",
+        "file_size": len(raw_zip),
+    }
+    bridge_env.transport.clear()
+    assert bridge_env.daemon.router.dispatch(_owner_msg("", mid=60, document=doc_payload)) == []
+    assert len(bridge_env.transport.downloads) == 1
+    bridge_env.transport.clear()
+    assert bridge_env.daemon.router.dispatch(_owner_msg("", mid=61, document=doc_payload)) == []
+    assert bridge_env.transport.downloads == []
+    assert any(
+        ("wait" in p.get("text", "").lower() or "صبر" in p.get("text", ""))
+        for m, p in bridge_env.transport.calls
+        if m == "sendMessage"
+    )
+
+
+def _incompressible_text(seed: str, lines: int = 80) -> str:
+    return "\n".join(hashlib.sha256(f"{seed}:{i}".encode()).hexdigest() for i in range(lines))
+
+
+def test_oversized_backup_offers_vital_and_split_delivery(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    _write_file(home, "MEMORY.md", _incompressible_text("mem", 90))
+    _write_file(home, "memory/a.md", _incompressible_text("a", 90))
+    _write_file(home, "memory/b.md", _incompressible_text("b", 90))
+    _write_file(home, "workspace/notes/big.md", _incompressible_text("big", 90))
+
+    small_limits = TelegramLimits(upload_max_bytes=5500)
+    cfg = BridgeConfig(
+        owner_id=FAKE_OWNER_ID,
+        bot_username=FAKE_BOT_USERNAME,
+        bot_id=FAKE_BOT_ID,
+        timezone="Asia/Tehran",
+        state_dir=tmp_path / "state",
+        muse_home=home,
+        sync_bg=True,
+        limits=small_limits,
+    )
+    transport = FakeTransport()
+    daemon = ListenerDaemon(cfg, store=StateStore(cfg), transport=transport)
+    daemon.backup._clock = lambda: _FIXED_TS
+    daemon.backup._sleep = lambda _s: None
+    daemon.language.set_mode("fa")
+
+    daemon.router.dispatch(_owner_msg("/backup full", mid=1))
+    assert transport.uploads == []
+    assert _extract_callback_data(transport, "bkp:run:vital") == ["bkp:run:vital"]
+    split_btns = _extract_callback_data(transport, "bkp:split:")
+    assert len(split_btns) == 1
+
+    # Tap split button -> sends multiple valid independently-verifiable sub-zips
+    # Verify inside upload_file hook before the temporary split_dir is cleaned up.
+    seen_verified: list[bool] = []
+    orig_upload = transport.upload_file
+
+    def _capture_upload(
+        method: str,
+        chat_id: int | str,
+        field_name: str,
+        file_path: Path,
+        fields: Any = None,
+        **kw: Any,
+    ) -> dict[str, Any]:
+        seen_verified.append(verify_backup_zip(file_path).ok)
+        return orig_upload(method, chat_id, field_name, file_path, fields, **kw)
+
+    transport.upload_file = _capture_upload  # type: ignore[method-assign]
+    daemon.commands._send_media_fn = None
+    daemon.backup._send_media = None
+    daemon.router.dispatch(_owner_cb(split_btns[0], mid=2, uid=2))
+    assert len(seen_verified) >= 2
+    assert all(seen_verified)
+
+
+def test_scheduling_restart_missed_runs_prune_notify_only_and_secret_abort_non_loop(
+    tmp_path: Path,
+) -> None:
+    home = tmp_path / "home"
+    _populate_fake_home(home)
+    state_dir = tmp_path / "state"
+    cfg = BridgeConfig(
+        owner_id=FAKE_OWNER_ID,
+        bot_username=FAKE_BOT_USERNAME,
+        bot_id=FAKE_BOT_ID,
+        timezone="Asia/Tehran",
+        state_dir=state_dir,
+        muse_home=home,
+        sync_bg=True,
+    )
+    t1 = FakeTransport()
+    d1 = ListenerDaemon(cfg, store=StateStore(cfg), transport=t1)
+    d1.language.set_mode("fa")
+
+    # Configure interval 12h + keep_n=2 via /backup schedule
+    d1.store.update_backup_settings(
+        {
+            "schedule_mode": "interval",
+            "interval_hours": 12,
+            "keep_n": 2,
+            "schedule_armed_ts": _FIXED_TS,
+            "last_success_ts": _FIXED_TS,
+        }
+    )
+
+    # Restart daemon -> schedule survives from settings.json
+    t2 = FakeTransport()
+    d2 = ListenerDaemon(cfg, store=StateStore(cfg), transport=t2)
+    d2.language.set_mode("fa")
+    bcfg = d2.backup.get_config()
+    assert bcfg["schedule_mode"] == "interval"
+    assert bcfg["interval_hours"] == 12
+    assert compute_next_due_ts(bcfg, now_ts=_FIXED_TS + 60) == pytest.approx(_FIXED_TS + 12 * 3600)
+
+    # Not due yet -> 0 runs
+    assert d2.backup.tick(_FIXED_TS + 11 * 3600) is False
+
+    # Missed 40h while asleep -> runs ONCE with late notice, does NOT stack
+    wake_ts = _FIXED_TS + 40 * 3600
+    assert d2.backup.tick(wake_ts) is True
+    assert len(t2.uploads) == 1
+    assert "تأخیر" in t2.uploads[0][4]["caption"]
+    assert d2.backup.tick(wake_ts + 10) is False
+    assert len(t2.uploads) == 1
+
+    # Notify-only mode replaces attachment with text notice
+    t2.clear()
+    d2.store.update_backup_settings({"send_zip": False})
+    next_ts = wake_ts + 12 * 3600 + 5
+    assert d2.backup.tick(next_ts) is True
+    assert t2.uploads == []
+    assert any("فقط اعلان" in p.get("text", "") for m, p in t2.calls if m == "sendMessage")
+
+    # Keep-N pruning keeps newest and deletes older
+    extra_ts = next_ts + 12 * 3600 + 5
+    assert d2.backup.tick(extra_ts) is True
+    assert len(list_stored_backups(home)) == 2
+    assert prune_backups(home, 0)  # never deletes the newest even if passed 0
+    assert len(list_stored_backups(home)) == 1
+
+    # Secret-scan abort during scheduled run notifies owner ONCE and does NOT loop
+    t2.clear()
+    _write_file(home, "MEMORY.md", f"oops {_synthetic_secrets()['sk_api_key']}\n")
+    abort_ts = extra_ts + 12 * 3600 + 5
+    assert d2.backup.tick(abort_ts) is True
+    assert any("الگوی راز" in p.get("text", "") for m, p in t2.calls if m == "sendMessage")
+    assert all(_synthetic_secrets()["sk_api_key"] not in p.get("text", "") for _, p in t2.calls)
+    # Next tick 60s later MUST NOT retry in a loop!
+    assert d2.backup.tick(abort_ts + 60) is False
+
+
+def test_backup_schedule_ui_custom_hours_nl_list_and_kill_switch(
+    bridge_env: BridgeEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _populate_fake_home(bridge_env.config.muse_home)
+    bridge_env.daemon.language.set_mode("fa")
+
+    # NL schedule parser accuracy
+    assert parse_backup_schedule_intent("هر ۱۲ ساعت بکاپ بفرست") is not None
+    assert parse_backup_schedule_intent("backup every 6 hours") is not None
+    assert parse_backup_schedule_intent("هر روز ساعت ۸:۳۰ بکاپ بگیر") is not None
+    assert parse_backup_schedule_intent("هر جمعه ساعت ۳ بکاپ بفرست") is not None
+    assert parse_backup_schedule_intent("بکاپ خودکار رو خاموش کن") is not None
+    assert parse_backup_schedule_intent("دیروز بکاپ گرفتم چطور بود؟") is None
+    assert parse_backup_schedule_intent("بکاپ چیست؟") is None
+
+    # NL message proposes schedule + confirm button (does not mutate before confirm)
+    bridge_env.transport.clear()
+    assert bridge_env.daemon.router.dispatch(_owner_msg("هر ۱۲ ساعت بکاپ بفرست", mid=1)) == []
+    assert bridge_env.daemon.backup.get_config()["schedule_mode"] == "off"
+    nl_ok = _extract_callback_data(bridge_env.transport, "bkp:nl_ok:")[0]
+    bridge_env.daemon.router.dispatch(_owner_cb(nl_ok, mid=2, uid=2))
+    assert bridge_env.daemon.backup.get_config()["schedule_mode"] == "interval"
+    assert bridge_env.daemon.backup.get_config()["interval_hours"] == 12
+
+    # Custom hours flow via /backup schedule button -> typed Persian digits (no ForceReply)
+    bridge_env.transport.clear()
+    bridge_env.daemon.router.dispatch(_owner_msg("/backup schedule", mid=3))
+    bridge_env.daemon.router.dispatch(_owner_cb("bkp:sch:custom", mid=4, uid=4))
+    assert bridge_env.daemon.router.dispatch(_owner_msg("۱۸", mid=5)) == []
+    assert bridge_env.daemon.backup.get_config()["interval_hours"] == 18
+
+    # /backup list -> re-send & confirmed delete
+    bridge_env.daemon.backup._clock = lambda: _FIXED_TS
+    bridge_env.daemon.router.dispatch(_owner_msg("/backup", mid=6))
+    bridge_env.transport.clear()
+    bridge_env.daemon.router.dispatch(_owner_msg("/backup list", mid=7))
+    del_ask = _extract_callback_data(bridge_env.transport, "bkp:del_ask:")[0]
+    bridge_env.transport.clear()
+    bridge_env.daemon.router.dispatch(_owner_cb(del_ask, mid=8, uid=8))
+    del_ok = _extract_callback_data(bridge_env.transport, "bkp:del_ok:")[0]
+    bridge_env.daemon.router.dispatch(_owner_cb(del_ok, mid=9, uid=9))
+    assert list_stored_backups(bridge_env.config.muse_home) == []
+
+    # Arbitrary non-backup zip falls through silently to normal document quick-menu
+    arb_zip = bridge_env.config.state_dir.parent / "arbitrary.zip"
+    with zipfile.ZipFile(arb_zip, "w") as zf:
+        zf.writestr("hello.txt", b"world")
+    bridge_env.transport.file_blobs["arb_fid"] = arb_zip.read_bytes()
+    bridge_env.transport.clear()
+    bridge_env.daemon.router.dispatch(
+        _owner_msg("", mid=10, document={"file_id": "arb_fid", "file_name": "arbitrary.zip"})
+    )
+    assert _extract_callback_data(bridge_env.transport, "qm:")  # normal quick-menu opened
+
+    # Feature flag disabled & TG_NO_BACKUP=1 kill-switch disable cleanly
+    bridge_env.store.update_backup_settings({"enabled": False})
+    bridge_env.transport.clear()
+    assert not bridge_env.daemon.backup.tick(_FIXED_TS + 999999)
+    bridge_env.daemon.router.dispatch(_owner_msg("/backup", mid=11))
+    assert bridge_env.transport.uploads == []
+    bridge_env.store.update_backup_settings({"enabled": True})
+    monkeypatch.setenv("TG_NO_BACKUP", "1")
+    assert not bridge_env.daemon.backup.is_enabled()
+    assert (
+        compute_next_due_ts({"enabled": True, "schedule_mode": "interval"}, now_ts=_FIXED_TS)
+        is None
+    )
+
+
+def test_daily_and_weekly_schedule_due_missed_and_abort_non_loop(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    _populate_fake_home(home)
+    cfg = BridgeConfig(
+        owner_id=FAKE_OWNER_ID,
+        bot_username=FAKE_BOT_USERNAME,
+        bot_id=FAKE_BOT_ID,
+        timezone="Asia/Tehran",
+        state_dir=tmp_path / "state",
+        muse_home=home,
+        sync_bg=True,
+    )
+    transport = FakeTransport()
+    daemon = ListenerDaemon(cfg, store=StateStore(cfg), transport=transport)
+    daemon.language.set_mode("fa")
+    tz = ZoneInfo("Asia/Tehran")
+
+    # Daily schedule at 03:00 Asia/Tehran armed on 2026-12-26 14:30.
+    daemon.store.update_backup_settings(
+        {
+            "schedule_mode": "daily",
+            "daily_time": "03:00",
+            "schedule_armed_ts": _FIXED_TS,
+            "last_scheduled_ts": 0.0,
+            "last_abort_ts": 0.0,
+            "last_abort_due_ts": 0.0,
+        }
+    )
+    expected_daily_due = datetime(2026, 12, 27, 3, 0, 0, tzinfo=tz).timestamp()
+    bcfg = daemon.backup.get_config()
+    assert compute_next_due_ts(bcfg, now_ts=_FIXED_TS + 60) == pytest.approx(expected_daily_due)
+    assert daemon.backup.tick(expected_daily_due - 60) is False
+
+    # Wake 3 days late (2026-12-30 10:00) -> runs ONCE with late notice, does NOT stack.
+    wake_daily = datetime(2026, 12, 30, 10, 0, 0, tzinfo=tz).timestamp()
+    assert daemon.backup.tick(wake_daily) is True
+    assert len(transport.uploads) == 1
+    assert "تأخیر" in transport.uploads[0][4]["caption"]
+    assert daemon.backup.tick(wake_daily + 60) is False
+    assert len(transport.uploads) == 1
+    next_daily = datetime(2026, 12, 31, 3, 0, 0, tzinfo=tz).timestamp()
+    assert compute_next_due_ts(daemon.backup.get_config(), now_ts=wake_daily + 60) == pytest.approx(
+        next_daily
+    )
+
+    # Overdue daily run that aborts on secret notifies ONCE and advances past wake (no loop).
+    transport.clear()
+    _write_file(home, "MEMORY.md", f"leak {_synthetic_secrets()['sk_api_key']}\n")
+    abort_wake = datetime(2027, 1, 2, 9, 0, 0, tzinfo=tz).timestamp()
+    assert daemon.backup.tick(abort_wake) is True
+    assert any("الگوی راز" in p.get("text", "") for m, p in transport.calls if m == "sendMessage")
+    assert all(
+        _synthetic_secrets()["sk_api_key"] not in p.get("text", "") for _, p in transport.calls
+    )
+    assert daemon.backup.tick(abort_wake + 60) is False
+    expected_after_abort = datetime(2027, 1, 3, 3, 0, 0, tzinfo=tz).timestamp()
+    assert compute_next_due_ts(daemon.backup.get_config(), now_ts=abort_wake + 60) == pytest.approx(
+        expected_after_abort
+    )
+
+    # Restore clean file and test weekly schedule (Friday == weekday 4, 03:00 Asia/Tehran).
+    _write_file(home, "MEMORY.md", "# Clean memory\n")
+    transport.clear()
+    armed_weekly = datetime(2026, 12, 26, 14, 30, 0, tzinfo=tz).timestamp()  # Saturday
+    daemon.store.update_backup_settings(
+        {
+            "schedule_mode": "weekly",
+            "weekly_day": 4,  # Friday
+            "weekly_time": "03:00",
+            "schedule_armed_ts": armed_weekly,
+            "last_scheduled_ts": 0.0,
+            "last_abort_ts": 0.0,
+            "last_abort_due_ts": 0.0,
+        }
+    )
+    expected_fri_due = datetime(2027, 1, 1, 3, 0, 0, tzinfo=tz).timestamp()
+    assert compute_next_due_ts(
+        daemon.backup.get_config(), now_ts=armed_weekly + 60
+    ) == pytest.approx(expected_fri_due)
+    assert daemon.backup.tick(expected_fri_due - 60) is False
+
+    # Wake 10 days after expected Friday (2027-01-11 10:00 Monday) -> runs ONCE with late notice.
+    wake_weekly = datetime(2027, 1, 11, 10, 0, 0, tzinfo=tz).timestamp()
+    assert daemon.backup.tick(wake_weekly) is True
+    assert len(transport.uploads) == 1
+    assert "تأخیر" in transport.uploads[0][4]["caption"]
+    assert daemon.backup.tick(wake_weekly + 60) is False
+    expected_next_fri = datetime(2027, 1, 15, 3, 0, 0, tzinfo=tz).timestamp()
+    assert compute_next_due_ts(
+        daemon.backup.get_config(), now_ts=wake_weekly + 60
+    ) == pytest.approx(expected_next_fri)
+
+
+def test_backup_routes_through_secret_guard_and_timezone_rules(tmp_path: Path) -> None:
+    # 1. Shared SecretGuard proof: injected custom pattern blocks export & verify without leak.
+    src = tmp_path / "src_guard"
+    canary = "CUSTOM_CANARY_4829"
+    _write_file(src, "MEMORY.md", f"note containing {canary}\n")
+    custom_guard = SecretGuard(pattern=re.compile(r"CUSTOM_CANARY_\d{4}"))
+    exp_blocked = export_backup_zip(src, now_ts=_FIXED_TS, secret_guard=custom_guard)
+    assert not exp_blocked.ok
+    assert exp_blocked.secret_hits
+    assert exp_blocked.secret_hits[0].pattern == "custom_secret"
+    assert canary not in str(exp_blocked)
+
+    # Export clean with default guard, then verify with custom guard rejects it.
+    exp_clean = export_backup_zip(src, now_ts=_FIXED_TS)
+    assert exp_clean.ok and exp_clean.path is not None
+    ver_blocked = verify_backup_zip(exp_clean.path, secret_guard=custom_guard)
+    assert not ver_blocked.ok
+    assert any("secret_hit:MEMORY.md:custom_secret" in p for p in ver_blocked.problems)
+    assert canary not in str(ver_blocked)
+
+    # 2. UTC fallback when owner timezone is unset (no silent hardcoded regional zone).
+    utc_home = tmp_path / "utc_home"
+    _populate_fake_home(utc_home)
+    cfg_unset_tz = BridgeConfig(
+        owner_id=FAKE_OWNER_ID,
+        bot_username=FAKE_BOT_USERNAME,
+        bot_id=FAKE_BOT_ID,
+        timezone="",
+        state_dir=tmp_path / "utc_state",
+        muse_home=utc_home,
+        sync_bg=True,
+    )
+    t_utc = FakeTransport()
+    d_utc = ListenerDaemon(cfg_unset_tz, store=StateStore(cfg_unset_tz), transport=t_utc)
+    d_utc.backup._clock = lambda: _FIXED_TS
+    d_utc.language.set_mode("fa")
+    assert d_utc.backup.get_config()["timezone"] == "UTC"
+    d_utc.router.dispatch(_owner_msg("/backup", mid=1))
+    assert len(t_utc.uploads) == 1
+    assert "UTC, UTC+00:00" in t_utc.uploads[0][4]["caption"]
+
+    # 3. Interval schedules count elapsed UTC time and stay independent across zone changes.
+    tz_home = tmp_path / "tz_home"
+    _populate_fake_home(tz_home)
+    cfg_tz = BridgeConfig(
+        owner_id=FAKE_OWNER_ID,
+        bot_username=FAKE_BOT_USERNAME,
+        bot_id=FAKE_BOT_ID,
+        timezone="Asia/Tehran",
+        state_dir=tmp_path / "tz_state",
+        muse_home=tz_home,
+        sync_bg=True,
+    )
+    t_tz = FakeTransport()
+    d_tz = ListenerDaemon(cfg_tz, store=StateStore(cfg_tz), transport=t_tz)
+    d_tz.store.update_backup_settings(
+        {
+            "schedule_mode": "interval",
+            "interval_hours": 12,
+            "schedule_armed_ts": _FIXED_TS,
+            "last_success_ts": _FIXED_TS,
+        }
+    )
+    due_before = compute_next_due_ts(d_tz.backup.get_config(), now_ts=_FIXED_TS + 60)
+    d_tz.store.update_settings({"timezone": "Europe/Berlin"})
+    assert d_tz.backup.get_config()["timezone"] == "Europe/Berlin"
+    due_after = compute_next_due_ts(d_tz.backup.get_config(), now_ts=_FIXED_TS + 60)
+    assert due_before == pytest.approx(_FIXED_TS + 12 * 3600)
+    assert due_after == pytest.approx(due_before)
+
+    # 4. Daily schedule across Europe/Berlin DST spring-forward (2026-03-29) & fall-back (10-25).
+    berlin = ZoneInfo("Europe/Berlin")
+    spring_armed = datetime(2026, 3, 28, 0, 0, 0, tzinfo=berlin).timestamp()
+    d_tz.store.update_backup_settings(
+        {
+            "schedule_mode": "daily",
+            "daily_time": "03:30",
+            "timezone": "Europe/Berlin",
+            "schedule_armed_ts": spring_armed,
+            "last_scheduled_ts": 0.0,
+            "last_abort_ts": 0.0,
+            "last_abort_due_ts": 0.0,
+        }
+    )
+    expected_28 = datetime(2026, 3, 28, 3, 30, 0, tzinfo=berlin).timestamp()
+    expected_29 = datetime(2026, 3, 29, 3, 30, 0, tzinfo=berlin).timestamp()
+    expected_30 = datetime(2026, 3, 30, 3, 30, 0, tzinfo=berlin).timestamp()
+    assert compute_next_due_ts(d_tz.backup.get_config(), now_ts=spring_armed) == pytest.approx(
+        expected_28
+    )
+    assert d_tz.backup.tick(expected_28 + 1) is True
+    assert d_tz.backup.tick(expected_28 + 60) is False
+    assert compute_next_due_ts(d_tz.backup.get_config(), now_ts=expected_28 + 60) == pytest.approx(
+        expected_29
+    )
+    assert format_backup_timestamps(expected_29, "Europe/Berlin").utc_offset == "UTC+02:00"
+    assert d_tz.backup.tick(expected_29 + 1) is True
+    assert d_tz.backup.tick(expected_29 + 60) is False
+    assert compute_next_due_ts(d_tz.backup.get_config(), now_ts=expected_29 + 60) == pytest.approx(
+        expected_30
+    )
+
+    fall_armed = datetime(2026, 10, 25, 0, 0, 0, tzinfo=berlin).timestamp()
+    d_tz.store.update_backup_settings(
+        {
+            "schedule_mode": "daily",
+            "daily_time": "02:30",
+            "timezone": "Europe/Berlin",
+            "schedule_armed_ts": fall_armed,
+            "last_scheduled_ts": 0.0,
+            "last_abort_ts": 0.0,
+            "last_abort_due_ts": 0.0,
+        }
+    )
+    expected_oct25 = datetime(2026, 10, 25, 2, 30, 0, tzinfo=berlin).timestamp()
+    expected_oct26 = datetime(2026, 10, 26, 2, 30, 0, tzinfo=berlin).timestamp()
+    assert compute_next_due_ts(d_tz.backup.get_config(), now_ts=fall_armed) == pytest.approx(
+        expected_oct25
+    )
+    assert d_tz.backup.tick(expected_oct25 + 1) is True
+    assert d_tz.backup.tick(expected_oct25 + 1800) is False
+    assert d_tz.backup.tick(expected_oct25 + 3700) is False
+    assert compute_next_due_ts(
+        d_tz.backup.get_config(), now_ts=expected_oct25 + 3700
+    ) == pytest.approx(expected_oct26)

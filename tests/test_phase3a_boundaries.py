@@ -258,6 +258,10 @@ def test_private_only_commands_blocked_in_group(bridge_env: BridgeEnv, cmd: str)
         "priv:ask:history",
         "cmd:settings",
         "cmd:status",
+        "bkp:run:vital",
+        "bkp:sch:view",
+        "bkp:list:0",
+        "bkp:rst_ok:abc",
     ],
 )
 def test_private_only_callbacks_blocked_in_group(bridge_env: BridgeEnv, data: str) -> None:
