@@ -132,6 +132,7 @@ EVENT_TAXONOMY: frozenset[str] = frozenset(
         "backup_sent",
         "backup_failed",
         "backup_secret_aborted",
+        "backup_secret_excluded",
         "backup_schedule_updated",
         "backup_scheduled_run",
         "backup_pruned",
@@ -143,6 +144,8 @@ EVENT_TAXONOMY: frozenset[str] = frozenset(
         "backup_coalesced",
         "backup_rate_limited",
         "proxy_auth_error",
+        "proxy_auth_self_restart",
+        "listener_singleton_held",
         "listener_recreate_triggered",
         "listener_recreate_backoff",
         "listener_recreate_failed",
@@ -174,40 +177,60 @@ SECRET_RE: re.Pattern[str] = re.compile(
     r"|" + _PASSWORD_ASSIGN_PATTERN + r")"
 )
 
-# Shared named-pattern registry for SecretGuard (reports file + pattern name only, never values).
+# Shared precision-tuned named-pattern registry for backup/document SecretGuard scans
+# (reports file + pattern name + plain reason only, never values).
+# Log-scrubbing patterns (SECRET_RE and _SCRUB_PATTERNS) intentionally stay broad.
 NAMED_SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "telegram_bot_token",
-        re.compile(r"(?<![A-Za-z0-9_-])\d{6,15}:[A-Za-z0-9_-]{30,}(?![A-Za-z0-9_-])"),
+        re.compile(r"(?<![A-Za-z0-9_-])\d{8,15}:[A-Za-z0-9_-]{35}(?![A-Za-z0-9_-])"),
     ),
     (
         "sk_api_key",
         re.compile(
-            r"\b(?:sk|rk)-(?:proj-|ant-|live_|test_)?[A-Za-z0-9_-]{20,}"
-            r"|\b(?:sk|rk)_live_[A-Za-z0-9]{16,}"
+            r"(?<![A-Za-z0-9_-])(?:(?:sk|rk)-(?:proj-|ant-|svcacct-|admin-|or-v1-|live_|test_)?"
+            r"[A-Za-z0-9_-]{24,}|(?:sk|rk)_live_[A-Za-z0-9]{24,})(?![A-Za-z0-9_-])"
         ),
     ),
     (
         "github_token",
-        re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,})"),
+        re.compile(
+            r"(?<![A-Za-z0-9_])(?:gh[pousr]_[A-Za-z0-9]{36}"
+            r"|github_pat_[A-Za-z0-9]{22}_[A-Za-z0-9]{59}"
+            r"|github_pat_[A-Za-z0-9_]{50,})(?![A-Za-z0-9_])"
+        ),
     ),
     ("aws_access_key", re.compile(r"\b(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}\b")),
-    ("private_key_block", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
-    ("google_api_key", re.compile(r"\bAIza[0-9A-Za-z_-]{30,}")),
+    (
+        "private_key_block",
+        re.compile(
+            r"-----BEGIN (?:(?:RSA|EC|DSA|OPENSSH|ENCRYPTED|PGP) )?PRIVATE KEY(?: BLOCK)?-----"
+        ),
+    ),
+    (
+        "google_api_key",
+        re.compile(r"(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{35}(?![A-Za-z0-9_-])"),
+    ),
     (
         "jwt_token",
-        re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"),
+        re.compile(
+            r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{12,}\.eyJ[A-Za-z0-9_-]{12,}"
+            r"\.[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])"
+        ),
     ),
     (
         "cloudflare_token",
         re.compile(
-            r"(?i)\bv1\.0-[0-9a-f]{24}-[0-9a-f]{100,}\b"
-            r"|\bcf(?:at|ut|pt)_[A-Za-z0-9_-]{20,}"
-            r"|\b(?:cloudflare|cf)[_-](?:api[_-]?)?(?:token|key)\s*[:=]\s*"
-            r"(?:['\"][A-Za-z0-9_-]{20,}['\"]|[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_.\[\(]))"
+            r"(?<![A-Za-z0-9_-])(?:v1\.0-[0-9a-f]{24}-[0-9a-f]{100,}"
+            r"|cf(?:at|ut|pt)_[A-Za-z0-9_-]{32,})(?![A-Za-z0-9_-])"
+            r"|(?i:\b(?:cloudflare|cf)[_-](?:api[_-]?)?(?:token|key)\s*[:=]\s*"
+            r"(?:['\"][A-Za-z0-9_-]{20,}['\"]|[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_.\[\(])))"
         ),
     ),
-    ("bearer_token", re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/-]{20,}=*")),
+    (
+        "bearer_token",
+        re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/-]{20,}=*(?![A-Za-z0-9._~+/-])"),
+    ),
     (
         "password_token_assignment",
         re.compile(
@@ -217,10 +240,31 @@ NAMED_SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"['\"]?([^\s'\"`<>]{8,})"
         ),
     ),
-    ("proxy_link", re.compile(r"(?i)\b(?:vless|vmess|trojan|ss)://[^\s\"'<>)]{8,}")),
-    ("gitlab_token", re.compile(r"\bglpat-[A-Za-z0-9_-]{20,}")),
-    ("slack_token", re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{10,}")),
-    ("huggingface_token", re.compile(r"\bhf_[A-Za-z0-9]{20,}")),
+    (
+        "proxy_link",
+        re.compile(
+            r"(?i)(?<![A-Za-z0-9_])(?:"
+            r"(?:vless|trojan)://[^\s\"'<>@)]{4,}@[A-Za-z0-9._:\[\]-]+(?::\d+)?(?:[/?#][^\s\"'<>)]*)?"
+            r"|vmess://(?:[A-Za-z0-9+/=_-]{16,}|[^\s\"'<>@)]{4,}@[A-Za-z0-9._:\[\]-]+)"
+            r"|ss://(?:[A-Za-z0-9+/=_-]{12,}|[^\s\"'<>@)]{4,}@[A-Za-z0-9._:\[\]-]+)(?:[:/?#][^\s\"'<>)]*)?"
+            r")"
+        ),
+    ),
+    (
+        "gitlab_token",
+        re.compile(r"(?<![A-Za-z0-9_-])glpat-[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])"),
+    ),
+    (
+        "slack_token",
+        re.compile(
+            r"(?<![A-Za-z0-9_-])xox[abprs]-(?:[0-9]{9,}-[A-Za-z0-9-]{10,}|[A-Za-z0-9-]{24,})"
+            r"(?![A-Za-z0-9_-])"
+        ),
+    ),
+    (
+        "huggingface_token",
+        re.compile(r"(?<![A-Za-z0-9_])hf_[A-Za-z0-9]{34}(?![A-Za-z0-9_])"),
+    ),
 )
 
 # Matches Telegram bot token paths, credential surrogates, API/private keys, and

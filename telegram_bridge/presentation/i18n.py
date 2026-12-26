@@ -1524,6 +1524,21 @@ FA_CATALOG: dict[str, str] = {
     "backup.restore.failed": (
         "⛔ <b>بازیابی انجام نشد</b>\nدلیل: <code>{reason}</code>\n{details}"
     ),
+    "secret.reason.definite_credential": "الگوی دقیق اعتبارنامه",
+    "secret.reason.assignment_context": "انتساب رمز یا توکن",
+    "secret.reason.assignment_in_document_text": "انتساب رمز یا توکن در متن سند",
+    "secret.reason.credential_context": "همراه با برچسب یا زمینه اعتبارنامه",
+    "secret.reason.credential_context_in_binary": "الگوی اعتبارنامه با زمینه معتبر داخل سند باینری",
+    "secret.reason.valid_jwt_structure": "ساختار معتبر توکن JWT",
+    "secret.reason.binary_shape_no_context": "الگوی مشابه در فایل باینری بدون زمینه اعتبارنامه",
+    "secret.reason.binary_lone_header": "سرآیند تنهای کلید بدون بدنه در فایل باینری",
+    "secret.reason.custom_pattern_match": "انطباق با الگوی سفارشی محافظ راز",
+    "backup.excluded_caption_note": ("⚠️ {total} فایل مشکوک از بکاپ حذف شد (بدون مقدار):\n{hits}"),
+    "backup.excluded_caption_short": ("⚠️ {total} فایل مشکوک از بکاپ حذف شد — جزئیات در پیام بعدی."),
+    "backup.excluded_report": (
+        "⚠️ <b>فایل‌های حذف‌شده از بکاپ ({total} مورد)</b>\n"
+        "بکاپ بدون این فایل‌ها کامل شد (فقط نام فایل، الگو و دلیل):\n{hits}"
+    ),
 }
 
 EN_CATALOG: dict[str, str] = {
@@ -2973,6 +2988,27 @@ EN_CATALOG: dict[str, str] = {
     ),
     "backup.restore.failed": (
         "⛔ <b>Restore aborted</b>\nReason: <code>{reason}</code>\n{details}"
+    ),
+    "secret.reason.definite_credential": "exact credential shape",
+    "secret.reason.assignment_context": "password/token assignment",
+    "secret.reason.assignment_in_document_text": "password/token assignment in document text",
+    "secret.reason.credential_context": "with credential label/context",
+    "secret.reason.credential_context_in_binary": "credential shape with context inside binary doc",
+    "secret.reason.valid_jwt_structure": "valid JWT structure",
+    "secret.reason.binary_shape_no_context": (
+        "shape-only match in binary file without credential context"
+    ),
+    "secret.reason.binary_lone_header": "lone key header without body in binary file",
+    "secret.reason.custom_pattern_match": "custom secret-guard pattern match",
+    "backup.excluded_caption_note": (
+        "⚠️ {total} ambiguous file(s) excluded from backup (no values):\n{hits}"
+    ),
+    "backup.excluded_caption_short": (
+        "⚠️ {total} ambiguous file(s) excluded — see details in next message."
+    ),
+    "backup.excluded_report": (
+        "⚠️ <b>Files excluded from backup ({total} item(s))</b>\n"
+        "Backup completed without these files (file, pattern, and reason only):\n{hits}"
     ),
 }
 

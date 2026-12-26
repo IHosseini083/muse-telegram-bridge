@@ -205,17 +205,17 @@ def _build_synthetic_zip(
 
 
 def _synthetic_secrets() -> dict[str, str]:
-    """Build synthetic secret test strings dynamically so PII scanners stay clean."""
+    """Build real-shape synthetic test strings dynamically so PII scanners stay clean."""
     jwt_hdr = "eyJ" + "hbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"
     jwt_pay = "eyJ" + "zdWIiOiIxMjM0NTY3ODkwIn0"
     jwt_sig = "TJVA95OrM7E2cBab30RMHrHDcEfxjoYZgeFONFh7HgQ"
     return {
-        "telegram_bot_token": "123456" + "789:" + "AAE" + "abcdefghij0123456789abcdefghij",
+        "telegram_bot_token": "123456" + "789:" + "AAE" + "abcdefghij0123456789abcdefghijkl",
         "sk_api_key": "sk" + "-proj-" + "A1B2C3D4E5F6G7H8I9J0K1L2",
-        "github_token": "gh" + "p_" + "A1B2C3D4E5F6G7H8I9J0K1L2M3N4O5P6",
+        "github_token": "gh" + "p_" + "A1B2C3D4E5F6G7H8I9J0K1L2M3N4O5P6Q7R8",
         "aws_access_key": "AK" + "IA" + "IOSFODNN7EXAMPLE",
         "private_key_block": "-----BEGIN " + "RSA PRIVATE KEY-----",
-        "google_api_key": "AI" + "za" + "SyDummyKeyForUnitTestsOnly0123456789",
+        "google_api_key": "AI" + "za" + "SyDummyKeyForUnitTestsOnly012345678",
         "jwt_token": f"{jwt_hdr}.{jwt_pay}.{jwt_sig}",
         "cloudflare_token": "cf" + "at_" + "abcdefghijklmnopqrstuvwxyz012345",
         "bearer_token": "Bearer " + "abcdef0123456789abcdef0123456789",
@@ -224,6 +224,9 @@ def _synthetic_secrets() -> dict[str, str]:
         "proxy_link_vmess": "vmess" + "://eyJhZGQiOiJleGFtcGxlLmNvbSJ9",
         "proxy_link_trojan": "trojan" + "://pass1234@example.com:443",
         "proxy_link_ss": "ss" + "://YWVzLTI1Ni1nY206cGFzcw@example.com:8388",
+        "gitlab_token": "gl" + "pat-" + "A1B2C3D4E5F6G7H8I9J0",
+        "slack_token": "xo" + "xb-" + "123456789" + "-" + "987654321" + "-" + "AbCdEfGhIjKlMnOp",
+        "huggingface_token": "hf" + "_" + "aB1cD2eF3gH4iJ5kL6mN7oP8qR9sT0uV1w",
     }
 
 
@@ -1816,3 +1819,453 @@ def test_backup_quiet_hours_manual_and_scheduled(tmp_path: Path) -> None:
     ]
     assert ack_d and ack_d[0].get("disable_notification") is True
     assert transport.uploads[-1][4].get("disable_notification") is not True
+
+
+def _make_pdf_bytes(raw_body: bytes, *, compressed_stream: bytes | None = None) -> bytes:
+    import zlib
+
+    parts = [b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n", raw_body, b"\n"]
+    if compressed_stream is not None:
+        zdata = zlib.compress(compressed_stream)
+        parts.extend(
+            [
+                b"5 0 obj\n<< /Filter /FlateDecode /Length ",
+                str(len(zdata)).encode("ascii"),
+                b" >>\nstream\n",
+                zdata,
+                b"\nendstream\nendobj\n",
+            ]
+        )
+    parts.append(b"xref\n0 2\n0000000000 65535 f \n0000000010 00000 n \n%%EOF\n")
+    return b"".join(parts)
+
+
+def _make_docx_bytes(xml_text: str) -> bytes:
+    import io
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("word/document.xml", xml_text.encode("utf-8"))
+    return buf.getvalue()
+
+
+def test_smart_scan_pdf_exam_refs_vs_ambiguous_exclude_vs_real_abort(tmp_path: Path) -> None:
+    """PDF refs scan clean; context-free real shape excludes one PDF; context hit aborts."""
+    # 1. Live exam PDF false-positive shape: \d{6}:[A-Za-z0-9_-]{32} scans completely clean.
+    pdf_ref = "123456" + ":" + "AbCdEfGhIjKlMnOpQrStUvWxYz012345"
+    clean_home = tmp_path / "pdf_clean"
+    _write_file(clean_home, "MEMORY.md", "# Clean memory\n")
+    _write_file(
+        clean_home,
+        "workspace/goals/exam/files/kvafaee-sample.pdf",
+        _make_pdf_bytes(f"BT (Ref {pdf_ref}) Tj ET\n".encode("ascii")),
+    )
+    exp_clean = export_backup_zip(clean_home, tier="full", now_ts=_FIXED_TS)
+    assert exp_clean.ok, f"PDF internal reference triggered false positive: {exp_clean.secret_hits}"
+    assert exp_clean.secret_hits == ()
+    assert exp_clean.excluded_files == ()
+    assert exp_clean.path is not None
+    with zipfile.ZipFile(exp_clean.path, "r") as zf:
+        assert "workspace/goals/exam/files/kvafaee-sample.pdf" in zf.namelist()
+
+    # 2. Ambiguous shape-only real-shape bot token inside PDF (no credential context):
+    #    exclude ONLY that single PDF, finish backup, and report file + pattern + reason (fa/en).
+    real_tok = _synthetic_secrets()["telegram_bot_token"]
+    for lang, expected_phrase in (
+        ("en", "without credential context"),
+        ("fa", "بدون زمینه اعتبارنامه"),
+    ):
+        ex_home = tmp_path / f"pdf_exclude_{lang}"
+        _write_file(ex_home, "MEMORY.md", "# Important memory stays backed up\n")
+        _write_file(
+            ex_home,
+            "workspace/goals/exam/files/ambiguous.pdf",
+            _make_pdf_bytes(b"q\n\x00" + real_tok.encode("ascii") + b"\x00\nQ\n"),
+        )
+        cfg = BridgeConfig(
+            owner_id=FAKE_OWNER_ID,
+            bot_username=FAKE_BOT_USERNAME,
+            bot_id=FAKE_BOT_ID,
+            timezone="Asia/Tehran",
+            state_dir=tmp_path / f"st_ex_{lang}",
+            muse_home=ex_home,
+            sync_bg=True,
+        )
+        tr = FakeTransport()
+        daemon = ListenerDaemon(cfg, store=StateStore(cfg), transport=tr)
+        daemon.language.set_mode(lang)
+        res = daemon.backup.run_backup(FAKE_OWNER_ID, tier="full", lang=lang, now_ts=_FIXED_TS)
+        assert res.ok and res.export is not None and res.export.path is not None
+        assert len(res.export.excluded_files) == 1
+        ex_hit = res.export.excluded_files[0]
+        assert ex_hit.file == "workspace/goals/exam/files/ambiguous.pdf"
+        assert ex_hit.pattern == "telegram_bot_token"
+        assert ex_hit.action == "exclude"
+        assert ex_hit.reason == "binary_shape_no_context"
+        with zipfile.ZipFile(res.export.path, "r") as zf:
+            names = set(zf.namelist())
+            assert "MEMORY.md" in names
+            assert "workspace/goals/exam/files/ambiguous.pdf" not in names
+            meta = json.loads(zf.read("EXPORT.json").decode("utf-8"))
+            assert meta["excluded_files"][0]["file"] == ex_hit.file
+            assert real_tok not in json.dumps(meta)
+        caption = tr.uploads[-1][4]["caption"]
+        assert "ambiguous.pdf" in caption
+        assert "telegram_bot_token" in caption
+        assert expected_phrase in caption
+        assert real_tok not in caption
+
+    # 3. Embedded real credential WITH context in raw PDF text MUST abort.
+    raw_abort_home = tmp_path / "pdf_raw_abort"
+    _write_file(
+        raw_abort_home,
+        "workspace/goals/exam/files/leaked.pdf",
+        _make_pdf_bytes(f"BT (BOT_TOKEN={real_tok}) Tj ET\n".encode("ascii")),
+    )
+    exp_raw_abort = export_backup_zip(raw_abort_home, tier="full", now_ts=_FIXED_TS)
+    assert not exp_raw_abort.ok
+    assert any(
+        h.pattern == "telegram_bot_token" and h.reason == "credential_context_in_binary"
+        for h in exp_raw_abort.secret_hits
+    )
+    assert real_tok not in str(exp_raw_abort)
+
+    # 4. Embedded real credential inside FlateDecode compressed PDF stream MUST abort.
+    comp_home = tmp_path / "pdf_comp_abort"
+    _write_file(
+        comp_home,
+        "workspace/goals/exam/files/compressed_leak.pdf",
+        _make_pdf_bytes(
+            b"BT (clean cover) Tj ET\n",
+            compressed_stream=f"BT (token: {real_tok}) Tj ET\n".encode("ascii"),
+        ),
+    )
+    exp_comp_abort = export_backup_zip(comp_home, tier="full", now_ts=_FIXED_TS)
+    assert not exp_comp_abort.ok
+    assert any(h.pattern == "telegram_bot_token" for h in exp_comp_abort.secret_hits)
+    assert real_tok not in str(exp_comp_abort)
+
+    # 5. Fake .pdf with plain UTF-8 text (no PDF magic) stays strictly scanned (no path trick).
+    spoof_home = tmp_path / "pdf_spoof"
+    _write_file(spoof_home, "workspace/goals/exam/files/fake.pdf", f"{real_tok}\n")
+    exp_spoof = export_backup_zip(spoof_home, tier="full", now_ts=_FIXED_TS)
+    assert not exp_spoof.ok
+    assert any(h.pattern == "telegram_bot_token" for h in exp_spoof.secret_hits)
+
+
+def test_smart_scan_benign_corpus_and_realistic_full_tree_vs_poisoned_patterns(
+    tmp_path: Path,
+) -> None:
+    """Representative benign classes export clean; every named pattern still aborts."""
+    # Benign realistic full tree
+    benign = tmp_path / "benign_tree"
+    _populate_fake_home(benign, include_code=True)
+    # (1) PDF object references + short 6:32 refs
+    _write_file(
+        benign,
+        "workspace/goals/alpha/files/exam.pdf",
+        _make_pdf_bytes(
+            b"12345 0 obj\n<< /Length 20 >>\nendobj\n"
+            + b"123456:"
+            + b"abcdef0123456789abcdef0123456789\n"
+            + b"99 0 R\n"
+        ),
+    )
+    # (2) OpenXML .docx with clean prose & XML
+    _write_file(
+        benign,
+        "workspace/goals/alpha/files/notes.docx",
+        _make_docx_bytes(
+            "<w:document><w:body><w:p><w:r><w:t>"
+            "Meeting notes: password: &lt;YOUR_PASSWORD&gt; and Bearer your-access-token-here"
+            "</w:t></w:r></w:p></w:body></w:document>"
+        ),
+    )
+    # (3) Image-like binary with magic bytes & ASCII noise runs (direct guard check)
+    guard = SecretGuard()
+    png_noise = (
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + b"foo:123456" + b":abcdef0123456789abcdef01234567"
+    )
+    assert guard.scan_bytes_smart(png_noise, filename="sample.png") == []
+
+    # (4) Code regex literals & ordinary assignments
+    _write_file(
+        benign,
+        "workspace/custom-connectors/demo/scanner.py",
+        "\n".join(
+            [
+                "import re",
+                r'BOT_RE = re.compile(r"(?<![A-Za-z0-9_-])\d{8,15}:[A-Za-z0-9_-]{35}")',
+                r'GH_RE = re.compile(r"\bgh[pousr]_[A-Za-z0-9]{36}")',
+                'cf_api_token = "YOUR_TOKEN_HERE"',
+                'token = os.environ.get("API_TOKEN")',
+                "",
+            ]
+        ),
+    )
+    # (5) Prose mentioning passwords/tokens, invalid JWT-like string, short wrong-shape tokens
+    _write_file(
+        benign,
+        "workspace/notes/security-docs.md",
+        "\n".join(
+            [
+                "# Auth Notes",
+                "Use header: Authorization: Bearer your-access-token-here",
+                "Set password: <YOUR_PASSWORD>",
+                "Rotate token: [REDACTED]",
+                "Example config: api_key: process.env.API_KEY",
+                "Mask example: password: ****************",
+                "Placeholder link: vless" + "://uuid@host:port",
+                "Not a slack key: xoxb" + "-example-foo",
+                "Not a github key: gh" + "p_" + "A1B2C3D4E5F6G7H8I9J0K1L2M3N4O5P6",
+                "Not a google key: AI" + "za" + "ShortRunOnly1234567890",
+                "Not an hf key: hf" + "_" + "short0123456789abcde",
+                "Not a jwt: eyJ"
+                + "notjsonhere000"
+                + ".eyJ"
+                + "alsonotjson000"
+                + ".AbCdEfGhIjKlMnOpQrStUv",
+                # (6) UUIDs, SHA-256 hex hashes, timestamps, chat_id:message_id
+                "uuid: 11111111-2222-3333-4444-555555555555",
+                "sha256: " + "a1b2c3d4" * 8,
+                "state_key: 123456789:42",
+                "ts: 1798282800",
+                "",
+            ]
+        ),
+    )
+    exp_benign = export_backup_zip(benign, tier="full", now_ts=_FIXED_TS)
+    assert exp_benign.ok, f"Benign corpus hit false positive: {exp_benign.secret_hits}"
+    assert exp_benign.secret_hits == ()
+    assert exp_benign.excluded_files == ()
+
+    # Office .docx containing real credential in embedded XML MUST abort.
+    docx_leak = tmp_path / "docx_leak"
+    sk_val = _synthetic_secrets()["sk_api_key"]
+    _write_file(
+        docx_leak,
+        "workspace/goals/alpha/files/leaked.docx",
+        _make_docx_bytes(f"<w:document><w:t>api_key = {sk_val}</w:t></w:document>"),
+    )
+    exp_docx = export_backup_zip(docx_leak, tier="full", now_ts=_FIXED_TS)
+    assert not exp_docx.ok
+    assert any(h.pattern == "sk_api_key" for h in exp_docx.secret_hits)
+    assert sk_val not in str(exp_docx)
+
+    # Poisoned tree per pattern: every single synthetic real-shape secret aborts with zero zip.
+    for pat_label, val in _synthetic_secrets().items():
+        p_home = tmp_path / f"poison_{pat_label}"
+        _write_file(p_home, "MEMORY.md", f"poisoned line: {val}\n")
+        exp_p = export_backup_zip(p_home, tier="vital", now_ts=_FIXED_TS)
+        assert not exp_p.ok, f"Poisoned tree failed to abort on {pat_label}"
+        assert exp_p.secret_hits, f"Missing secret hit metadata for {pat_label}"
+        assert exp_p.secret_hits[0].file == "MEMORY.md"
+        assert exp_p.secret_hits[0].reason
+        assert val not in str(exp_p)
+        bdir = p_home / "workspace" / "backup"
+        assert not bdir.exists() or list(bdir.glob("*.zip")) == []
+
+
+def test_backup_panel_all_actions_persistence_and_stale(tmp_path: Path) -> None:
+    """Exercise backup panel callbacks, state transitions, restart persistence, and stale input."""
+    home = tmp_path / "panel_home"
+    _populate_fake_home(home)
+    state_dir = tmp_path / "panel_state"
+    cfg = BridgeConfig(
+        owner_id=FAKE_OWNER_ID,
+        bot_username=FAKE_BOT_USERNAME,
+        bot_id=FAKE_BOT_ID,
+        timezone="Asia/Tehran",
+        state_dir=state_dir,
+        muse_home=home,
+        sync_bg=True,
+    )
+    transport = FakeTransport()
+    daemon = ListenerDaemon(cfg, store=StateStore(cfg), transport=transport)
+    daemon.language.set_mode("fa")
+    now_box = [_FIXED_TS]
+    daemon.backup._clock = lambda: now_box[0]
+
+    # 1. Create a real backup so last backup timestamp/tier/size are populated accurately.
+    r1 = daemon.backup.run_backup(FAKE_OWNER_ID, tier="vital", lang="fa")
+    assert r1.ok and r1.export is not None
+    expected_size = f"{r1.export.zip_bytes}"
+    assert int(expected_size) > 0
+
+    # 2. Schedule panel shows real last backup (with size), timezone + offset, and off checkmark.
+    transport.clear()
+    daemon.router.dispatch(_owner_msg("/backup schedule", mid=1))
+    sch_text = next(p["text"] for m, p in transport.calls if m == "sendMessage")
+    assert "Asia/Tehran, UTC+03:30" in sch_text
+    assert "B" in sch_text or "KB" in sch_text or "MB" in sch_text
+    assert "خاموش" in sch_text
+
+    # 3. Toggle tier -> full, send -> notify-only, keep -> 14, interval -> 12, custom -> 18,
+    #    daily_pick -> daily 06:00, wk_day -> wk_d:4 -> wk_t:4:0900.
+    daemon.router.dispatch(_owner_cb("bkp:sch:tier", mid=10, uid=10))
+    assert daemon.backup.get_config()["tier"] == "full"
+    # "Backup now" button must reflect stored full tier (NOT hardcoded vital).
+    assert _extract_callback_data(transport, "bkp:run:")[-1] == "bkp:run:full"
+
+    daemon.router.dispatch(_owner_cb("bkp:sch:send", mid=10, uid=11))
+    assert daemon.backup.get_config()["send_zip"] is False
+    daemon.router.dispatch(_owner_cb("bkp:sch:keep_pick", mid=10, uid=12))
+    daemon.router.dispatch(_owner_cb("bkp:sch:keep:14", mid=10, uid=13))
+    assert daemon.backup.get_config()["keep_n"] == 14
+    daemon.router.dispatch(_owner_cb("bkp:sch:int:12", mid=10, uid=14))
+    assert daemon.backup.get_config()["schedule_mode"] == "interval"
+    assert daemon.backup.get_config()["interval_hours"] == 12
+
+    # 4. 'message is not modified' on repeat edit MUST NOT emit duplicate sendMessage.
+    orig_call = transport.call
+
+    def _not_modified_call(
+        method: str, payload: dict[str, Any] | None = None, **kw: Any
+    ) -> dict[str, Any]:
+        if method == "editMessageText":
+            return {
+                "ok": False,
+                "error_code": 400,
+                "description": "Bad Request: message is not modified",
+            }
+        return orig_call(method, payload, **kw)
+
+    transport.call = _not_modified_call  # type: ignore[method-assign]
+    transport.clear()
+    daemon.router.dispatch(_owner_cb("bkp:sch:int:12", mid=10, uid=15))
+    assert not any(m == "sendMessage" for m, _p in transport.calls)
+    transport.call = orig_call  # type: ignore[method-assign]
+
+    # 5. Double-tapping bkp:sch:custom clears keyboard on previous prompt; mode:cancel clears mode.
+    transport.clear()
+    daemon.router.dispatch(_owner_cb("bkp:sch:custom", mid=10, uid=16))
+    first_prompt_id = daemon.store.read_dict(daemon.store.paths.modes)[str(FAKE_OWNER_ID)][
+        "prompt_id"
+    ]
+    daemon.router.dispatch(_owner_cb("bkp:sch:custom", mid=10, uid=17))
+    cleared_markups = [
+        p
+        for m, p in transport.calls
+        if m == "editMessageReplyMarkup" and p.get("message_id") == first_prompt_id
+    ]
+    assert cleared_markups and cleared_markups[0]["reply_markup"]["inline_keyboard"] == []
+    daemon.router.dispatch(_owner_cb("mode:cancel", mid=10, uid=18))
+    assert str(FAKE_OWNER_ID) not in daemon.store.read_dict(daemon.store.paths.modes)
+
+    # 6. Daily & weekly pickers show Persian digits in FA and persist across restart.
+    transport.clear()
+    daemon.router.dispatch(_owner_cb("bkp:sch:daily_pick", mid=10, uid=19))
+    daily_edit = next(p for m, p in transport.calls if m == "editMessageText")
+    daily_btn_texts = [
+        btn["text"] for row in daily_edit["reply_markup"]["inline_keyboard"] for btn in row
+    ]
+    assert any("۰۳:۰۰" in txt for txt in daily_btn_texts)
+    daemon.router.dispatch(_owner_cb("bkp:sch:daily:0600", mid=10, uid=20))
+    assert daemon.backup.get_config()["schedule_mode"] == "daily"
+    assert daemon.backup.get_config()["daily_time"] == "06:00"
+    transport.clear()
+    daemon.router.dispatch(_owner_cb("bkp:sch:wk_day", mid=10, uid=21))
+    daemon.router.dispatch(_owner_cb("bkp:sch:wk_d:4", mid=10, uid=22))
+    daemon.router.dispatch(_owner_cb("bkp:sch:wk_t:4:0900", mid=10, uid=23))
+    assert daemon.backup.get_config()["schedule_mode"] == "weekly"
+    assert daemon.backup.get_config()["weekly_day"] == 4
+    assert daemon.backup.get_config()["weekly_time"] == "09:00"
+
+    # Restart simulation: fresh ListenerDaemon reading same state_dir preserves all settings.
+    t_restart = FakeTransport()
+    d_restart = ListenerDaemon(cfg, store=StateStore(cfg), transport=t_restart)
+    d_restart.language.set_mode("fa")
+    d_restart.backup._clock = lambda: now_box[0]
+    rcfg = d_restart.backup.get_config()
+    assert rcfg["tier"] == "full"
+    assert rcfg["send_zip"] is False
+    assert rcfg["keep_n"] == 14
+    assert rcfg["schedule_mode"] == "weekly"
+    assert rcfg["weekly_day"] == 4 and rcfg["weekly_time"] == "09:00"
+
+    # Timezone change updates displayed next_run timezone and offset.
+    d_restart.store.update_settings({"timezone": "Europe/Berlin"})
+    t_restart.clear()
+    d_restart.router.dispatch(_owner_cb("bkp:sch:view", mid=10, uid=24))
+    berlin_txt = next(p["text"] for m, p in t_restart.calls if m == "editMessageText")
+    assert "Europe/Berlin" in berlin_txt
+    assert "UTC+01:00" in berlin_txt or "UTC+02:00" in berlin_txt
+
+    # Disabled state surfaces explicitly on schedule panel.
+    d_restart.store.update_backup_settings({"enabled": False})
+    t_restart.clear()
+    d_restart.router.dispatch(_owner_cb("bkp:sch:view", mid=10, uid=25))
+    dis_txt = next(p["text"] for m, p in t_restart.calls if m == "editMessageText")
+    assert "غیرفعال" in dis_txt
+    d_restart.store.update_backup_settings({"enabled": True})
+
+    # 7. Pagination & page-preserving delete/cancel (7 stored backups -> 2 pages).
+    for i in range(6):
+        bpath = home / "workspace" / "backup" / f"muse-backup-1405-10-0{i + 1}-1000.zip"
+        _build_synthetic_zip(bpath, {"MEMORY.md": b"# Mem\n"})
+        os.utime(bpath, (_FIXED_TS - (i + 1) * 60, _FIXED_TS - (i + 1) * 60))
+    t_restart.clear()
+    d_restart.router.dispatch(_owner_msg("/backup list 2", mid=26))
+    p2_txt = next(p["text"] for m, p in t_restart.calls if m == "sendMessage")
+    assert "2/2" in p2_txt
+    del_ask_p2 = _extract_callback_data(t_restart, "bkp:del_ask:")[0]
+    assert del_ask_p2.endswith(":1")
+    t_restart.clear()
+    d_restart.router.dispatch(_owner_cb(del_ask_p2, mid=26, uid=27))
+    assert "bkp:list:1" in _extract_callback_data(t_restart, "bkp:list:")
+    del_ok_p2 = _extract_callback_data(t_restart, "bkp:del_ok:")[0]
+    t_restart.clear()
+    d_restart.router.dispatch(_owner_cb(del_ok_p2, mid=26, uid=28))
+    assert any(m == "editMessageText" and "2/2" in p["text"] for m, p in t_restart.calls)
+
+    # 8. send_split_backup error path includes partial_note and clears dangling markup.
+    bad_zip = tmp_path / "missing_bad.zip"
+    _build_synthetic_zip(bad_zip, {"MEMORY.md": b"bad"}, tamper_manifest={"MEMORY.md": b"tampered"})
+    tok_split = d_restart.backup._record_oversized(bad_zip, "vital", now_box[0])
+    t_restart.clear()
+    assert (
+        d_restart.backup.send_split_backup(FAKE_OWNER_ID, tok_split, "en", status_msg_id=77)
+        is False
+    )
+    split_msgs = [p["text"] for m, p in t_restart.calls if m == "sendMessage"]
+    assert split_msgs and "{partial_note}" not in split_msgs[0]
+    assert any(
+        m == "editMessageReplyMarkup"
+        and p.get("message_id") == 77
+        and p["reply_markup"]["inline_keyboard"] == []
+        for m, p in t_restart.calls
+    )
+
+    # 9. Malformed / stale callbacks answer cleanly without raising or lying about cancellation.
+    stale_cases = [
+        "bkp:",
+        "bkp:unknown",
+        "bkp:list:abc",
+        "bkp:list:-1",
+        "bkp:send:",
+        "bkp:del_ask:",
+        "bkp:del_ok:",
+        "bkp:split:",
+        "bkp:nl_ok:",
+        "bkp:nl_no:nonexistent",
+        "bkp:rst_no:nonexistent",
+        "bkp:rst_ok:",
+        "bkp:rst_code_yes:",
+        "bkp:rst_code_no:",
+        "bkp:sch:int:999",
+        "bkp:sch:daily:2599",
+        "bkp:sch:wk_d:9",
+        "bkp:sch:wk_t:0:ab",
+        "bkp:sch:keep:0",
+    ]
+    for idx, bad_cb in enumerate(stale_cases, start=100):
+        t_restart.clear()
+        assert d_restart.router.dispatch(_owner_cb(bad_cb, mid=99, uid=idx)) == []
+        out_texts = [
+            str(p.get("text", ""))
+            for m, p in t_restart.calls
+            if m in ("sendMessage", "editMessageText")
+        ]
+        assert out_texts, f"stale callback {bad_cb} produced no user feedback"
+        assert all("تغییر نکرد" not in txt for txt in out_texts)
+        assert all("لغو شد" not in txt for txt in out_texts)
