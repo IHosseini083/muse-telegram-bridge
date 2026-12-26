@@ -15,6 +15,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Safe restore flow: sending a backup zip to the bot verifies zip limits (5000 entries, 10 MB/file, 200 MB total, duplicate rejection, zip-symlink rejection, compression-ratio check), exact allowlist + hard denylist, `MANIFEST.sha256` (covering `EXPORT.json`, `README.md`, `SCHEDULES.md`, and all data files), and `SecretGuard` named-pattern scanning (`NAMED_SECRET_PATTERNS`) before showing summary + confirm/cancel. Executable code files (`.py`, `.sh`, `.js`, etc.) require a second explicit confirmation listing them. Pre-import backup goes to `workspace/backup/pre-import-<timestamp>/`; writes are atomic with automatic rollback on failure.
   - Per-chat flood-safety rate limiting (including 429 cooldown persistence and restore requests), concurrent backup coalescing (without consuming a rate-limit slot), and oversized (> 50 MB) vital-tier / split-zip delivery options.
 
+### Fixed
+- **Backup secret-scan false positives on bridge source code (`telegram_bridge/domain/security.py`, `logging_utils.py`, `domain/backup.py`, `presentation/i18n.py`):** Distinguished code expressions/placeholders/env-var lookups from literal credentials and masked regex pattern-definition literals in code files without any path-based allowlisting (a real credential pasted into detector files or embedded alongside regex tokens still aborts). Non-code files (`.md`, `.json`, `.yaml`, `.txt`) remain strict; all concrete credential patterns stay at full strength in code. Abort reports now cap displayed hits at 8 and show the total hit count (`file` + `pattern` name only).
+
 ### Known Limits
 - Live Telegram Bot API backup document upload/download delivery remains **unproven live** (tested offline with fake transport and fake home).
 - Secret scanning routes through `SecretGuard` (`NAMED_SECRET_PATTERNS`) and checks known patterns only (not a guarantee against unrecognized secrets).
