@@ -340,12 +340,6 @@ class BridgeTiming:
     backup_min_interval_s: float = 1.0  # Per-chat backup flood-safety spacing
     backup_restore_ttl_s: float = 600.0  # 10 min TTL for staged restore confirmations
     backup_nl_confirm_ttl_s: float = 600.0  # 10 min TTL for NL schedule confirmations
-    proxy_probe_timeout_s: float = 5.0
-    proxy_407_error_sleep_s: float = 15.0
-    proxy_407_unhealthy_threshold: int = 2
-    proxy_recreate_base_backoff_s: float = 30.0
-    proxy_recreate_max_backoff_s: float = 300.0
-    proxy_recreate_max_attempts: int = 3
 
 
 @dataclass(frozen=True, slots=True)
@@ -628,18 +622,6 @@ class BridgePaths:
     def backup_run_lock(self) -> Path:
         return self.state_dir / "backup_run.lock"
 
-    @property
-    def listener_health(self) -> Path:
-        return self.state_dir / "listener_health.json"
-
-    @property
-    def listener_singleton_lock(self) -> Path:
-        return self.state_dir / "listener.singleton.lock"
-
-    @property
-    def proxy_fp_key(self) -> Path:
-        return self.state_dir / "proxy_fp.key"
-
 
 def validate_api_host(
     host: str,
@@ -856,7 +838,13 @@ class BridgeConfig:
             "history_retention_days": DEFAULT_HISTORY_RETENTION_DAYS,
             "archive_retention_days": DEFAULT_ARCHIVE_RETENTION_DAYS,
             "dead_letter_retention_days": DEFAULT_DEAD_LETTER_RETENTION_DAYS,
-            "backup": cast(Any, default_backup_settings(self.timezone or DEFAULT_BACKUP_TIMEZONE)),
+            "backup": cast(
+                Any,
+                default_backup_settings(
+                    self.timezone or DEFAULT_BACKUP_TIMEZONE,
+                    timezone_source="detected" if self.timezone else "fallback",
+                ),
+            ),
         }
 
     def default_settings(self) -> dict[str, Any]:
@@ -1251,13 +1239,26 @@ def normalize_digest_max_per_day(value: Any) -> int:
     return max(1, min(20, val))
 
 
-def default_backup_settings(timezone: str = DEFAULT_BACKUP_TIMEZONE) -> dict[str, Any]:
+BACKUP_TIMEZONE_SOURCES: tuple[str, ...] = ("user_set", "detected", "fallback")
+
+
+def default_backup_settings(
+    timezone: str = DEFAULT_BACKUP_TIMEZONE,
+    *,
+    timezone_source: str = "fallback",
+) -> dict[str, Any]:
     """Return a fresh copy of the default `settings.backup` dictionary."""
-    tz_clean = (timezone or "").strip() or DEFAULT_BACKUP_TIMEZONE
-    try:
-        validate_timezone(tz_clean)
-    except ValidationError:
+    tz_clean = (timezone or "").strip()
+    source = timezone_source if timezone_source in BACKUP_TIMEZONE_SOURCES else "fallback"
+    if not tz_clean:
         tz_clean = DEFAULT_BACKUP_TIMEZONE
+        source = "fallback"
+    else:
+        try:
+            validate_timezone(tz_clean)
+        except ValidationError:
+            tz_clean = DEFAULT_BACKUP_TIMEZONE
+            source = "fallback"
     return {
         "enabled": DEFAULT_BACKUP_ENABLED,
         "schedule_mode": DEFAULT_BACKUP_SCHEDULE_MODE,
@@ -1269,6 +1270,7 @@ def default_backup_settings(timezone: str = DEFAULT_BACKUP_TIMEZONE) -> dict[str
         "send_zip": DEFAULT_BACKUP_SEND_ZIP,
         "tier": DEFAULT_BACKUP_TIER,
         "timezone": tz_clean,
+        "timezone_source": source,
         "last_success_ts": 0.0,
         "last_scheduled_ts": 0.0,
         "schedule_armed_ts": 0.0,
@@ -1321,9 +1323,10 @@ def normalize_backup_settings(
     raw: Any,
     *,
     fallback_tz: str = DEFAULT_BACKUP_TIMEZONE,
+    fallback_source: str = "fallback",
 ) -> dict[str, Any]:
     """Normalize and safely default a persisted `settings.backup` dictionary."""
-    base = default_backup_settings(fallback_tz)
+    base = default_backup_settings(fallback_tz, timezone_source=fallback_source)
     if not isinstance(raw, Mapping):
         return base
 
@@ -1354,12 +1357,20 @@ def normalize_backup_settings(
     raw_tier = str(raw.get("tier") or DEFAULT_BACKUP_TIER).strip().lower()
     tier = raw_tier if raw_tier in BACKUP_TIERS else DEFAULT_BACKUP_TIER
 
+    raw_src = str(raw.get("timezone_source") or "").strip().lower()
     tz_raw = raw.get("timezone")
-    tz_val = str(tz_raw).strip() if isinstance(tz_raw, str) and tz_raw.strip() else base["timezone"]
-    try:
-        validate_timezone(tz_val)
-    except ValidationError:
+    if isinstance(tz_raw, str) and tz_raw.strip():
+        candidate_tz = tz_raw.strip()
+        try:
+            validate_timezone(candidate_tz)
+            tz_val = candidate_tz
+            tz_src = raw_src if raw_src in BACKUP_TIMEZONE_SOURCES else base["timezone_source"]
+        except ValidationError:
+            tz_val = base["timezone"]
+            tz_src = base["timezone_source"]
+    else:
         tz_val = base["timezone"]
+        tz_src = base["timezone_source"]
 
     return {
         "enabled": enabled,
@@ -1372,6 +1383,7 @@ def normalize_backup_settings(
         "send_zip": send_zip,
         "tier": tier,
         "timezone": tz_val,
+        "timezone_source": tz_src,
         "last_success_ts": _normalize_non_negative_float(raw.get("last_success_ts"), 0.0),
         "last_scheduled_ts": _normalize_non_negative_float(raw.get("last_scheduled_ts"), 0.0),
         "schedule_armed_ts": _normalize_non_negative_float(raw.get("schedule_armed_ts"), 0.0),

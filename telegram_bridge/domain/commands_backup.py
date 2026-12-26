@@ -215,10 +215,11 @@ def format_schedule_summary(backup_cfg: Mapping[str, Any], lang: str) -> str:
 
 def _format_last_success_line(service: BackupService, bcfg: Mapping[str, Any], lang: str) -> str:
     tz_name = str(bcfg["timezone"] or DEFAULT_BACKUP_TIMEZONE)
+    tz_fallback = bcfg.get("timezone_source") == "fallback"
     last_info = service.get_last_success_info()
     if last_info is not None and float(last_info.get("ts") or 0.0) > 0.0:
         last_ts = float(last_info["ts"])
-        li_ts = format_backup_timestamps(last_ts, tz_name)
+        li_ts = format_backup_timestamps(last_ts, tz_name, is_fallback=tz_fallback)
         last_tier = str(last_info.get("tier") or bcfg["tier"])
         last_tier_lbl = t(
             f"backup.tier.{last_tier if last_tier in ('vital', 'full') else 'vital'}", lang
@@ -245,17 +246,23 @@ def render_schedule_panel(
     """Render `/backup schedule` status summary and inline controls (max 2 buttons/row)."""
     bcfg = service.get_config()
     tz_name = str(bcfg["timezone"] or DEFAULT_BACKUP_TIMEZONE)
+    tz_fallback = bcfg.get("timezone_source") == "fallback"
     current_ts = float(service._clock() if now_ts is None else now_ts)
     last_str = _format_last_success_line(service, bcfg, lang)
 
     due_ts = compute_next_due_ts(bcfg, now_ts=current_ts)
     if due_ts is not None:
-        nxt_info = format_backup_timestamps(due_ts, tz_name)
+        nxt_info = format_backup_timestamps(due_ts, tz_name, is_fallback=tz_fallback)
         next_str = f"{nxt_info.human_with_tz(lang)} ({bidi_ltr(nxt_info.gregorian_iso)})"
     else:
         next_str = t("backup.schedule.next_none", lang)
 
-    now_info = format_backup_timestamps(current_ts, tz_name)
+    now_info = format_backup_timestamps(current_ts, tz_name, is_fallback=tz_fallback)
+    tz_disp = (
+        f"{now_info.tz_label} — {t('backup.tz.fallback_suffix', lang)}"
+        if tz_fallback
+        else now_info.tz_label
+    )
     tier = str(bcfg["tier"]) if str(bcfg["tier"]) in ("vital", "full") else "vital"
     keep_n = int(bcfg["keep_n"])
     send_zip = bool(bcfg["send_zip"])
@@ -269,7 +276,7 @@ def render_schedule_panel(
         tier=t(f"backup.tier.{tier}", lang),
         keep_n=format_digits(keep_n, lang),
         send_zip=t("backup.send_state.on" if send_zip else "backup.send_state.off", lang),
-        tz=bidi_ltr(html.escape(now_info.tz_label)),
+        tz=bidi_ltr(html.escape(tz_disp)),
         last_run=last_str,
         next_run=next_str,
     )
@@ -362,11 +369,12 @@ def render_backup_list(
     start = cur_page * _PAGE_SIZE
     slice_items = items[start : start + _PAGE_SIZE]
     tz_name = str(bcfg["timezone"] or DEFAULT_BACKUP_TIMEZONE)
+    tz_fallback = bcfg.get("timezone_source") == "fallback"
 
     lines: list[str] = []
     rows: ButtonRows = []
     for idx, info in enumerate(slice_items, start=start + 1):
-        ts_info = format_backup_timestamps(info.mtime_ts, tz_name)
+        ts_info = format_backup_timestamps(info.mtime_ts, tz_name, is_fallback=tz_fallback)
         idx_s = format_digits(idx, lang)
         tier_lbl = t(f"backup.tier.{info.tier}", lang)
         size_lbl = bidi_ltr(format_size_bytes(info.size_bytes))
@@ -418,6 +426,7 @@ def render_backup_status(
     current_ts = float(service._clock() if now_ts is None else now_ts)
     bcfg = service.get_config()
     tz_name = str(bcfg["timezone"] or DEFAULT_BACKUP_TIMEZONE)
+    tz_fallback = bcfg.get("timezone_source") == "fallback"
     tier = str(bcfg["tier"]) if str(bcfg["tier"]) in ("vital", "full") else "vital"
 
     active = service.get_active_run()
@@ -430,7 +439,9 @@ def render_backup_status(
         tier_lbl = t(f"backup.tier.{tier_raw if tier_raw in ('vital', 'full') else 'vital'}", lang)
         started_raw = active.get("started_at")
         started_ts = float(started_raw) if isinstance(started_raw, (int, float)) else current_ts
-        started_str = format_backup_timestamps(started_ts, tz_name).human_with_tz(lang)
+        started_str = format_backup_timestamps(
+            started_ts, tz_name, is_fallback=tz_fallback
+        ).human_with_tz(lang)
         elapsed_str = format_elapsed_duration(max(0.0, current_ts - started_ts), lang)
         file_count = active.get("file_count")
         if isinstance(file_count, int) and not isinstance(file_count, bool):
@@ -461,45 +472,29 @@ def render_backup_status(
     sched_str = format_schedule_summary(bcfg, lang)
     due_ts = compute_next_due_ts(bcfg, now_ts=current_ts)
     if due_ts is not None:
-        nxt_info = format_backup_timestamps(due_ts, tz_name)
+        nxt_info = format_backup_timestamps(due_ts, tz_name, is_fallback=tz_fallback)
         next_str = f"{nxt_info.human_with_tz(lang)} ({bidi_ltr(nxt_info.gregorian_iso)})"
     else:
         next_str = t("backup.schedule.next_none", lang)
 
-    health = store.read_dict(store.paths.listener_health)
     loop_age = store.file_age(store.paths.loop_heartbeat, current_ts)
+    hb_age = store.file_age(store.paths.listener_heartbeat, current_ts)
     last_err = (get_last_error() if get_last_error is not None else "") or ""
-    last_err_class = str(health.get("last_poll_error_class") or "")
-    last_poll_ok_ts = float(health.get("last_poll_ok_ts") or 0.0)
-    last_407_ts = float(health.get("last_proxy_407_ts") or 0.0)
-    proxy_unhealthy = bool(health.get("proxy_unhealthy")) and (last_407_ts >= last_poll_ok_ts)
 
-    if proxy_unhealthy or "407" in last_err or last_err_class == "proxy_auth":
-        reach_str = t("backup.status.reach.proxy_407", lang)
-    elif loop_age is not None and loop_age <= config.timing.loop_hb_stale_s:
-        if (
-            last_poll_ok_ts > 0.0
-            and (current_ts - last_poll_ok_ts) <= config.timing.loop_hb_stale_s
-        ):
-            reach_str = t(
-                "backup.status.reach.poll_ok",
-                lang,
-                ago=format_elapsed_duration(max(0.0, current_ts - last_poll_ok_ts), lang),
-            )
-        elif last_err:
-            reach_str = t(
-                "backup.status.reach.degraded",
-                lang,
-                reason=bidi_ltr(html.escape(last_err[:80])),
-            )
-        else:
-            reach_str = t("backup.status.reach.active_no_ts", lang)
-    elif last_err:
+    if last_err:
         reach_str = t(
             "backup.status.reach.degraded",
             lang,
             reason=bidi_ltr(html.escape(last_err[:80])),
         )
+    elif loop_age is not None and loop_age <= config.timing.loop_hb_stale_s:
+        reach_str = t(
+            "backup.status.reach.poll_ok",
+            lang,
+            ago=format_elapsed_duration(max(0.0, loop_age), lang),
+        )
+    elif hb_age is not None and hb_age <= config.timing.loop_hb_stale_s:
+        reach_str = t("backup.status.reach.active_no_ts", lang)
     else:
         reach_str = t("backup.status.reach.stale", lang)
 

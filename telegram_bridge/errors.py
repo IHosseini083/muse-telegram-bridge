@@ -42,7 +42,6 @@ class ErrorClass(StrEnum):
     """Canonical classification of all Telegram bridge failures."""
 
     AUTH = "auth"
-    PROXY_AUTH = "proxy_auth"
     FORBIDDEN = "forbidden"
     CONFLICT = "conflict"
     RATE_LIMIT = "rate_limit"
@@ -71,9 +70,6 @@ class ErrorPolicy:
 
 ERROR_POLICIES: dict[ErrorClass, ErrorPolicy] = {
     ErrorClass.AUTH: ErrorPolicy(ErrorClass.AUTH, False, 0, 30.0, 30.0, True, False, True),
-    ErrorClass.PROXY_AUTH: ErrorPolicy(
-        ErrorClass.PROXY_AUTH, False, 0, 15.0, 60.0, True, False, True
-    ),
     ErrorClass.FORBIDDEN: ErrorPolicy(ErrorClass.FORBIDDEN, False, 0, 0.0, 0.0, False, False, True),
     ErrorClass.CONFLICT: ErrorPolicy(ErrorClass.CONFLICT, False, 0, 5.0, 5.0, True, False, True),
     ErrorClass.RATE_LIMIT: ErrorPolicy(
@@ -101,20 +97,6 @@ ERROR_POLICIES: dict[ErrorClass, ErrorPolicy] = {
 }
 
 
-def is_proxy_auth_error(res: Mapping[str, Any]) -> bool:
-    """Return True if a Bot API response dict represents HTTP 407 proxy authentication failure."""
-    if res.get("error_class") == ErrorClass.PROXY_AUTH.value:
-        return True
-    if res.get("error_code") == 407:
-        return True
-    desc = str(res.get("description") or "").lower()
-    return (
-        "proxy authentication required" in desc
-        or "tunnel connection failed: 407" in desc
-        or " 407 " in desc
-    )
-
-
 def classify_api_error(res: Mapping[str, Any]) -> ErrorClass:
     """Classify a non-ok Bot API response dictionary into an `ErrorClass`."""
     if res.get("cancelled"):
@@ -128,12 +110,6 @@ def classify_api_error(res: Mapping[str, Any]) -> ErrorClass:
 
     code = res.get("error_code")
     desc = str(res.get("description") or "").lower()
-    if (
-        code == 407
-        or "proxy authentication required" in desc
-        or "tunnel connection failed: 407" in desc
-    ):
-        return ErrorClass.PROXY_AUTH
     if code == 401 or "unauthorized" in desc:
         return ErrorClass.AUTH
     if code == 403 or "forbidden" in desc or "not allowed" in desc or "chat not found" in desc:
@@ -177,19 +153,12 @@ def classify_exception(exc: BaseException) -> ErrorClass:
         return ErrorClass.STATE_CORRUPTION
     if isinstance(exc, urllib.error.HTTPError):
         return classify_api_error({"error_code": exc.code, "description": str(exc.reason)})
-    if isinstance(
-        exc, (TimeoutError, socket.timeout, urllib.error.URLError, ConnectionError, OSError)
-    ):
-        desc = str(exc).lower()
-        if (
-            "proxy authentication required" in desc
-            or "tunnel connection failed: 407" in desc
-            or " 407 " in desc
-        ):
-            return ErrorClass.PROXY_AUTH
+    if isinstance(exc, (TimeoutError, socket.timeout, urllib.error.URLError, ConnectionError)):
         return ErrorClass.NETWORK_TIMEOUT
     if isinstance(exc, json.JSONDecodeError):
         return ErrorClass.STATE_CORRUPTION
+    if isinstance(exc, OSError):
+        return ErrorClass.NETWORK_TIMEOUT
     if isinstance(exc, TransportError):
         return classify_api_error({"description": str(exc)})
     return ErrorClass.UNKNOWN

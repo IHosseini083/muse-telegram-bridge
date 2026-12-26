@@ -127,10 +127,6 @@ FA_CATALOG: dict[str, str] = {
     "verdict.waiting_wake": "🟡 منتظر بیدار شدن Muse — پیام‌ها در صف می‌مانند.",
     "verdict.rate_limited": "🟡 تلگرام موقتاً محدودیت سرعت اعمال کرده است.",
     "verdict.auth_error": "🔴 خطای احراز هویت ربات — اتصال توکن باید دوباره انجام شود.",
-    "verdict.proxy_auth_error": (
-        "🔴 خطای احراز هویت پراکسی (۴۰۷) — اعتبارنامه پراکسی کهنه است؛ "
-        "بازسازی خودکار سرویس در حال بررسی است."
-    ),
     "verdict.conflict": f"🔴 تداخل دریافت ({LRI}409{PDI}) — مصرف‌کننده تکراری یا وب‌هوک فعال است.",
     "verdict.degraded": "🟠 اختلال موقت در ارتباط با تلگرام یا اجرای کار.",
     "verdict.dormant": "⚪️ حالت خواب طولانی (بیش از ۱۲ ساعت بدون تعامل) — نیاز به بیدار کردن دستی.",
@@ -288,16 +284,6 @@ FA_CATALOG: dict[str, str] = {
     "err.safe.unknown": "لطفاً وضعیت آخرین کار را در پنل بررسی کن.",
     "err.auth.what": "احراز هویت ربات با تلگرام ناموفق بود.",
     "err.auth.next": "توکن ربات را فقط از طریق فرم امن Muse دوباره متصل کن.",
-    "err.proxy_auth.what": "احراز هویت پراکسی خروجی ناموفق بود (خطای ۴۰۷).",
-    "err.proxy_auth.next": (
-        "اعتبارنامه پراکسی احتمالاً چرخش کرده است؛ سرویس باید با متغیرهای تازه بازسازی شود."
-    ),
-    "listener.proxy_recreate_failed": (
-        "⚠️ <b>بازسازی خودکار سرویس ناموفق بود</b>\n"
-        "تعداد تلاش: {attempts}\n"
-        f"دلیل: <code>{LRI}{{reason}}{PDI}</code>\n"
-        "سرویس پس از رسیدن به سقف تلاش متوقف شد تا حلقه ری‌استارت ایجاد نشود."
-    ),
     "err.forbidden.what": "دسترسی به این چت یا عملیات مجاز نیست.",
     "err.forbidden.next": "در چت خصوصی خودت پیام بده یا ابتدا در ربات Start را بزن.",
     "err.conflict.what": "تداخل هم‌زمانی در دریافت پیام‌ها رخ داد.",
@@ -860,9 +846,6 @@ FA_CATALOG: dict[str, str] = {
     "status.next.waiting_wake": "پیام‌ها در صف می‌مانند و وقتی Muse بیدار شود بررسی می‌شوند.",
     "status.next.rate_limited": "چند لحظه صبر کن؛ تلگرام موقتاً محدودیت سرعت گذاشته است.",
     "status.next.auth_error": "اتصال توکن ربات مشکل دارد و باید دوباره تنظیم شود.",
-    "status.next.proxy_auth_error": (
-        "اگر بازسازی خودکار سرویس ناموفق ماند، از یک شل تازه ensure-listener.sh را اجرا کن."
-    ),
     "status.next.conflict": f"تداخل دریافت ({LRI}409{PDI})؛ فقط یک شنونده باید فعال باشد.",
     "status.next.degraded": (
         "ارتباط موقتاً ناپایدار است؛ جزئیات فنی را ببین یا کمی بعد دوباره چک کن."
@@ -1369,11 +1352,11 @@ FA_CATALOG: dict[str, str] = {
     "backup.status.disabled_note": " (غیرفعال)",
     "backup.status.last_none": "هنوز بکاپ موفقی ثبت نشده",
     "backup.status.btn.refresh": "🔄 به‌روزرسانی",
-    "backup.status.reach.proxy_407": "🔴 خطای احراز هویت پراکسی (۴۰۷) — اعتبارنامه کهنه",
     "backup.status.reach.poll_ok": "🟢 فعال (آخرین ارتباط موفق: {ago} پیش)",
     "backup.status.reach.active_no_ts": "🟡 سرویس فعال است (زمان آخرین ارتباط موفق هنوز ثبت نشده)",
     "backup.status.reach.degraded": f"🟠 اختلال گزارش‌شده: <code>{LRI}{{reason}}{PDI}</code>",
     "backup.status.reach.stale": "🔴 ضربان سرویس کهنه یا نامشخص است",
+    "backup.tz.fallback_suffix": "پیش‌فرض",
     "backup.send_failed": (
         "❌ فایل بکاپ ساخته و ذخیره شد، اما ارسال آن به تلگرام ناموفق بود: <code>{reason}</code>"
     ),
@@ -1583,10 +1566,6 @@ EN_CATALOG: dict[str, str] = {
     "verdict.waiting_wake": "🟡 Waiting for Muse to wake — messages stay queued.",
     "verdict.rate_limited": "🟡 Telegram is rate-limiting requests temporarily.",
     "verdict.auth_error": "🔴 Bot authentication failed — reconnect the token securely.",
-    "verdict.proxy_auth_error": (
-        "🔴 Proxy authentication failed (407) — proxy credentials appear stale; "
-        "listener recreation is pending."
-    ),
     "verdict.conflict": "🔴 Update conflict (409) — duplicate consumer or active webhook.",
     "verdict.degraded": "🟠 Temporary transport or task degradation detected.",
     "verdict.dormant": "⚪️ Dormant (>12h without owner activity) — manual wake required.",
@@ -1746,17 +1725,6 @@ EN_CATALOG: dict[str, str] = {
     "err.safe.unknown": "Check your latest task status in /panel.",
     "err.auth.what": "Bot authentication with Telegram failed.",
     "err.auth.next": "Reconnect the bot token via Muse's secure credential form.",
-    "err.proxy_auth.what": "Outbound proxy authentication failed (HTTP 407).",
-    "err.proxy_auth.next": (
-        "Proxy credentials may have rotated; the listener needs to be recreated with fresh "
-        "environment variables."
-    ),
-    "listener.proxy_recreate_failed": (
-        "⚠️ <b>Listener auto-recreation failed</b>\n"
-        "Attempts: {attempts}\n"
-        "Reason: <code>{reason}</code>\n"
-        "Stopped after hitting the retry cap to avoid a restart loop."
-    ),
     "err.forbidden.what": "This chat or action is not permitted.",
     "err.forbidden.next": "Message the bot in your private chat and ensure Start was pressed.",
     "err.conflict.what": "A concurrent update-consumer conflict occurred.",
@@ -2324,10 +2292,6 @@ EN_CATALOG: dict[str, str] = {
     "status.next.waiting_wake": "Messages are queued and will be processed when Muse wakes.",
     "status.next.rate_limited": "Wait a moment — Telegram temporarily rate-limited requests.",
     "status.next.auth_error": "Bot token authentication failed and needs to be reconnected.",
-    "status.next.proxy_auth_error": (
-        "If automatic listener recreation does not recover polling, run ensure-listener.sh "
-        "from a fresh shell."
-    ),
     "status.next.conflict": "Polling conflict (409) — only one listener may run.",
     "status.next.degraded": "Connection is temporarily degraded; check technical details.",
     "status.next.dormant": "Long sleep mode — send a fresh message to wake the bridge.",
@@ -2832,13 +2796,13 @@ EN_CATALOG: dict[str, str] = {
     "backup.status.disabled_note": " (disabled)",
     "backup.status.last_none": "No successful backup recorded yet",
     "backup.status.btn.refresh": "🔄 Refresh",
-    "backup.status.reach.proxy_407": "🔴 Proxy auth error (407) — credentials appear stale",
     "backup.status.reach.poll_ok": "🟢 Active (last successful poll: {ago} ago)",
     "backup.status.reach.active_no_ts": (
         "🟡 Listener active (no successful poll timestamp recorded yet)"
     ),
     "backup.status.reach.degraded": "🟠 Degraded: <code>{reason}</code>",
     "backup.status.reach.stale": "🔴 Listener heartbeat is stale or unknown",
+    "backup.tz.fallback_suffix": "fallback",
     "backup.send_failed": (
         "❌ Backup was created and saved locally, but Telegram upload failed: <code>{reason}</code>"
     ),

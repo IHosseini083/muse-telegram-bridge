@@ -612,8 +612,6 @@ class StatusCommands:
 
         loop_age = self.ctx.store.file_age(self.ctx.store.paths.loop_heartbeat, now)
         low_err = last_err.lower()
-        if "407" in low_err or ErrorClass.PROXY_AUTH.value in low_err:
-            return "verdict.proxy_auth_error", "diag.fault.telegram_outage"
         if "401" in low_err or "unauthorized" in low_err:
             return "verdict.auth_error", "diag.fault.telegram_outage"
         if "409" in low_err or "conflict" in low_err:
@@ -779,7 +777,7 @@ class StatusCommands:
 
         metrics_summary = "—"
         if self.ctx.metrics is not None:
-            snap = self.ctx.metrics.snapshot()
+            snap = self.ctx.metrics.snapshot(flush=False)
             counters = snap["counters"]
             errs = sum(snap["labeled"].get("api_errors", {}).values())
             metrics_summary = bidi_ltr(
@@ -990,7 +988,7 @@ class StatusCommands:
         dropped_str = "—"
         api_err_str = "—"
         if self.ctx.metrics is not None:
-            snap = self.ctx.metrics.snapshot()
+            snap = self.ctx.metrics.snapshot(flush=False)
             counters = snap["counters"]
             labeled = snap["labeled"]
             lats = snap["latencies"]

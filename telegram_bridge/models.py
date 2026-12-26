@@ -228,6 +228,7 @@ class BackupSettings(TypedDict, total=False):
     send_zip: bool
     tier: str
     timezone: str
+    timezone_source: str
     last_success_ts: float
     last_scheduled_ts: float
     schedule_armed_ts: float
@@ -288,6 +289,7 @@ class UserSettings(TypedDict, total=False):
     history_retention_days: int
     archive_retention_days: int
     dead_letter_retention_days: int
+    detected_timezone: str
     backup: BackupSettings
 
 

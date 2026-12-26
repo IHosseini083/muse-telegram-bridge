@@ -274,11 +274,15 @@ class BackupTimestampInfo:
     tz_name: str
     utc_offset: str
     tz_label: str
+    is_fallback: bool = False
 
     def human(self, lang: str) -> str:
         return self.jalali_human_fa if lang == "fa" else self.jalali_human_en
 
     def human_with_tz(self, lang: str) -> str:
+        if self.is_fallback:
+            fb = t("backup.tz.fallback_suffix", lang)
+            return f"{self.human(lang)} ({bidi_ltr(self.tz_label)} — {fb})"
         return f"{self.human(lang)} ({bidi_ltr(self.tz_label)})"
 
 
@@ -415,22 +419,86 @@ def gregorian_to_jalali(gy: int, gm: int, gd: int) -> tuple[int, int, int]:
     return jy, jm, jd
 
 
+def _valid_tz_or_none(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    try:
+        validate_timezone(cleaned)
+        return cleaned
+    except Exception:
+        return None
+
+
+def resolve_backup_timezone(
+    settings: Mapping[str, Any],
+    *,
+    default_tz: str = "",
+) -> tuple[str, Literal["user_set", "detected", "fallback"]]:
+    """Resolve backup timezone with strict precedence: user-set -> detected -> UTC fallback."""
+    raw_bkp = settings.get("backup")
+    bkp_map = raw_bkp if isinstance(raw_bkp, Mapping) else {}
+    bkp_src = str(bkp_map.get("timezone_source") or "").strip().lower()
+
+    # 1. Explicit user-set timezone (settings.backup.timezone when user-set, or settings.timezone)
+    if bkp_src == "user_set":
+        tz = _valid_tz_or_none(bkp_map.get("timezone"))
+        if tz is not None:
+            return tz, "user_set"
+    user_tz = _valid_tz_or_none(settings.get("timezone"))
+    if user_tz is not None:
+        # Distinguish config-seeded default_tz from an explicit user timezone setting.
+        if bkp_src == "detected" and default_tz and user_tz == default_tz.strip():
+            return user_tz, "detected"
+        return user_tz, "user_set"
+
+    # 2. Detected timezone (settings.detected_timezone, backup detected, or configured default_tz)
+    detected_tz = _valid_tz_or_none(settings.get("detected_timezone"))
+    if detected_tz is not None:
+        return detected_tz, "detected"
+    if bkp_src == "detected":
+        tz = _valid_tz_or_none(bkp_map.get("timezone"))
+        if tz is not None:
+            return tz, "detected"
+    env_tz = _valid_tz_or_none(default_tz)
+    if env_tz is not None:
+        return env_tz, "detected"
+
+    # 3. Honest UTC fallback
+    return "UTC", "fallback"
+
+
 def format_backup_timestamps(
-    ts: float, tz_name: str = DEFAULT_BACKUP_TIMEZONE
+    ts: float,
+    tz_name: str = DEFAULT_BACKUP_TIMEZONE,
+    *,
+    is_fallback: bool = False,
 ) -> BackupTimestampInfo:
     """Format a UTC epoch timestamp into Jalali + Gregorian labels and active TZ offset."""
-    candidate = (tz_name or "").strip() or "UTC"
-    try:
-        zone = validate_timezone(candidate)
-        eff_tz = candidate
-    except Exception:
+    candidate = (tz_name or "").strip()
+    fell_back = bool(is_fallback)
+    if not candidate:
         zone = ZoneInfo("UTC")
         eff_tz = "UTC"
+        fell_back = True
+    else:
+        try:
+            zone = validate_timezone(candidate)
+            eff_tz = candidate
+        except Exception:
+            zone = ZoneInfo("UTC")
+            eff_tz = "UTC"
+            fell_back = True
     dt = datetime.fromtimestamp(float(ts), zone)
     jy, jm, jd = gregorian_to_jalali(dt.year, dt.month, dt.day)
     wd = dt.weekday()
     hhmm = dt.strftime("%H:%M")
-    filename_stamp = f"{jy:04d}-{jm:02d}-{jd:02d}-{dt.hour:02d}{dt.minute:02d}"
+    filename_stamp = (
+        f"{jy:04d}-{jm:02d}-{jd:02d}_{dt.year:04d}-{dt.month:02d}-{dt.day:02d}"
+        f"-{dt.hour:02d}{dt.minute:02d}"
+    )
     jalali_iso = f"{jy:04d}-{jm:02d}-{jd:02d}"
     gregorian_iso = dt.strftime("%Y-%m-%d %H:%M")
     jalali_human_fa = (
@@ -449,6 +517,7 @@ def format_backup_timestamps(
         tz_name=eff_tz,
         utc_offset=utc_offset,
         tz_label=tz_label,
+        is_fallback=fell_back,
     )
 
 
@@ -473,7 +542,7 @@ def build_backup_filename(
     tier: str,
     backup_dir: Path,
 ) -> str:
-    """Build dated Jalali backup filename, avoiding collisions within the same minute."""
+    """Build dated Jalali+Gregorian backup filename, avoiding collisions within the same minute."""
     try:
         zone = validate_timezone(tz_name)
     except Exception:
@@ -481,7 +550,11 @@ def build_backup_filename(
     dt = datetime.fromtimestamp(float(ts), zone)
     jy, jm, jd = gregorian_to_jalali(dt.year, dt.month, dt.day)
     suffix = "-full" if tier == "full" else ""
-    base = f"muse-backup-{jy:04d}-{jm:02d}-{jd:02d}-{dt.hour:02d}{dt.minute:02d}{suffix}"
+    base = (
+        f"muse-backup-{jy:04d}-{jm:02d}-{jd:02d}"
+        f"_{dt.year:04d}-{dt.month:02d}-{dt.day:02d}"
+        f"-{dt.hour:02d}{dt.minute:02d}{suffix}"
+    )
     candidate = f"{base}.zip"
     if not (backup_dir / candidate).exists():
         return candidate
@@ -1752,10 +1825,15 @@ class BackupService:
     def get_config(self) -> dict[str, Any]:
         """Return normalized `settings.backup` merged with bridge defaults."""
         settings = self.store.get_settings()
-        fallback_tz = str(
-            settings.get("timezone") or self.config.timezone or DEFAULT_BACKUP_TIMEZONE
+        tz_name, tz_source = resolve_backup_timezone(settings, default_tz=self.config.timezone)
+        bcfg = normalize_backup_settings(
+            settings.get("backup"),
+            fallback_tz=tz_name,
+            fallback_source=tz_source,
         )
-        return normalize_backup_settings(settings.get("backup"), fallback_tz=fallback_tz)
+        bcfg["timezone"] = tz_name
+        bcfg["timezone_source"] = tz_source
+        return bcfg
 
     def is_enabled(self) -> bool:
         """Return True iff neither TG_NO_BACKUP=1 nor settings.backup.enabled=False."""
@@ -1860,11 +1938,12 @@ class BackupService:
         active = self.get_active_run()
         bcfg = self.get_config()
         tz_name = str(bcfg["timezone"] or DEFAULT_BACKUP_TIMEZONE)
+        tz_fallback = bcfg.get("timezone_source") == "fallback"
         started_raw = active.get("started_at") if isinstance(active, Mapping) else None
         if isinstance(started_raw, (int, float)) and float(started_raw) > 0.0:
-            started_str = format_backup_timestamps(float(started_raw), tz_name).human_with_tz(
-                ui_lang
-            )
+            started_str = format_backup_timestamps(
+                float(started_raw), tz_name, is_fallback=tz_fallback
+            ).human_with_tz(ui_lang)
         else:
             started_str = "—"
         stage_raw = str((active or {}).get("stage") or "running")
@@ -2274,7 +2353,9 @@ class BackupService:
                 late=is_late,
             )
 
-            ts_info = format_backup_timestamps(current_ts, tz_name)
+            ts_info = format_backup_timestamps(
+                current_ts, tz_name, is_fallback=(bcfg.get("timezone_source") == "fallback")
+            )
             caption = self._caption_for_backup(
                 ts_info=ts_info,
                 tier=eff_tier,
@@ -2539,7 +2620,11 @@ class BackupService:
             )
             return False
         bcfg = self.get_config()
-        ts_info = format_backup_timestamps(target.mtime_ts, str(bcfg["timezone"]))
+        ts_info = format_backup_timestamps(
+            target.mtime_ts,
+            str(bcfg["timezone"]),
+            is_fallback=(bcfg.get("timezone_source") == "fallback"),
+        )
         cap = t(
             "backup.caption.resend",
             lang,
@@ -2583,10 +2668,14 @@ class BackupService:
         settings = self.store.get_settings()
         if not is_backup_enabled(settings):
             return False
-        fallback_tz = str(
-            settings.get("timezone") or self.config.timezone or DEFAULT_BACKUP_TIMEZONE
+        tz_name, tz_source = resolve_backup_timezone(settings, default_tz=self.config.timezone)
+        bcfg = normalize_backup_settings(
+            settings.get("backup"),
+            fallback_tz=tz_name,
+            fallback_source=tz_source,
         )
-        bcfg = normalize_backup_settings(settings.get("backup"), fallback_tz=fallback_tz)
+        bcfg["timezone"] = tz_name
+        bcfg["timezone_source"] = tz_source
         if str(bcfg["schedule_mode"]) == "off":
             return False
         due_ts = compute_next_due_ts(bcfg, now_ts=now_ts)

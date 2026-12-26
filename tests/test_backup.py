@@ -236,7 +236,7 @@ def test_jalali_conversion_and_timestamp_formatting() -> None:
     assert gregorian_to_jalali(2026, 3, 21) == (1405, 1, 1)
     assert gregorian_to_jalali(2026, 12, 26) == (1405, 10, 5)
     info = format_backup_timestamps(_FIXED_TS, "Asia/Tehran")
-    assert info.filename_stamp == "1405-10-05-1430"
+    assert info.filename_stamp == "1405-10-05_2026-12-26-1430"
     assert info.jalali_iso == "1405-10-05"
     assert info.gregorian_iso == "2026-12-26 14:30"
     assert info.tz_name == "Asia/Tehran"
@@ -341,7 +341,7 @@ def test_full_telegram_round_trip_export_send_confirm_restore_verify(
     assert method == "sendDocument"
     assert cid == FAKE_OWNER_ID
     assert field == "document"
-    assert zip_path.name == "muse-backup-1405-10-05-1430.zip"
+    assert zip_path.name == "muse-backup-1405-10-05_2026-12-26-1430.zip"
     assert "۱۴۰۵" in fields["caption"]
     assert "2026-12-26 14:30" in fields["caption"]
     assert "Asia/Tehran, UTC+03:30" in fields["caption"]
@@ -1713,13 +1713,9 @@ def test_backup_status_subcommand_idle_running_and_reachability(
     assert "فشرده‌سازی" in txt2 and "۱۷" in txt2 and "12s" in txt2
     svc._set_active_run(None)
 
-    # 3. After backup completion + fresh listener_health poll ok.
+    # 3. After backup completion + fresh loop_heartbeat poll ok.
     svc.run_backup(FAKE_OWNER_ID, tier="vital", lang="fa")
-    bridge_env.store.touch_heartbeat(bridge_env.store.paths.loop_heartbeat, now=now_box[0])
-    bridge_env.store.update_dict(
-        bridge_env.store.paths.listener_health,
-        lambda _cur: {"last_poll_ok_ts": now_box[0] - 5.0, "proxy_unhealthy": False},
-    )
+    bridge_env.store.touch_heartbeat(bridge_env.store.paths.loop_heartbeat, now=now_box[0] - 5.0)
     bridge_env.store.update_backup_settings({"schedule_mode": "interval", "interval_hours": 12})
     bridge_env.transport.clear()
     bridge_env.daemon.router.dispatch(_owner_cb("bkp:status", mid=2, uid=3))
@@ -1729,20 +1725,13 @@ def test_backup_status_subcommand_idle_running_and_reachability(
     assert "آخرین ارتباط موفق" in txt3
     assert "هنوز بکاپ موفقی ثبت نشده" not in txt3
 
-    # 4. Proxy 407 unhealthy surfaced honestly.
-    bridge_env.store.update_dict(
-        bridge_env.store.paths.listener_health,
-        lambda cur: {
-            **cur,
-            "proxy_unhealthy": True,
-            "last_proxy_407_ts": now_box[0],
-            "last_poll_error_class": "proxy_auth",
-        },
-    )
+    # 4. Degraded transport error surfaced honestly via daemon last_error.
+    bridge_env.daemon.set_last_error("getUpdates (502): Bad Gateway", error_class="telegram_5xx")
     bridge_env.transport.clear()
     bridge_env.daemon.router.dispatch(_owner_msg("/backup status", mid=4))
     txt4 = next(p["text"] for m, p in bridge_env.transport.calls if m == "sendMessage")
-    assert "۴۰۷" in txt4
+    assert "502" in txt4
+    bridge_env.daemon.set_last_error("", error_class="")
 
     # 5. Private-only fence blocks /backup status in groups.
     bridge_env.transport.clear()
@@ -2269,3 +2258,97 @@ def test_backup_panel_all_actions_persistence_and_stale(tmp_path: Path) -> None:
         assert out_texts, f"stale callback {bad_cb} produced no user feedback"
         assert all("تغییر نکرد" not in txt for txt in out_texts)
         assert all("لغو شد" not in txt for txt in out_texts)
+
+
+def test_backup_timezone_precedence_and_honest_utc_fallback(tmp_path: Path) -> None:
+    """Verify strict precedence: user-set -> detected -> honest UTC fallback."""
+    from telegram_bridge.domain.backup import resolve_backup_timezone
+
+    # 1. Neither user-set nor detected -> honest UTC fallback.
+    tz, src = resolve_backup_timezone({}, default_tz="")
+    assert (tz, src) == ("UTC", "fallback")
+
+    # 2. Detected beats UTC fallback.
+    tz, src = resolve_backup_timezone({"detected_timezone": "Europe/Istanbul"}, default_tz="")
+    assert (tz, src) == ("Europe/Istanbul", "detected")
+
+    # 3. User-set beats detected.
+    tz, src = resolve_backup_timezone(
+        {"timezone": "Asia/Tehran", "detected_timezone": "Europe/Istanbul"},
+        default_tz="Europe/London",
+    )
+    assert (tz, src) == ("Asia/Tehran", "user_set")
+
+    # 4. Invalid user-set falls back cleanly to detected, then UTC fallback.
+    tz, src = resolve_backup_timezone(
+        {"timezone": "Invalid/Zone", "detected_timezone": "Asia/Dubai"}, default_tz=""
+    )
+    assert (tz, src) == ("Asia/Dubai", "detected")
+    tz, src = resolve_backup_timezone({"timezone": "Invalid/Zone"}, default_tz="")
+    assert (tz, src) == ("UTC", "fallback")
+
+    # 5. Live daemon with unset timezone shows honest fallback indicator in caption & panel.
+    home = tmp_path / "home_fb"
+    _populate_fake_home(home, include_code=False)
+    cfg = BridgeConfig(
+        owner_id=FAKE_OWNER_ID,
+        bot_username=FAKE_BOT_USERNAME,
+        bot_id=FAKE_BOT_ID,
+        timezone="",
+        state_dir=tmp_path / "state_fb",
+        muse_home=home,
+        sync_bg=True,
+    )
+    transport = FakeTransport()
+    daemon = ListenerDaemon(cfg, store=StateStore(cfg), transport=transport)
+    daemon.backup._clock = lambda: _FIXED_TS
+    daemon.store.update_settings({"language": "en"})
+
+    transport.clear()
+    daemon.router.dispatch(_owner_msg("/backup", mid=1))
+    assert len(transport.uploads) == 1
+    _m, _cid, _field, zip_path, fields = transport.uploads[0]
+    assert zip_path.name == "muse-backup-1405-10-05_2026-12-26-1100.zip"
+    assert "UTC, UTC+00:00" in fields["caption"]
+    assert "fallback" in fields["caption"]
+
+    # Schedule panel also shows honest fallback indicator.
+    transport.clear()
+    daemon.router.dispatch(_owner_msg("/backup schedule", mid=2))
+    panel_txt = next(p["text"] for m, p in transport.calls if m == "sendMessage")
+    assert "UTC, UTC+00:00" in panel_txt and "fallback" in panel_txt
+
+    # 6. Once user explicitly sets UTC, fallback indicator disappears (honest user-set UTC).
+    daemon.store.update_settings({"timezone": "UTC"})
+    daemon.backup._clock = lambda: _FIXED_TS + 60.0
+    transport.clear()
+    daemon.router.dispatch(_owner_msg("/backup", mid=3))
+    assert len(transport.uploads) == 1
+    cap_explicit = transport.uploads[0][4]["caption"]
+    assert "UTC, UTC+00:00" in cap_explicit
+    assert "fallback" not in cap_explicit
+
+
+def test_backup_dual_jalali_gregorian_filename_and_full_suffix(tmp_path: Path) -> None:
+    """Dated backup filenames include both Jalali and Gregorian dates for vital and full tiers."""
+    home = tmp_path / "home_dual"
+    _populate_fake_home(home, include_code=False)
+    cfg = BridgeConfig(
+        owner_id=FAKE_OWNER_ID,
+        bot_username=FAKE_BOT_USERNAME,
+        bot_id=FAKE_BOT_ID,
+        timezone="Asia/Tehran",
+        state_dir=tmp_path / "state_dual",
+        muse_home=home,
+        sync_bg=True,
+    )
+    transport = FakeTransport()
+    daemon = ListenerDaemon(cfg, store=StateStore(cfg), transport=transport)
+    daemon.backup._clock = lambda: _FIXED_TS
+
+    daemon.router.dispatch(_owner_msg("/backup full", mid=1))
+    assert len(transport.uploads) == 1
+    zip_path = transport.uploads[0][3]
+    assert zip_path.name == "muse-backup-1405-10-05_2026-12-26-1430-full.zip"
+    assert "1405-10-05" in zip_path.name
+    assert "2026-12-26" in zip_path.name

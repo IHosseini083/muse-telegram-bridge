@@ -474,7 +474,17 @@ class GitHubReleaseProvider:
         self._allow_custom_repo = bool(allow_custom_repo)
         self._pinned_signer = pinned_signer.strip()
         self._pinned_workflow_prefix = pinned_workflow_prefix.strip()
-        self._opener = urllib.request.build_opener(_AllowlistedGitHubRedirectHandler())
+        self._opener_cached: urllib.request.OpenerDirector | None = None
+
+    @property
+    def _opener(self) -> urllib.request.OpenerDirector:
+        if self._opener_cached is None:
+            self._opener_cached = urllib.request.build_opener(_AllowlistedGitHubRedirectHandler())
+        return self._opener_cached
+
+    @_opener.setter
+    def _opener(self, value: urllib.request.OpenerDirector) -> None:
+        self._opener_cached = value
 
     def _validate_repo(self, repo: str) -> str:
         return validate_update_repo(repo, allow_custom=self._allow_custom_repo)
@@ -1022,20 +1032,6 @@ class LocalUpdateRuntimeOps:
                 _safe_rmtree_within(sandbox_tmp, sandbox_tmp.parent)
 
     def restart_listener(self, install_dir: Path) -> tuple[bool, str]:
-        script = install_dir / "bin" / "ensure-listener.sh"
-        bash_bin = shutil.which("bash")
-        if script.is_file() and not script.is_symlink() and bash_bin:
-            proc = subprocess.run(  # noqa: S603
-                [bash_bin, str(script), "--force-recreate"],
-                capture_output=True,
-                text=True,
-                timeout=30,
-                check=False,
-            )
-            if proc.returncode == 0:
-                return True, "ensure-listener.sh --force-recreate ok"
-            detail = scrub_secrets((proc.stdout + "\n" + proc.stderr).strip())[-200:]
-            return False, detail or f"ensure-listener exit {proc.returncode}"
         systemctl_bin = shutil.which("systemctl")
         if systemctl_bin:
             proc = subprocess.run(  # noqa: S603
@@ -1047,6 +1043,20 @@ class LocalUpdateRuntimeOps:
             )
             if proc.returncode == 0:
                 return True, "systemctl restart ok"
+        script = install_dir / "bin" / "ensure-listener.sh"
+        bash_bin = shutil.which("bash")
+        if script.is_file() and not script.is_symlink() and bash_bin:
+            proc = subprocess.run(  # noqa: S603
+                [bash_bin, str(script)],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            if proc.returncode == 0:
+                return True, "ensure-listener.sh ok"
+            detail = scrub_secrets((proc.stdout + "\n" + proc.stderr).strip())[-200:]
+            return False, detail or f"ensure-listener exit {proc.returncode}"
         return False, "no restart mechanism available"
 
     def run_health_check(self, timeout_s: float) -> HealthCheckResult:

@@ -193,6 +193,18 @@ def _cap_gzip_archive(gz_path: Path, max_bytes: int) -> None:
             tmp.unlink(missing_ok=True)
 
 
+def _clone_json(value: Any) -> Any:
+    """Fast structural clone for JSON-compatible values (dict/list/primitives)."""
+    val_type = type(value)
+    if val_type is str or val_type is int or val_type is float or val_type is bool or value is None:
+        return value
+    if val_type is dict:
+        return {k: _clone_json(v) for k, v in value.items()}
+    if val_type is list:
+        return [_clone_json(v) for v in value]
+    return copy.deepcopy(value)
+
+
 def migrate_state_payload(filename: str, from_version: int, data: Any) -> Any:
     """Migrate a decoded state payload from `from_version` to `STATE_SCHEMA_VERSION`."""
     _ = (filename, from_version)
@@ -211,6 +223,9 @@ class StateStore:
             str, tuple[int, int, int, int, frozenset[str], frozenset[str]]
         ] = {}
         self._last_hb_sec: dict[str, int] = {}
+        self._settings_path_key: str = os.path.abspath(str(self.paths.settings))
+        self._default_settings_template: dict[str, Any] = config.default_settings()
+        self._settings_cache: tuple[tuple[int, int, int] | None, dict[str, Any]] | None = None
 
     def invalidate_cache(self, path: Path | None = None) -> None:
         """Invalidate cached JSON/JSONL metadata for one path or the entire store."""
@@ -218,10 +233,13 @@ class StateStore:
             if path is None:
                 self._json_cache.clear()
                 self._jsonl_meta_cache.clear()
+                self._settings_cache = None
                 return
             key = os.path.abspath(str(path))
             self._json_cache.pop(key, None)
             self._jsonl_meta_cache.pop(key, None)
+            if key == self._settings_path_key:
+                self._settings_cache = None
 
     def _cache_json_value(self, path: Path, value: Any) -> None:
         key = os.path.abspath(str(path))
@@ -232,7 +250,7 @@ class StateStore:
                 self._json_cache.pop(key, None)
             return
         with self._cache_lock:
-            self._json_cache[key] = (st.st_ino, st.st_mtime_ns, st.st_size, copy.deepcopy(value))
+            self._json_cache[key] = (st.st_ino, st.st_mtime_ns, st.st_size, _clone_json(value))
 
     def ensure_dir(self) -> None:
         """Ensure the bridge state directory exists with private permissions."""
@@ -438,7 +456,7 @@ class StateStore:
                     and cached[1] == st.st_mtime_ns
                     and cached[2] == st.st_size
                 ):
-                    return copy.deepcopy(cached[3])  # type: ignore[no-any-return]
+                    return _clone_json(cached[3])  # type: ignore[no-any-return]
 
         self.ensure_dir()
         try:
@@ -1151,7 +1169,22 @@ class StateStore:
         owner choice, so it is migrated to ``None`` (interval-derived cap)
         unless a later explicit update marked it as chosen.
         """
-        merged = self.config.default_settings()
+        sig: tuple[int, int, int] | None
+        try:
+            st = self.paths.settings.stat()
+            sig = (st.st_ino, st.st_mtime_ns, st.st_size)
+        except FileNotFoundError:
+            sig = None
+        except OSError:
+            sig = (-1, -1, -1)
+
+        if sig != (-1, -1, -1):
+            with self._cache_lock:
+                cached = self._settings_cache
+                if cached is not None and cached[0] == sig:
+                    return _clone_json(cached[1])  # type: ignore[no-any-return]
+
+        merged: dict[str, Any] = _clone_json(self._default_settings_template)
         stored = self.read_dict(self.paths.settings)
         if stored.get("max_wakes_per_day") == 32 and not stored.get("max_wakes_per_day_explicit"):
 
@@ -1170,10 +1203,40 @@ class StateStore:
                 normalize_backup_settings,
             )
 
+            fb_tz = str(
+                merged.get("timezone")
+                or merged.get("detected_timezone")
+                or self.config.timezone
+                or DEFAULT_BACKUP_TIMEZONE
+            )
+            fb_src = (
+                "user_set"
+                if stored.get("timezone")
+                else (
+                    "detected"
+                    if (merged.get("detected_timezone") or self.config.timezone)
+                    else "fallback"
+                )
+            )
             merged["backup"] = normalize_backup_settings(
                 stored.get("backup"),
-                fallback_tz=str(merged.get("timezone") or DEFAULT_BACKUP_TIMEZONE),
+                fallback_tz=fb_tz,
+                fallback_source=fb_src,
             )
+        try:
+            st_after = self.paths.settings.stat()
+            sig_after: tuple[int, int, int] | None = (
+                st_after.st_ino,
+                st_after.st_mtime_ns,
+                st_after.st_size,
+            )
+        except FileNotFoundError:
+            sig_after = None
+        except OSError:
+            sig_after = (-1, -1, -1)
+        if sig_after != (-1, -1, -1):
+            with self._cache_lock:
+                self._settings_cache = (sig_after, _clone_json(merged))
         return merged
 
     def update_settings(self, patch: Mapping[str, Any]) -> dict[str, Any]:
@@ -1197,17 +1260,36 @@ class StateStore:
                 patch_backup = (
                     dict(raw_patch_backup) if isinstance(raw_patch_backup, Mapping) else {}
                 )
+                if "timezone" in patch_backup and "timezone_source" not in patch_backup:
+                    patch_backup["timezone_source"] = "user_set"
+                fb_tz = str(
+                    merged.get("timezone")
+                    or merged.get("detected_timezone")
+                    or self.config.timezone
+                    or DEFAULT_BACKUP_TIMEZONE
+                )
+                fb_src = (
+                    "user_set"
+                    if (patch.get("timezone") or current.get("timezone"))
+                    else (
+                        "detected"
+                        if (merged.get("detected_timezone") or self.config.timezone)
+                        else "fallback"
+                    )
+                )
                 merged["backup"] = normalize_backup_settings(
                     {**cur_backup, **patch_backup},
-                    fallback_tz=str(merged.get("timezone") or DEFAULT_BACKUP_TIMEZONE),
+                    fallback_tz=fb_tz,
+                    fallback_source=fb_src,
                 )
             elif "timezone" in patch and isinstance(merged.get("backup"), Mapping):
                 from telegram_bridge.config import normalize_backup_settings
 
                 new_tz = str(patch["timezone"])
                 merged["backup"] = normalize_backup_settings(
-                    {**merged["backup"], "timezone": new_tz},
+                    {**merged["backup"], "timezone": new_tz, "timezone_source": "user_set"},
                     fallback_tz=new_tz,
+                    fallback_source="user_set",
                 )
             if "max_wakes_per_day" in patch:
                 merged["max_wakes_per_day_explicit"] = True
@@ -1229,15 +1311,34 @@ class StateStore:
             merged.update(current)
             cur_raw = current.get("backup")
             cur_backup = dict(cur_raw) if isinstance(cur_raw, Mapping) else {}
+            patch_dict = dict(patch)
+            if "timezone" in patch_dict and "timezone_source" not in patch_dict:
+                patch_dict["timezone_source"] = "user_set"
             fallback_tz = str(
-                patch.get("timezone")
+                patch_dict.get("timezone")
                 or cur_backup.get("timezone")
                 or merged.get("timezone")
+                or merged.get("detected_timezone")
+                or self.config.timezone
                 or DEFAULT_BACKUP_TIMEZONE
             )
+            fallback_source = str(
+                patch_dict.get("timezone_source")
+                or cur_backup.get("timezone_source")
+                or (
+                    "user_set"
+                    if current.get("timezone")
+                    else (
+                        "detected"
+                        if (merged.get("detected_timezone") or self.config.timezone)
+                        else "fallback"
+                    )
+                )
+            )
             updated_backup = normalize_backup_settings(
-                {**cur_backup, **dict(patch)},
+                {**cur_backup, **patch_dict},
                 fallback_tz=fallback_tz,
+                fallback_source=fallback_source,
             )
             merged["backup"] = updated_backup
             result_box[0] = dict(updated_backup)

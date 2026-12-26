@@ -209,16 +209,25 @@ class MetricsStore:
                     self._pending_ops += len(old_vals)
             return False
 
-    def snapshot(self) -> MetricsSnapshot:
-        """Flush buffered metrics and return counters, labeled counters, and latency stats."""
-        self.flush()
+    def snapshot(self, *, flush: bool = True) -> MetricsSnapshot:
+        """Return live counters, labeled counters, and latency stats (flushes disk by default)."""
+        if flush:
+            self.flush()
         raw: dict[str, Any] = {}
         with contextlib.suppress(OSError, ValueError, TypeError):
             raw = self.store.read_dict(self.store.paths.metrics)
         if not isinstance(raw, dict):
-            return {"since_ts": 0.0, "counters": {}, "labeled": {}, "latencies": {}}
+            raw = {}
+
+        with self._lock:
+            p_counters = dict(self._pending_counters)
+            p_labeled = {gk: dict(gv) for gk, gv in self._pending_labeled.items()}
+            p_samples = {mk: list(mv) for mk, mv in self._pending_samples.items()}
 
         since_ts = _safe_float(raw.get("since_ts")) or 0.0
+        if since_ts <= 0.0 and (p_counters or p_labeled or p_samples):
+            since_ts = time.time()
+
         counters = (
             {
                 str(k): _safe_int(v)
@@ -228,6 +237,9 @@ class MetricsStore:
             if isinstance(raw.get("counters"), dict)
             else {}
         )
+        for k, delta in p_counters.items():
+            counters[k] = counters.get(k, 0) + delta
+
         labeled: dict[str, dict[str, int]] = {}
         if isinstance(raw.get("labeled"), dict):
             for gk, gv in raw["labeled"].items():
@@ -237,19 +249,32 @@ class MetricsStore:
                         for lk, lv in gv.items()
                         if not isinstance(lv, bool) and isinstance(lv, (int, float))
                     }
-        latencies: dict[str, LatencyStats] = {}
+        for gk, bucket_delta in p_labeled.items():
+            target = labeled.setdefault(gk, {})
+            for lk, delta in bucket_delta.items():
+                target[lk] = target.get(lk, 0) + delta
+
+        samples_merged: dict[str, list[float]] = {}
         if isinstance(raw.get("samples"), dict):
             for mk, mv in raw["samples"].items():
-                if not isinstance(mv, list):
-                    continue
-                vals = sorted(x for item in mv if (x := _safe_float(item)) is not None)
-                if vals:
-                    latencies[str(mk)] = {
-                        "count": len(vals),
-                        "p50": _percentile(vals, 0.50),
-                        "p95": _percentile(vals, 0.95),
-                        "max": round(vals[-1], 2),
-                    }
+                if isinstance(mv, list):
+                    vals_list = [x for item in mv if (x := _safe_float(item)) is not None]
+                    if vals_list:
+                        samples_merged[str(mk)] = vals_list
+        for mk, pending_vals in p_samples.items():
+            combined = samples_merged.get(mk, []) + pending_vals
+            samples_merged[mk] = combined[-_MAX_SAMPLES:]
+
+        latencies: dict[str, LatencyStats] = {}
+        for mk, mv_list in samples_merged.items():
+            vals = sorted(mv_list)
+            if vals:
+                latencies[mk] = {
+                    "count": len(vals),
+                    "p50": _percentile(vals, 0.50),
+                    "p95": _percentile(vals, 0.95),
+                    "max": round(vals[-1], 2),
+                }
         return {
             "since_ts": since_ts,
             "counters": counters,
