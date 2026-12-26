@@ -1843,7 +1843,10 @@ class BackupService:
                 },
                 no_log=True,
             )
-            if res.get("ok"):
+            if (
+                res.get("ok")
+                or "message is not modified" in str(res.get("description") or "").lower()
+            ):
                 return status_msg_id
         send_res = self._send_local(chat_id, text, buttons=buttons, silent=silent)
         raw_res = send_res.get("result")
@@ -2422,17 +2425,48 @@ class BackupService:
         finally:
             self._set_active_run(None)
 
-    def send_split_backup(self, chat_id: int | str, tok: str, lang: str) -> bool:
+    def send_split_backup(
+        self,
+        chat_id: int | str,
+        tok: str,
+        lang: str,
+        *,
+        status_msg_id: int | None = None,
+    ) -> bool:
         """Split an oversized stored backup and upload each verifiable part safely."""
         if not self._is_owner_private(chat_id):
             return False
+
+        def _clear_split_markup() -> None:
+            if isinstance(status_msg_id, int) and not isinstance(status_msg_id, bool):
+                with contextlib.suppress(Exception):
+                    self.transport.call(
+                        "editMessageReplyMarkup",
+                        {
+                            "chat_id": chat_id,
+                            "message_id": status_msg_id,
+                            "reply_markup": build_keyboard([]),
+                        },
+                        no_log=True,
+                    )
+
         rec = self.pop_oversized(tok)
         if rec is None:
-            self._send_local(chat_id, t("callback.stale", lang))
+            if isinstance(status_msg_id, int) and not isinstance(status_msg_id, bool):
+                self._edit_or_send_status(
+                    chat_id, status_msg_id, t("callback.stale", lang), buttons=[]
+                )
+            else:
+                self._send_local(chat_id, t("callback.stale", lang))
             return False
         src = Path(str(rec.get("path") or ""))
         if not src.is_file() or src.is_symlink():
-            self._send_local(chat_id, t("backup.list.missing", lang))
+            if isinstance(status_msg_id, int) and not isinstance(status_msg_id, bool):
+                self._edit_or_send_status(
+                    chat_id, status_msg_id, t("backup.list.missing", lang), buttons=[]
+                )
+            else:
+                self._send_local(chat_id, t("backup.list.missing", lang))
             return False
 
         # Leave small multipart framing slack below the Telegram bot upload cap.
@@ -2460,13 +2494,21 @@ class BackupService:
                         chat_id,
                         t("backup.send_failed", lang, reason=bidi_ltr(str(res.get("error_class")))),
                     )
+                    _clear_split_markup()
                     return False
+            _clear_split_markup()
             return True
         except Exception as exc:
             self._send_local(
                 chat_id,
-                t("backup.failed", lang, reason=bidi_ltr(html.escape(str(exc)[:120]))),
+                t(
+                    "backup.failed",
+                    lang,
+                    reason=bidi_ltr(html.escape(str(exc)[:120])),
+                    partial_note=t("backup.failed.no_partial", lang),
+                ),
             )
+            _clear_split_markup()
             return False
         finally:
             shutil.rmtree(split_dir, ignore_errors=True)
