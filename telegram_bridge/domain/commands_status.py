@@ -777,7 +777,7 @@ class StatusCommands:
 
         metrics_summary = "—"
         if self.ctx.metrics is not None:
-            snap = self.ctx.metrics.snapshot()
+            snap = self.ctx.metrics.snapshot(flush=False)
             counters = snap["counters"]
             errs = sum(snap["labeled"].get("api_errors", {}).values())
             metrics_summary = bidi_ltr(
@@ -988,7 +988,7 @@ class StatusCommands:
         dropped_str = "—"
         api_err_str = "—"
         if self.ctx.metrics is not None:
-            snap = self.ctx.metrics.snapshot()
+            snap = self.ctx.metrics.snapshot(flush=False)
             counters = snap["counters"]
             labeled = snap["labeled"]
             lats = snap["latencies"]

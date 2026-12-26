@@ -246,12 +246,31 @@ class HeartbeatService:
         now = self._now_utc(now_utc)
         mono = self._now_mono(now_mono, now_utc)
         settings = self.store.get_settings()
-        zone, _tz_name, _err = resolve_owner_timezone(settings, self.config.timezone)
-        local_dt = datetime.fromtimestamp(now, zone)
         lease_s = max(60.0, float(settings.get("lease_duration_min") or 120) * 60.0)
         cutoff_s = max(3600.0, float(settings.get("inactivity_cutoff_hours") or 12) * 3600.0)
         effective_lease_s = min(lease_s, cutoff_s)
         boot_id = _read_boot_id()
+
+        # Coalesce rapid live wall-clock bursts when already in an active lease with no state
+        # transition or routine histogram update (always persist immediately on explicit timestamps,
+        # transitions, probe resets, or after 5s).
+        if now_utc is None and now_mono is None and not settings.get("learned_routine_enabled"):
+            cur = self._read_hb()
+            last_ts = float(cur.get("last_owner_interaction_ts") or 0.0)
+            if (
+                cur.get("state") == PresenceState.LEASE_ACTIVE.value
+                and not cur.get("dormant")
+                and not cur.get("sleep_allowed_latched")
+                and int(cur.get("consecutive_empty_probes") or 0) == 0
+                and int(cur.get("consecutive_failed_probes") or 0) == 0
+                and float(cur.get("lease_duration_s") or 0.0) == effective_lease_s
+                and (not cur.get("last_owner_boot_id") or cur.get("last_owner_boot_id") == boot_id)
+                and 0.0 <= (now - last_ts) < 5.0
+            ):
+                return cur
+
+        zone, _tz_name, _err = resolve_owner_timezone(settings, self.config.timezone)
+        local_dt = datetime.fromtimestamp(now, zone)
         was_dormant = False
 
         def _apply(cur: dict[str, Any]) -> dict[str, Any]:

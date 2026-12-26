@@ -474,7 +474,17 @@ class GitHubReleaseProvider:
         self._allow_custom_repo = bool(allow_custom_repo)
         self._pinned_signer = pinned_signer.strip()
         self._pinned_workflow_prefix = pinned_workflow_prefix.strip()
-        self._opener = urllib.request.build_opener(_AllowlistedGitHubRedirectHandler())
+        self._opener_cached: urllib.request.OpenerDirector | None = None
+
+    @property
+    def _opener(self) -> urllib.request.OpenerDirector:
+        if self._opener_cached is None:
+            self._opener_cached = urllib.request.build_opener(_AllowlistedGitHubRedirectHandler())
+        return self._opener_cached
+
+    @_opener.setter
+    def _opener(self, value: urllib.request.OpenerDirector) -> None:
+        self._opener_cached = value
 
     def _validate_repo(self, repo: str) -> str:
         return validate_update_repo(repo, allow_custom=self._allow_custom_repo)

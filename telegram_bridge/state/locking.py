@@ -10,6 +10,7 @@ plus msvcrt byte-range locking so the test suite runs natively without fcntl.
 from __future__ import annotations
 
 import os
+import stat
 import sys
 import threading
 import time
@@ -42,7 +43,7 @@ _THREAD_LOCK_STATE = threading.local()
 
 def _lock_key(path: Path) -> str:
     try:
-        return str(path.resolve())
+        return os.path.realpath(str(path))
     except OSError:
         return os.path.abspath(str(path))
 
@@ -55,14 +56,17 @@ def _thread_depths() -> dict[str, int]:
     return depths
 
 
-def _get_thread_lock(path: Path) -> threading.RLock:
-    key = _lock_key(path)
+def _get_thread_lock_by_key(key: str) -> threading.RLock:
     with _THREAD_LOCKS_GUARD:
         lock = _THREAD_LOCKS.get(key)
         if lock is None:
             lock = threading.RLock()
             _THREAD_LOCKS[key] = lock
         return lock
+
+
+def _get_thread_lock(path: Path) -> threading.RLock:
+    return _get_thread_lock_by_key(_lock_key(path))
 
 
 def evict_thread_lock(lock_path: Path) -> bool:
@@ -93,6 +97,14 @@ def set_private_mode(path: Path, mode: int) -> None:
 
 def ensure_private_dir(path: Path) -> None:
     """Create directory if missing and apply 0o700 permissions on POSIX."""
+    try:
+        st = os.stat(path)
+        if stat.S_ISDIR(st.st_mode):
+            if os.name == "posix" and (st.st_mode & 0o777) != 0o700:
+                set_private_mode(path, 0o700)
+            return
+    except OSError:
+        pass
     path.mkdir(parents=True, exist_ok=True)
     set_private_mode(path, 0o700)
 
@@ -112,7 +124,7 @@ def file_lock(lock_path: Path, *, timeout: float = DEFAULT_LOCK_TIMEOUT_S) -> It
         return
 
     ensure_private_dir(lock_path.parent)
-    tlock = _get_thread_lock(lock_path)
+    tlock = _get_thread_lock_by_key(key)
     deadline = time.monotonic() + max(0.0, float(timeout))
     if not tlock.acquire(timeout=max(0.0, float(timeout))):
         raise TimeoutError(
@@ -121,7 +133,10 @@ def file_lock(lock_path: Path, *, timeout: float = DEFAULT_LOCK_TIMEOUT_S) -> It
         )
     try:
         with open(lock_path, "a+", encoding="utf-8") as handle:
-            set_private_mode(lock_path, 0o600)
+            if os.name == "posix":
+                with suppress(OSError):
+                    if (os.fstat(handle.fileno()).st_mode & 0o777) != 0o600:
+                        os.chmod(lock_path, 0o600)
             poll_s = _LOCK_POLL_INITIAL_S
             while True:
                 try:
