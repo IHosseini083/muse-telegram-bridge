@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import stat
 import zipfile
 from datetime import datetime
@@ -19,9 +20,11 @@ from telegram_bridge.domain.backup import (
     BACKUP_MAX_ENTRIES,
     BACKUP_MAX_FILE_BYTES,
     BACKUP_MAX_TOTAL_UNCOMPRESSED_BYTES,
+    SecretHit,
     compute_next_due_ts,
     export_backup_zip,
     format_backup_timestamps,
+    format_secret_hits,
     gregorian_to_jalali,
     import_backup_zip,
     list_stored_backups,
@@ -1217,3 +1220,234 @@ def test_backup_routes_through_secret_guard_and_timezone_rules(tmp_path: Path) -
     assert compute_next_due_ts(
         d_tz.backup.get_config(), now_ts=expected_oct25 + 3700
     ) == pytest.approx(expected_oct26)
+
+
+def test_secret_scan_code_repro_detector_expressions_vs_real_secrets(tmp_path: Path) -> None:
+    """Repro: (a) detector regexes & (b) ordinary code pass; (c) code token & (d) md secret fail."""
+    clean_home = tmp_path / "repro_clean"
+    conn = "workspace/custom-connectors/demo-bridge"
+    # (a) Detector-regex source definitions
+    _write_file(
+        clean_home,
+        f"{conn}/detector.py",
+        "\n".join(
+            [
+                "import re",
+                (
+                    "BOT_RE = re.compile("
+                    'r"(?<![A-Za-z0-9_-])\\d{6,15}:[A-Za-z0-9_-]{30,}(?![A-Za-z0-9_-])")'
+                ),
+                'PROXY_RE = re.compile(r"vless' + '://[a-zA-Z0-9@.:-]+")',
+                'PW_RE = re.compile(r"password\\s*[:=]\\s*\\S{8,}")',
+                'PEM_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")',
+                "",
+            ]
+        ),
+    )
+    # (b) Ordinary code variable assignments
+    _write_file(
+        clean_home,
+        f"{conn}/handler.py",
+        "\n".join(
+            [
+                "import os, urllib.parse",
+                "def handle(updater, res, chat_id, tail, data, parsed, dyn_val, existing_var):",
+                "    token = get_token()",
+                "    token = updater.create_confirmation(res, chat_id=chat_id)",
+                "    token = tail[2:].strip()",
+                "    token = data[4:]",
+                '    password = urllib.parse.unquote(parsed.password or "")',
+                '    token = os.environ.get("BOT_TOKEN")',
+                '    token = os.environ["BOT_TOKEN"]',
+                "    token = existing_var",
+                "    password = None",
+                '    msg = f"token={dyn_val}"',
+                '    placeholder = "<YOUR_PASSWORD>"',
+                "    return token, password, msg, placeholder",
+                "",
+            ]
+        ),
+    )
+    exp_clean = export_backup_zip(clean_home, tier="vital", now_ts=_FIXED_TS)
+    assert exp_clean.ok, f"Unexpected false-positive secret hits: {exp_clean.secret_hits}"
+    assert exp_clean.secret_hits == ()
+
+    # (c) Hardcoded Telegram bot token in code MUST abort
+    code_tok_home = tmp_path / "repro_code_tok"
+    real_like_tok = _synthetic_secrets()["telegram_bot_token"]
+    _write_file(code_tok_home, f"{conn}/leaked.py", f'BOT_TOK = "{real_like_tok}"\n')
+    exp_c = export_backup_zip(code_tok_home, tier="vital", now_ts=_FIXED_TS)
+    assert not exp_c.ok
+    assert any(
+        h.file == f"{conn}/leaked.py" and h.pattern == "telegram_bot_token"
+        for h in exp_c.secret_hits
+    )
+    assert real_like_tok not in str(exp_c)
+
+    # (d) Real secret assignment in markdown MUST abort
+    md_home = tmp_path / "repro_md_secret"
+    md_secret = "Ultra" + "Secret" + "Value123!"
+    _write_file(md_home, "MEMORY.md", f"notes:\npassword: {md_secret}\n")
+    exp_d = export_backup_zip(md_home, tier="vital", now_ts=_FIXED_TS)
+    assert not exp_d.ok
+    assert any(
+        h.file == "MEMORY.md" and h.pattern == "password_token_assignment"
+        for h in exp_d.secret_hits
+    )
+    assert md_secret not in str(exp_d)
+
+
+def test_secret_scan_code_edge_cases_and_detector_file_no_allowlist(
+    tmp_path: Path, bridge_env: BridgeEnv
+) -> None:
+    conn = "workspace/custom-connectors/custom.telegram-bot"
+
+    # Placeholders and env-var assignments pass in code and markdown
+    ok_home = tmp_path / "ok_edges"
+    _write_file(
+        ok_home,
+        f"{conn}/cfg.py",
+        "\n".join(
+            [
+                "import os",
+                'p1 = "<YOUR_PASSWORD>"',
+                'password = "..."',
+                "password = None",
+                'token = "[REDACTED]"',
+                'api_key = "changeme"',
+                't1 = os.environ["TOKEN"]',
+                't2 = os.environ.get("TOKEN")',
+                'k1 = os.getenv("API_KEY")',
+                "cf_api_token = get_cloudflare_token_value()",
+                "",
+            ]
+        ),
+    )
+    _write_file(
+        ok_home,
+        f"{conn}/env.sh",
+        "\n".join(
+            [
+                "TOKEN=${MY_TOKEN}",
+                "SECRET=$MY_SECRET",
+                "API_KEY=process.env.API_KEY",
+                "",
+            ]
+        ),
+    )
+    _write_file(
+        ok_home,
+        "MEMORY.md",
+        "password: <YOUR_PASSWORD>\ntoken: [REDACTED]\nsecret: ...\n",
+    )
+    exp_ok = export_backup_zip(ok_home, tier="vital", now_ts=_FIXED_TS)
+    assert exp_ok.ok, f"Unexpected hits on placeholders/env: {exp_ok.secret_hits}"
+
+    # Quoted literal password in code aborts
+    q_home = tmp_path / "quoted_pw"
+    q_pw = "Hardcoded" + "Secret" + "123!"
+    _write_file(q_home, f"{conn}/auth.py", f'password = "{q_pw}"\n')
+    exp_q = export_backup_zip(q_home, tier="vital", now_ts=_FIXED_TS)
+    assert not exp_q.ok
+    assert any(h.pattern == "password_token_assignment" for h in exp_q.secret_hits)
+    assert q_pw not in str(exp_q)
+
+    # Single-quoted literal API key in code aborts
+    sq_home = tmp_path / "single_quoted_key"
+    sq_key = "real_" + "literal_" + "key_99"
+    _write_file(sq_home, f"{conn}/auth.py", f"api_key = '{sq_key}'\n")
+    exp_sq = export_backup_zip(sq_home, tier="vital", now_ts=_FIXED_TS)
+    assert not exp_sq.ok
+    assert any(h.pattern == "password_token_assignment" for h in exp_sq.secret_hits)
+    assert sq_key not in str(exp_sq)
+
+    # Bare high-entropy token in shell/code aborts
+    bare_home = tmp_path / "bare_token"
+    bare_tok = "Ab9xK2mP" + "qR7vLw4n" + "Z8yC"
+    _write_file(bare_home, f"{conn}/run.sh", f"TOKEN={bare_tok}\n")
+    exp_bare = export_backup_zip(bare_home, tier="vital", now_ts=_FIXED_TS)
+    assert not exp_bare.ok
+    assert any(h.pattern == "password_token_assignment" for h in exp_bare.secret_hits)
+    assert bare_tok not in str(exp_bare)
+
+    # Real token pasted into detector-named files MUST STILL abort (no path allowlisting)
+    real_tok = _synthetic_secrets()["telegram_bot_token"]
+    for det_rel in ("scripts/check_no_pii.py", "telegram_bridge/logging_utils.py"):
+        det_home = tmp_path / f"det_{det_rel.replace('/', '_')}"
+        _write_file(
+            det_home,
+            f"{conn}/{det_rel}",
+            (
+                "import re\n"
+                'PAT = re.compile(r"\\d{6,15}:[A-Za-z0-9_-]{30,}")\n'
+                f'LEAK = "{real_tok}"\n'
+            ),
+        )
+        exp_det = export_backup_zip(det_home, tier="vital", now_ts=_FIXED_TS)
+        assert not exp_det.ok, f"Detector path {det_rel} bypassed secret scan!"
+        assert any(h.pattern == "telegram_bot_token" for h in exp_det.secret_hits)
+        assert real_tok not in str(exp_det)
+
+    # All concrete secret patterns remain at full strength inside .py code files
+    secrets_map = _synthetic_secrets()
+    for pat_label, val in secrets_map.items():
+        if pat_label == "password_token_assignment":
+            continue
+        code_home = tmp_path / f"code_pat_{pat_label}"
+        _write_file(code_home, f"{conn}/sample.py", f'VAL = "{val}"\n')
+        exp_p = export_backup_zip(code_home, tier="vital", now_ts=_FIXED_TS)
+        assert not exp_p.ok, f"Code scan missed {pat_label}"
+        assert exp_p.secret_hits
+        assert val not in str(exp_p)
+
+    # Real-looking regex with embedded real token MUST NOT be masked (anti-evasion)
+    evasion_home = tmp_path / "evasion"
+    _write_file(
+        evasion_home,
+        f"{conn}/evil.py",
+        f'import re\nR = re.compile(r"\\d+\\s+{real_tok}")\n',
+    )
+    exp_ev = export_backup_zip(evasion_home, tier="vital", now_ts=_FIXED_TS)
+    assert not exp_ev.ok
+    assert any(h.pattern == "telegram_bot_token" for h in exp_ev.secret_hits)
+
+    # Abort report caps listed hits at 8 and shows total count (no values leaked)
+    many_hits = [SecretHit(file=f"f{i}.py", pattern="sk_api_key", count=1) for i in range(12)]
+    formatted = format_secret_hits(many_hits)
+    assert formatted.count("f") == 8
+    assert "total: 12" in formatted
+    assert "+4" in formatted
+
+    # Also verify total count surfaces in backup.secret_abort.export Telegram message
+    many_home = bridge_env.config.muse_home
+    for i in range(10):
+        _write_file(many_home, f"memory/hit{i}.md", f"x {secrets_map['sk_api_key']}\n")
+    bridge_env.daemon.language.set_mode("en")
+    bridge_env.transport.clear()
+    res = bridge_env.daemon.backup.run_backup(FAKE_OWNER_ID, tier="vital", lang="en")
+    assert not res.ok and res.secret_aborted is True
+    sent_texts = [p.get("text", "") for m, p in bridge_env.transport.calls if m == "sendMessage"]
+    assert any("10 hit(s)" in txt and "total: 10" in txt for txt in sent_texts)
+    assert all(secrets_map["sk_api_key"] not in txt for txt in sent_texts)
+
+
+def test_export_backup_clean_on_real_bridge_source_tree(tmp_path: Path) -> None:
+    """Copy the bridge repo into a fake custom-connector dir and confirm vital export passes."""
+    repo_root = Path(__file__).resolve().parent.parent
+    fake_home = tmp_path / "real_repo_home"
+    dest_root = fake_home / "workspace" / "custom-connectors" / "custom.telegram-bot"
+    ignore = shutil.ignore_patterns(
+        "__pycache__", "*.pyc", ".mypy_cache", ".pytest_cache", ".ruff_cache", ".git"
+    )
+    for subdir in ("bin", "hooks", "scripts", "telegram_bridge", "tests"):
+        src_dir = repo_root / subdir
+        if src_dir.is_dir():
+            shutil.copytree(src_dir, dest_root / subdir, ignore=ignore)
+    for fname in ("connector.yaml", "CONNECTOR.md", "README.md", "pyproject.toml"):
+        src_file = repo_root / fname
+        if src_file.is_file():
+            shutil.copy2(src_file, dest_root / fname)
+
+    exp = export_backup_zip(fake_home, tier="vital", now_ts=_FIXED_TS)
+    assert exp.ok, f"Real bridge repo backup aborted with: {exp.secret_hits}"
+    assert exp.secret_hits == ()
