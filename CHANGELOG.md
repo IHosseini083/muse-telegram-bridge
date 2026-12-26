@@ -26,6 +26,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Secret scanning routes through `SecretGuard` (`NAMED_SECRET_PATTERNS`) and checks known patterns only (not a guarantee against unrecognized secrets).
 - `MANIFEST.sha256` detects corruption, not tampering (no cryptographic signature); only restore trusted zips.
 
+## [2.1.0] - 2026-12-26
+
+### Added
+- Mature memory backup on the v2.0.1 baseline: `/backup`, `/backup full`, `/backup status`, `/backup schedule`, `/backup list`, restore, smart context-aware secret scan, dated Jalali+Gregorian filenames with timezone captions.
+- Profiled performance optimizations: faster startup, settings cache, locking and state-write improvements.
+
+### Changed
+- Post-v2.0.1 listener/proxy experiments (PRs #32-#33) discarded; tree reset cleanly to the v2.0.1 baseline before re-adding backup (PR #34).
+
 ## [2.0.1] - 2026-12-25
 
 ### Removed
