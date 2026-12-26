@@ -30,7 +30,7 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
 from telegram_bridge.config import (
@@ -284,11 +284,13 @@ class BackupTimestampInfo:
 
 @dataclass(frozen=True, slots=True)
 class SecretHit:
-    """Content-free secret scan hit (file + pattern name + match count only)."""
+    """Content-free secret scan hit (file + pattern + count + tier + plain reason)."""
 
     file: str
     pattern: str
     count: int
+    action: Literal["abort", "exclude"] = "abort"
+    reason: str = "definite_credential"
 
 
 @dataclass(frozen=True, slots=True)
@@ -316,6 +318,7 @@ class ExportResult:
     zip_bytes: int = 0
     code_files: tuple[str, ...] = ()
     secret_hits: tuple[SecretHit, ...] = ()
+    excluded_files: tuple[SecretHit, ...] = ()
     error: str = ""
     created_at_ts: float = 0.0
     partial_file_exists: bool = False
@@ -576,30 +579,65 @@ def is_allowed_archive_path(arcname: str, *, tier: str = "full") -> tuple[bool, 
 # ---------- Secret Scanner ----------
 
 
+def scan_entries_smart(
+    entries: Iterable[tuple[str, bytes]],
+    *,
+    secret_guard: SecretGuard | None = None,
+) -> tuple[list[SecretHit], list[SecretHit]]:
+    """Scan `(arcname, raw_bytes)` pairs returning `(abort_hits, exclude_hits)`."""
+    guard = secret_guard if secret_guard is not None else SecretGuard()
+    abort_hits: list[SecretHit] = []
+    exclude_hits: list[SecretHit] = []
+    for name, data in entries:
+        for finding in guard.scan_bytes_smart(
+            data, filename=name, is_code=is_code_file(name, data)
+        ):
+            hit = SecretHit(
+                file=name,
+                pattern=finding.pattern,
+                count=finding.count,
+                action=finding.action,
+                reason=finding.reason,
+            )
+            if finding.action == "abort":
+                abort_hits.append(hit)
+            else:
+                exclude_hits.append(hit)
+    return abort_hits, exclude_hits
+
+
 def scan_entries_for_secrets(
     entries: Iterable[tuple[str, bytes]],
     *,
     secret_guard: SecretGuard | None = None,
 ) -> list[SecretHit]:
-    """Scan `(arcname, raw_bytes)` pairs via SecretGuard (file+pattern only, never values)."""
-    guard = secret_guard if secret_guard is not None else SecretGuard()
-    hits: list[SecretHit] = []
-    for name, data in entries:
-        for pat_name, count in guard.scan_bytes_patterns(
-            data, filename=name, is_code=is_code_file(name, data)
-        ):
-            hits.append(SecretHit(file=name, pattern=pat_name, count=count))
-    return hits
+    """Scan `(arcname, raw_bytes)` pairs via SecretGuard (file+pattern+reason only)."""
+    abort_hits, exclude_hits = scan_entries_smart(entries, secret_guard=secret_guard)
+    return abort_hits + exclude_hits
 
 
-def format_secret_hits(hits: Iterable[SecretHit], *, limit: int = 8) -> str:
-    """Format secret scan hits strictly as `file (pattern)` lines — never matched values."""
+def _reason_label(reason: str, lang: str) -> str:
+    key = f"secret.reason.{reason}"
+    label = t(key, lang)
+    return label if label != key else reason
+
+
+def format_secret_hits(
+    hits: Iterable[SecretHit], *, limit: int = 8, lang: str | None = None
+) -> str:
+    """Format secret hits strictly as file + pattern (+ optional reason), never values."""
     items = list(hits)
-    lines = [
-        f"• <code>{bidi_ltr(html.escape(hit.file))}</code> — "
-        f"<code>{bidi_ltr(html.escape(hit.pattern))}</code>"
-        for hit in items[:limit]
-    ]
+    lines: list[str] = []
+    for hit in items[:limit]:
+        base = (
+            f"• <code>{bidi_ltr(html.escape(hit.file))}</code> — "
+            f"<code>{bidi_ltr(html.escape(hit.pattern))}</code>"
+        )
+        if lang is not None:
+            reason_txt = html.escape(_reason_label(hit.reason, lang))
+            lines.append(f"{base} ({reason_txt})")
+        else:
+            lines.append(base)
     if len(items) > limit:
         lines.append(f"• … +{len(items) - limit} (total: {len(items)})")
     return "\n".join(lines)
@@ -970,18 +1008,32 @@ def export_backup_zip(
         )
     ).encode("utf-8")
 
-    # Secret scan runs across ALL collected files AND SCHEDULES.md BEFORE writing any bytes.
+    # Smart context-aware secret scan runs across ALL files AND SCHEDULES.md before writing bytes.
     scan_targets: list[tuple[str, bytes]] = list(data_entries.items())
     scan_targets.append(("SCHEDULES.md", sched_bytes))
-    hits = scan_entries_for_secrets(scan_targets, secret_guard=secret_guard)
-    if hits:
+    abort_hits, exclude_hits = scan_entries_smart(scan_targets, secret_guard=secret_guard)
+    # Never silently drop generated SCHEDULES.md; escalate any hit on it to abort.
+    promoted_abort = [h for h in exclude_hits if h.file == "SCHEDULES.md"]
+    if promoted_abort:
+        abort_hits.extend(promoted_abort)
+        exclude_hits = [h for h in exclude_hits if h.file != "SCHEDULES.md"]
+    if abort_hits:
         return ExportResult(
             ok=False,
             tier=eff_tier,
-            secret_hits=tuple(hits),
+            secret_hits=tuple(abort_hits),
+            excluded_files=tuple(exclude_hits),
             error="secret_scan_aborted",
             created_at_ts=current_ts,
         )
+
+    if exclude_hits:
+        excluded_names = {h.file for h in exclude_hits}
+        for ex_name in excluded_names:
+            removed = data_entries.pop(ex_name, None)
+            if removed is not None:
+                total_bytes -= len(removed)
+        total_bytes = max(0, total_bytes)
 
     if on_stage is not None:
         on_stage("compressing", len(data_entries))
@@ -1001,6 +1053,10 @@ def export_backup_zip(
         "code_files": code_files,
         "has_schedules_md": True,
     }
+    if exclude_hits:
+        export_meta["excluded_files"] = [
+            {"file": h.file, "pattern": h.pattern, "reason": h.reason} for h in exclude_hits
+        ]
     export_json_bytes = json.dumps(export_meta, ensure_ascii=False, indent=2).encode("utf-8")
 
     all_entries: dict[str, bytes] = dict(data_entries)
@@ -1020,6 +1076,7 @@ def export_backup_zip(
         return ExportResult(
             ok=False,
             tier=eff_tier,
+            excluded_files=tuple(exclude_hits),
             error=f"write_failed:{exc}",
             created_at_ts=current_ts,
             partial_file_exists=partial_exists,
@@ -1034,6 +1091,7 @@ def export_backup_zip(
         total_uncompressed_bytes=total_bytes,
         zip_bytes=zip_size,
         code_files=tuple(code_files),
+        excluded_files=tuple(exclude_hits),
         created_at_ts=current_ts,
     )
 
@@ -2129,7 +2187,7 @@ class BackupService:
                         "backup.secret_abort.export",
                         ui_lang,
                         total=format_digits(len(exp.secret_hits), ui_lang),
-                        hits=format_secret_hits(exp.secret_hits),
+                        hits=format_secret_hits(exp.secret_hits, lang=ui_lang),
                     )
                     if scheduled:
                         self._send_local(chat_id, abort_txt, silent=True)
@@ -2194,6 +2252,14 @@ class BackupService:
                     },
                 },
             )
+            if exp.excluded_files:
+                log_event(
+                    _LOGGER,
+                    logging.WARNING,
+                    "backup_secret_excluded",
+                    scheduled=scheduled,
+                    count=len(exp.excluded_files),
+                )
             log_event(
                 _LOGGER,
                 logging.INFO,
@@ -2215,6 +2281,30 @@ class BackupService:
                 is_late=is_late,
                 lang=ui_lang,
             )
+            excluded_followup = ""
+            if exp.excluded_files:
+                total_ex_s = format_digits(len(exp.excluded_files), ui_lang)
+                ex_lines = format_secret_hits(exp.excluded_files, limit=5, lang=ui_lang)
+                inline_note = "\n" + t(
+                    "backup.excluded_caption_note",
+                    ui_lang,
+                    total=total_ex_s,
+                    hits=ex_lines,
+                )
+                if len(caption) + len(inline_note) <= self.config.limits.caption_limit:
+                    caption += inline_note
+                else:
+                    caption += "\n" + t(
+                        "backup.excluded_caption_short",
+                        ui_lang,
+                        total=total_ex_s,
+                    )
+                    excluded_followup = t(
+                        "backup.excluded_report",
+                        ui_lang,
+                        total=total_ex_s,
+                        hits=format_secret_hits(exp.excluded_files, limit=8, lang=ui_lang),
+                    )
 
             if scheduled and not bool(bcfg["send_zip"]):
                 self._send_local(
@@ -2227,6 +2317,8 @@ class BackupService:
                     ),
                     silent=True,
                 )
+                if excluded_followup:
+                    self._send_local(chat_id, excluded_followup, silent=True)
                 return BackupRunResult(ok=True, export=exp, pruned=pruned)
 
             upload_limit = self.config.limits.upload_max_bytes
@@ -2253,6 +2345,14 @@ class BackupService:
                     self._edit_or_send_status(
                         chat_id, status_msg_id, over_txt, buttons=btns, silent=True
                     )
+                if exp.excluded_files:
+                    rep = excluded_followup or t(
+                        "backup.excluded_report",
+                        ui_lang,
+                        total=format_digits(len(exp.excluded_files), ui_lang),
+                        hits=format_secret_hits(exp.excluded_files, limit=8, lang=ui_lang),
+                    )
+                    self._send_local(chat_id, rep, silent=True)
                 return BackupRunResult(ok=True, oversized=True, export=exp, pruned=pruned)
 
             self._set_active_run(
@@ -2293,6 +2393,9 @@ class BackupService:
                     self._edit_or_send_status(chat_id, status_msg_id, sf_txt, silent=True)
                 return BackupRunResult(ok=False, export=exp, pruned=pruned, error=err_cls)
 
+            if excluded_followup:
+                self._send_local(chat_id, excluded_followup, silent=True)
+
             if not scheduled:
                 elapsed_str = format_elapsed_duration(max(0.0, self._clock() - current_ts), ui_lang)
                 done_txt = t(
@@ -2303,6 +2406,13 @@ class BackupService:
                     size=bidi_ltr(format_size_bytes(exp.zip_bytes)),
                     elapsed=elapsed_str,
                 )
+                if exp.excluded_files:
+                    done_txt += "\n" + t(
+                        "backup.excluded_caption_note",
+                        ui_lang,
+                        total=format_digits(len(exp.excluded_files), ui_lang),
+                        hits=format_secret_hits(exp.excluded_files, limit=5, lang=ui_lang),
+                    )
                 self._edit_or_send_status(chat_id, status_msg_id, done_txt, silent=True)
 
             log_event(
@@ -2690,7 +2800,7 @@ class BackupService:
                         "backup.secret_abort.import",
                         lang,
                         total=format_digits(len(ver.secret_hits), lang),
-                        hits=format_secret_hits(ver.secret_hits),
+                        hits=format_secret_hits(ver.secret_hits, lang=lang),
                     ),
                     reply_to=msg_id,
                 )
