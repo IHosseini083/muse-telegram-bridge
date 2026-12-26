@@ -233,6 +233,7 @@ class TelegramGateway:
         title: str | None = None,
         length: int | None = None,
         emoji: str | None = None,
+        silent: bool = False,
     ) -> ApiResponse:
         """Upload media (photo/video/animation/document/voice/audio/video_note/sticker)."""
         return self.media.send_media(
@@ -252,6 +253,7 @@ class TelegramGateway:
             title=title,
             length=length,
             emoji=emoji,
+            silent=silent,
         )
 
     def send_voice(

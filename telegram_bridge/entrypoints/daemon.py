@@ -207,6 +207,7 @@ class ListenerDaemon:
             digest=self.digest,
             scheduler=self.scheduler,
         )
+        self.backup = self.commands.backup
         self.callbacks = CallbackHandler(
             config,
             self.store,
@@ -507,6 +508,8 @@ class ListenerDaemon:
         self.reminders.tick(current_ts, _send_reminder_bounded)
         self.digest.tick(current_ts, _send_reminder_bounded)
         self.scheduler.tick(current_ts, _send_reminder_bounded)
+        self.backup.tick(current_ts)
+        self.backup.expire_pending(current_ts)
 
         # Sync global bot short description ONLY on verified Muse presence transitions.
         self.presence.sync_short_description(self.transport, now=current_ts, timeout=api_timeout)

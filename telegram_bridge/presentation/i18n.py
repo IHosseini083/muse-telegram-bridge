@@ -1298,6 +1298,230 @@ FA_CATALOG: dict[str, str] = {
     "find.scope.files": "فایل‌ها",
     # Schedules panel entry
     "panel.btn.schedules": "🗓 زمان‌بندی",
+    # Memory backup & restore
+    "panel.btn.backup": "💾 بکاپ حافظه",
+    "settings.backup": "{on} 💾 بکاپ حافظه",
+    "settings.backup_locked": f"🔒 💾 بکاپ حافظه (قفل با {LRI}TG_NO_BACKUP=1{PDI})",
+    "backup.tier.vital": "ضروری",
+    "backup.tier.full": "کامل",
+    "backup.disabled": "⚠️ قابلیت بکاپ در حال حاضر خاموش است (تنظیمات یا متغیر محیطی).",
+    "backup.already_running": (
+        "⏳ بکاپ در حال انجام است.\n"
+        "شروع: {started} · مرحله: {stage}\n"
+        "درخواست جدید با همان اجرا یکی شد."
+    ),
+    "backup.rate_limited": "⏳ لطفاً چند لحظه صبر کن و دوباره درخواست بکاپ بده.",
+    "backup.failed": "❌ ساخت بکاپ ناموفق بود: <code>{reason}</code>\n{partial_note}",
+    "backup.failed.no_partial": "فایل ناقصی روی دیسک باقی نمانده است.",
+    "backup.failed.partial_present": "⚠️ فایل ناقص روی دیسک باقی مانده است؛ لطفاً بررسی کن.",
+    "backup.stage.starting": "آماده‌سازی",
+    "backup.stage.scanning": "بررسی فایل‌ها و اسکن راز",
+    "backup.stage.compressing": "فشرده‌سازی",
+    "backup.stage.uploading": "ارسال به تلگرام",
+    "backup.stage.running": "در حال اجرا",
+    "backup.progress.ack": "⏳ در حال ساخت بکاپ…\nسطح: {tier}",
+    "backup.progress.scanning": (
+        "🔍 در حال بررسی فایل‌ها و اسکن راز…\nسطح: {tier} · زمان سپری‌شده: {elapsed}"
+    ),
+    "backup.progress.compressing": (
+        "📦 در حال فشرده‌سازی {count} فایل…\nسطح: {tier} · زمان سپری‌شده: {elapsed}"
+    ),
+    "backup.progress.uploading": (
+        "📤 در حال ارسال به تلگرام…\n"
+        "سطح: {tier} · {count} فایل · حجم: {size} · زمان سپری‌شده: {elapsed}"
+    ),
+    "backup.progress.done": (
+        "✅ بکاپ ارسال شد\nسطح: {tier} · {count} فایل · حجم: {size} · مدت: {elapsed}"
+    ),
+    "backup.status.title": (
+        "📊 <b>وضعیت بکاپ حافظه</b>\n"
+        "{state}\n"
+        "آخرین بکاپ موفق: {last_backup}\n"
+        "زمان‌بندی: {schedule}\n"
+        "اجرای بعدی: {next_run}\n"
+        "سرویس/اتصال تلگرام: {reachability}"
+    ),
+    "backup.status.state_idle": "وضعیت فعلی: آماده (بیکار){disabled_note}",
+    "backup.status.state_running": (
+        "وضعیت فعلی: ⏳ در حال اجرا — {stage}\nسطح: {tier} · شروع: {started} · سپری‌شده: {elapsed}"
+    ),
+    "backup.status.state_running_files": (
+        "وضعیت فعلی: ⏳ در حال اجرا — {stage} ({count} فایل)\n"
+        "سطح: {tier} · شروع: {started} · سپری‌شده: {elapsed}"
+    ),
+    "backup.status.disabled_note": " (غیرفعال)",
+    "backup.status.last_none": "هنوز بکاپ موفقی ثبت نشده",
+    "backup.status.btn.refresh": "🔄 به‌روزرسانی",
+    "backup.status.reach.poll_ok": "🟢 فعال (آخرین ارتباط موفق: {ago} پیش)",
+    "backup.status.reach.active_no_ts": "🟡 سرویس فعال است (زمان آخرین ارتباط موفق هنوز ثبت نشده)",
+    "backup.status.reach.degraded": f"🟠 اختلال گزارش‌شده: <code>{LRI}{{reason}}{PDI}</code>",
+    "backup.status.reach.stale": "🔴 ضربان سرویس کهنه یا نامشخص است",
+    "backup.tz.fallback_suffix": "پیش‌فرض",
+    "backup.send_failed": (
+        "❌ فایل بکاپ ساخته و ذخیره شد، اما ارسال آن به تلگرام ناموفق بود: <code>{reason}</code>"
+    ),
+    "backup.usage": (
+        f"استفاده:\n• {LRI}/backup{PDI} — بکاپ ضروری فوری\n"
+        f"• {LRI}/backup full{PDI} — بکاپ کامل\n"
+        f"• {LRI}/backup status{PDI} — وضعیت لحظه‌ای بکاپ و اتصال\n"
+        f"• {LRI}/backup schedule{PDI} — تنظیم زمان‌بندی\n"
+        f"• {LRI}/backup list{PDI} — لیست بکاپ‌های ذخیره‌شده"
+    ),
+    "backup.caption.manual": (
+        "💾 <b>بکاپ دستی حافظه</b> — {jalali}\n"
+        "تاریخ میلادی: {greg}\n"
+        "سطح: {tier} · {count} فایل · حجم: {size}\n"
+        "🛡 اسکن راز (الگوهای شناخته‌شده): پاک"
+    ),
+    "backup.caption.auto": (
+        "💾 <b>بکاپ خودکار</b> — {jalali}\n"
+        "تاریخ میلادی: {greg}\n"
+        "سطح: {tier} · {count} فایل · حجم: {size}\n"
+        "🛡 اسکن راز (الگوهای شناخته‌شده): پاک"
+    ),
+    "backup.caption.late": "⚠️ این بکاپ به‌دلیل خواب بودن سیستم با تأخیر اجرا شد (فقط یک‌بار).",
+    "backup.caption.resend": (
+        "📤 <b>بازارسال بکاپ</b> — {jalali}\nتاریخ میلادی: {greg}\nسطح: {tier} · حجم: {size}"
+    ),
+    "backup.auto.notify_only": "{caption}\n\nفایل ذخیره شد: <code>{name}</code> (حالت فقط اعلان).",
+    "backup.oversized": (
+        "⚠️ حجم بکاپ ({size}) از سقف ارسال ربات تلگرام ({limit}) بیشتر است.\n"
+        "فایل روی سیستم ذخیره شد؛ می‌توانی سطح ضروری را امتحان کنی یا چندبخشی بگیری:"
+    ),
+    "backup.btn.try_vital": "📦 بکاپ ضروری",
+    "backup.btn.split_send": "✂️ ارسال چندبخشی",
+    "backup.split.part_caption": "📦 بخش {idx} از {total} · حجم: {size}",
+    "backup.secret_abort.export": (
+        "⛔ <b>بکاپ لغو شد (الگوی راز پیدا شد — {total} مورد)</b>\n"
+        "هیچ فایلی ساخته نشد. موارد شناسایی‌شده (فقط فایل و نام الگو):\n{hits}\n\n"
+        "<i>اسکن راز فقط الگوهای شناخته‌شده را می‌بیند و تضمین مطلق نیست.</i>"
+    ),
+    "backup.secret_abort.import": (
+        "⛔ <b>بازیابی لغو شد (الگوی راز داخل زیپ — {total} مورد)</b>\n"
+        "هیچ فایلی نوشته نشد. موارد شناسایی‌شده (فقط فایل و نام الگو):\n{hits}\n\n"
+        "<i>اسکن راز فقط الگوهای شناخته‌شده را می‌بیند و تضمین مطلق نیست.</i>"
+    ),
+    "backup.mode.off": "خاموش",
+    "backup.mode.interval": "هر {hours} ساعت",
+    "backup.mode.daily": "روزانه ساعت {time}",
+    "backup.mode.weekly": "هفتگی ({day}) ساعت {time}",
+    "backup.weekday.0": "دوشنبه",
+    "backup.weekday.1": "سه‌شنبه",
+    "backup.weekday.2": "چهارشنبه",
+    "backup.weekday.3": "پنج‌شنبه",
+    "backup.weekday.4": "جمعه",
+    "backup.weekday.5": "شنبه",
+    "backup.weekday.6": "یک‌شنبه",
+    "backup.send_state.on": "روشن ✅",
+    "backup.send_state.off": "فقط اعلان ⬜️",
+    "backup.schedule.next_none": "—",
+    "backup.schedule.title": (
+        "🗓 <b>زمان‌بندی بکاپ حافظه</b>\n"
+        "وضعیت: {mode}\n"
+        "سطح: {tier} · نگهداری: {keep_n} نسخه\n"
+        "ارسال فایل زیپ: {send_zip}\n"
+        "منطقه زمانی: {tz}\n"
+        "آخرین بکاپ موفق: {last_run}\n"
+        "اجرای بعدی: {next_run}"
+    ),
+    "backup.schedule.btn.every": "هر {hours} ساعت",
+    "backup.schedule.btn.custom": "✏️ ساعت دلخواه",
+    "backup.schedule.btn.daily": "📅 روزانه",
+    "backup.schedule.btn.weekly": "🗓 هفتگی",
+    "backup.schedule.btn.keep": "📦 نگهداری: {n}",
+    "backup.schedule.btn.send": "📎 ارسال فایل: {state}",
+    "backup.schedule.btn.tier": "🏷 سطح: {tier}",
+    "backup.schedule.btn.off": "⏹ خاموش کردن",
+    "backup.schedule.btn.now": "⚡ بکاپ همین الان",
+    "backup.schedule.btn.list": "📂 لیست بکاپ‌ها",
+    "backup.schedule.btn.back": "⬅️ بازگشت",
+    "backup.schedule.pick_daily": "📅 ساعت اجرای روزانه بکاپ را انتخاب کن ({tz}):",
+    "backup.schedule.pick_weekly_day": "🗓 روز هفته برای بکاپ هفتگی را انتخاب کن:",
+    "backup.schedule.pick_weekly_time": "🕒 ساعت بکاپ برای روز {day} را انتخاب کن ({tz}):",
+    "backup.schedule.pick_keep": "📦 چند بکاپ اخیر نگه داشته شود؟ (جدیدترین همیشه حفظ می‌شود)",
+    "backup.schedule.keep_opt": "{n} نسخه",
+    "backup.schedule.custom_prompt": ("✏️ عدد ساعت را بفرست (بین {min_h} تا {max_h}، مثلاً ۱۲):"),
+    "backup.schedule.custom_invalid": "عدد معتبر بین {min_h} تا {max_h} وارد کن.",
+    "backup.schedule.updated": "✅ زمان‌بندی بکاپ به‌روزرسانی شد: {summary}",
+    "backup.schedule.nl_confirm": "🗓 این زمان‌بندی بکاپ تنظیم شود؟\n<b>{summary}</b>",
+    "backup.schedule.nl_btn.confirm": "✅ تأیید",
+    "backup.schedule.nl_btn.cancel": "❌ انصراف",
+    "backup.schedule.nl_cancelled": "تغییر زمان‌بندی بکاپ لغو شد.",
+    "backup.list.empty": "📂 هنوز بکاپی روی سیستم ذخیره نشده است.",
+    "backup.list.title": "📂 <b>بکاپ‌های ذخیره‌شده</b> (صفحه {page})\n{lines}",
+    "backup.list.missing": "این فایل بکاپ دیگر موجود نیست.",
+    "backup.list.btn.send": "📤 ارسال",
+    "backup.list.btn.delete": "🗑 حذف",
+    "backup.list.btn.prev": "◀️ قبلی",
+    "backup.list.btn.next": "بعدی ▶️",
+    "backup.list.del_confirm": "🗑 بکاپ <code>{name}</code> حذف شود؟",
+    "backup.list.del_yes": "✅ بله، حذف کن",
+    "backup.list.del_no": "❌ نه",
+    "backup.list.deleted": "✅ بکاپ <code>{name}</code> حذف شد.",
+    "backup.restore.too_big_download": (
+        "⚠️ حجم فایل ({size}) از سقف دانلود ربات تلگرام ({limit}) بیشتر است "
+        "و نمی‌توان آن را از تلگرام بازیابی کرد."
+    ),
+    "backup.restore.download_failed": "❌ دانلود فایل بکاپ ناموفق بود: <code>{reason}</code>",
+    "backup.restore.verify_failed": (
+        "⛔ <b>بررسی فایل بکاپ ناموفق بود</b>\nهیچ فایلی نوشته نشد:\n{problems}"
+    ),
+    "backup.restore.summary": (
+        "📦 <b>فایل بکاپ تأیید شد</b>\n"
+        "سطح: {tier} · فایل‌ها: {files} · بازنویسی: {overwrite} · حجم: {size}"
+        "{code_note}{sched_note}\n\n"
+        "قبل از نوشتن، از فایل‌های فعلی پشتیبان گرفته می‌شود. "
+        "<i>مانیفست SHA-256 فقط خرابی را تشخیص می‌دهد نه دستکاری عمدی؛ "
+        "فقط فایل‌های مورد اعتماد را بازیابی کن.</i>"
+    ),
+    "backup.restore.code_warning": (
+        "⚠️ این زیپ شامل {count} فایل کد اجرایی است؛ "
+        "بعد از این تأیید، جداگانه درباره آن‌ها سؤال می‌شود."
+    ),
+    "backup.restore.schedules_note": (
+        f"📋 فایل {LRI}SCHEDULES.md{PDI} داخل بکاپ است "
+        "(زمان‌بندی‌ها با کپی فایل برنمی‌گردند و باید دستی ساخته شوند)."
+    ),
+    "backup.restore.btn.confirm": "✅ تأیید بازیابی",
+    "backup.restore.btn.cancel": "❌ انصراف",
+    "backup.restore.cancelled": "بازیابی لغو شد و هیچ فایلی تغییر نکرد.",
+    "backup.restore.code_prompt": (
+        "⚠️ <b>تأیید دوم — فایل‌های کد اجرایی</b>\n"
+        "این بکاپ شامل فایل‌های کد زیر است:\n{files}\n\n"
+        "آیا فایل‌های کد هم نوشته شوند؟"
+    ),
+    "backup.restore.btn.include_code": "✅ بله، کدها هم نوشته شوند",
+    "backup.restore.btn.skip_code": "🛡 فقط فایل‌های غیرکد",
+    "backup.restore.done": (
+        "✅ <b>بازیابی انجام شد</b>\n"
+        "نوشته‌شده: {written} فایل{skipped_note}\n"
+        "بکاپ قبلی (برای بازگشت): <code>{backup_dir}</code>"
+    ),
+    "backup.restore.skipped_code_note": " · ردشده (کد اجرایی): {count} فایل",
+    "backup.restore.rolled_back": (
+        "⚠️ <b>خطا هنگام نوشتن — بازگشت خودکار انجام شد</b>\n"
+        "تغییرات برگردانده شدند تا فایل‌های قبلی سالم بمانند.\n"
+        "دلیل: <code>{reason}</code>\n"
+        "بکاپ قبلی: <code>{backup_dir}</code>"
+    ),
+    "backup.restore.failed": (
+        "⛔ <b>بازیابی انجام نشد</b>\nدلیل: <code>{reason}</code>\n{details}"
+    ),
+    "secret.reason.definite_credential": "الگوی دقیق اعتبارنامه",
+    "secret.reason.assignment_context": "انتساب رمز یا توکن",
+    "secret.reason.assignment_in_document_text": "انتساب رمز یا توکن در متن سند",
+    "secret.reason.credential_context": "همراه با برچسب یا زمینه اعتبارنامه",
+    "secret.reason.credential_context_in_binary": "الگوی اعتبارنامه با زمینه معتبر داخل سند باینری",
+    "secret.reason.valid_jwt_structure": "ساختار معتبر توکن JWT",
+    "secret.reason.binary_shape_no_context": "الگوی مشابه در فایل باینری بدون زمینه اعتبارنامه",
+    "secret.reason.binary_lone_header": "سرآیند تنهای کلید بدون بدنه در فایل باینری",
+    "secret.reason.custom_pattern_match": "انطباق با الگوی سفارشی محافظ راز",
+    "backup.excluded_caption_note": ("⚠️ {total} فایل مشکوک از بکاپ حذف شد (بدون مقدار):\n{hits}"),
+    "backup.excluded_caption_short": ("⚠️ {total} فایل مشکوک از بکاپ حذف شد — جزئیات در پیام بعدی."),
+    "backup.excluded_report": (
+        "⚠️ <b>فایل‌های حذف‌شده از بکاپ ({total} مورد)</b>\n"
+        "بکاپ بدون این فایل‌ها کامل شد (فقط نام فایل، الگو و دلیل):\n{hits}"
+    ),
 }
 
 EN_CATALOG: dict[str, str] = {
@@ -2517,6 +2741,239 @@ EN_CATALOG: dict[str, str] = {
     "find.scope.files": "Files",
     # Schedules panel entry
     "panel.btn.schedules": "🗓 Schedules",
+    # Memory backup & restore
+    "panel.btn.backup": "💾 Memory backup",
+    "settings.backup": "{on} 💾 Memory backup",
+    "settings.backup_locked": "🔒 💾 Memory backup (TG_NO_BACKUP=1)",
+    "backup.tier.vital": "vital",
+    "backup.tier.full": "full",
+    "backup.disabled": "⚠️ Memory backup is currently disabled (settings or env kill-switch).",
+    "backup.already_running": (
+        "⏳ A backup is already in progress.\n"
+        "Started: {started} · Stage: {stage}\n"
+        "Your request was coalesced into it."
+    ),
+    "backup.rate_limited": "⏳ Please wait a moment before requesting another backup.",
+    "backup.failed": "❌ Backup failed: <code>{reason}</code>\n{partial_note}",
+    "backup.failed.no_partial": "No partial file remains on disk.",
+    "backup.failed.partial_present": "⚠️ A partial file may remain on disk; please check.",
+    "backup.stage.starting": "Starting",
+    "backup.stage.scanning": "Scanning files & secrets",
+    "backup.stage.compressing": "Compressing",
+    "backup.stage.uploading": "Uploading to Telegram",
+    "backup.stage.running": "Running",
+    "backup.progress.ack": "⏳ Starting backup…\nTier: {tier}",
+    "backup.progress.scanning": (
+        "🔍 Scanning files and checking secret patterns…\nTier: {tier} · Elapsed: {elapsed}"
+    ),
+    "backup.progress.compressing": (
+        "📦 Compressing {count} file(s)…\nTier: {tier} · Elapsed: {elapsed}"
+    ),
+    "backup.progress.uploading": (
+        "📤 Uploading to Telegram…\n"
+        "Tier: {tier} · {count} file(s) · Size: {size} · Elapsed: {elapsed}"
+    ),
+    "backup.progress.done": (
+        "✅ Backup delivered\nTier: {tier} · {count} file(s) · Size: {size} · Duration: {elapsed}"
+    ),
+    "backup.status.title": (
+        "📊 <b>Memory Backup Status</b>\n"
+        "{state}\n"
+        "Last successful backup: {last_backup}\n"
+        "Schedule: {schedule}\n"
+        "Next run: {next_run}\n"
+        "Listener/API reachability: {reachability}"
+    ),
+    "backup.status.state_idle": "Current state: Idle{disabled_note}",
+    "backup.status.state_running": (
+        "Current state: ⏳ Running — {stage}\n"
+        "Tier: {tier} · Started: {started} · Elapsed: {elapsed}"
+    ),
+    "backup.status.state_running_files": (
+        "Current state: ⏳ Running — {stage} ({count} file(s))\n"
+        "Tier: {tier} · Started: {started} · Elapsed: {elapsed}"
+    ),
+    "backup.status.disabled_note": " (disabled)",
+    "backup.status.last_none": "No successful backup recorded yet",
+    "backup.status.btn.refresh": "🔄 Refresh",
+    "backup.status.reach.poll_ok": "🟢 Active (last successful poll: {ago} ago)",
+    "backup.status.reach.active_no_ts": (
+        "🟡 Listener active (no successful poll timestamp recorded yet)"
+    ),
+    "backup.status.reach.degraded": "🟠 Degraded: <code>{reason}</code>",
+    "backup.status.reach.stale": "🔴 Listener heartbeat is stale or unknown",
+    "backup.tz.fallback_suffix": "fallback",
+    "backup.send_failed": (
+        "❌ Backup was created and saved locally, but Telegram upload failed: <code>{reason}</code>"
+    ),
+    "backup.usage": (
+        "Usage:\n• /backup — instant vital backup\n"
+        "• /backup full — instant full backup\n"
+        "• /backup status — live backup & reachability status\n"
+        "• /backup schedule — configure schedule\n"
+        "• /backup list — list stored backups"
+    ),
+    "backup.caption.manual": (
+        "💾 <b>Manual Memory Backup</b> — {jalali}\n"
+        "Gregorian: {greg}\n"
+        "Tier: {tier} · {count} files · Size: {size}\n"
+        "🛡 Secret scan (known patterns): clean"
+    ),
+    "backup.caption.auto": (
+        "💾 <b>Scheduled Backup</b> — {jalali}\n"
+        "Gregorian: {greg}\n"
+        "Tier: {tier} · {count} files · Size: {size}\n"
+        "🛡 Secret scan (known patterns): clean"
+    ),
+    "backup.caption.late": "⚠️ This backup ran late after sleep (once only, not stacked).",
+    "backup.caption.resend": (
+        "📤 <b>Backup Re-send</b> — {jalali}\nGregorian: {greg}\nTier: {tier} · Size: {size}"
+    ),
+    "backup.auto.notify_only": (
+        "{caption}\n\nSaved locally: <code>{name}</code> (notify-only mode)."
+    ),
+    "backup.oversized": (
+        "⚠️ Backup size ({size}) exceeds the Telegram bot upload limit ({limit}).\n"
+        "The zip was saved locally; try the vital tier or split delivery:"
+    ),
+    "backup.btn.try_vital": "📦 Vital backup",
+    "backup.btn.split_send": "✂️ Split send",
+    "backup.split.part_caption": "📦 Part {idx} of {total} · Size: {size}",
+    "backup.secret_abort.export": (
+        "⛔ <b>Backup aborted (secret pattern detected — {total} hit(s))</b>\n"
+        "No zip was written. Matches (file and pattern name only):\n{hits}\n\n"
+        "<i>Secret scanning checks known patterns only and is not a guarantee.</i>"
+    ),
+    "backup.secret_abort.import": (
+        "⛔ <b>Restore aborted (secret pattern inside zip — {total} hit(s))</b>\n"
+        "No files were written. Matches (file and pattern name only):\n{hits}\n\n"
+        "<i>Secret scanning checks known patterns only and is not a guarantee.</i>"
+    ),
+    "backup.mode.off": "Off",
+    "backup.mode.interval": "Every {hours}h",
+    "backup.mode.daily": "Daily at {time}",
+    "backup.mode.weekly": "Weekly ({day}) at {time}",
+    "backup.weekday.0": "Monday",
+    "backup.weekday.1": "Tuesday",
+    "backup.weekday.2": "Wednesday",
+    "backup.weekday.3": "Thursday",
+    "backup.weekday.4": "Friday",
+    "backup.weekday.5": "Saturday",
+    "backup.weekday.6": "Sunday",
+    "backup.send_state.on": "On ✅",
+    "backup.send_state.off": "Notify only ⬜️",
+    "backup.schedule.next_none": "—",
+    "backup.schedule.title": (
+        "🗓 <b>Memory Backup Schedule</b>\n"
+        "Status: {mode}\n"
+        "Tier: {tier} · Keep: {keep_n}\n"
+        "Send zip attachment: {send_zip}\n"
+        "Timezone: {tz}\n"
+        "Last successful backup: {last_run}\n"
+        "Next run: {next_run}"
+    ),
+    "backup.schedule.btn.every": "Every {hours}h",
+    "backup.schedule.btn.custom": "✏️ Custom hours",
+    "backup.schedule.btn.daily": "📅 Daily",
+    "backup.schedule.btn.weekly": "🗓 Weekly",
+    "backup.schedule.btn.keep": "📦 Keep: {n}",
+    "backup.schedule.btn.send": "📎 Send zip: {state}",
+    "backup.schedule.btn.tier": "🏷 Tier: {tier}",
+    "backup.schedule.btn.off": "⏹ Turn off",
+    "backup.schedule.btn.now": "⚡ Backup now",
+    "backup.schedule.btn.list": "📂 List backups",
+    "backup.schedule.btn.back": "⬅️ Back",
+    "backup.schedule.pick_daily": "📅 Pick daily backup time ({tz}):",
+    "backup.schedule.pick_weekly_day": "🗓 Pick weekday for weekly backup:",
+    "backup.schedule.pick_weekly_time": "🕒 Pick time for {day} ({tz}):",
+    "backup.schedule.pick_keep": "📦 How many recent backups to keep? (newest is never deleted)",
+    "backup.schedule.keep_opt": "Keep {n}",
+    "backup.schedule.custom_prompt": "✏️ Send interval in hours ({min_h}–{max_h}, e.g. 12):",
+    "backup.schedule.custom_invalid": "Please send a valid number between {min_h} and {max_h}.",
+    "backup.schedule.updated": "✅ Backup schedule updated: {summary}",
+    "backup.schedule.nl_confirm": "🗓 Set this backup schedule?\n<b>{summary}</b>",
+    "backup.schedule.nl_btn.confirm": "✅ Confirm",
+    "backup.schedule.nl_btn.cancel": "❌ Cancel",
+    "backup.schedule.nl_cancelled": "Backup schedule change cancelled.",
+    "backup.list.empty": "📂 No stored backups yet.",
+    "backup.list.title": "📂 <b>Stored Backups</b> (page {page})\n{lines}",
+    "backup.list.missing": "That backup file no longer exists.",
+    "backup.list.btn.send": "📤 Send",
+    "backup.list.btn.delete": "🗑 Delete",
+    "backup.list.btn.prev": "◀️ Prev",
+    "backup.list.btn.next": "Next ▶️",
+    "backup.list.del_confirm": "🗑 Delete backup <code>{name}</code>?",
+    "backup.list.del_yes": "✅ Yes, delete",
+    "backup.list.del_no": "❌ No",
+    "backup.list.deleted": "✅ Deleted backup <code>{name}</code>.",
+    "backup.restore.too_big_download": (
+        "⚠️ File size ({size}) exceeds Telegram bot download limit ({limit}) "
+        "and cannot be restored from Telegram."
+    ),
+    "backup.restore.download_failed": "❌ Failed to download backup zip: <code>{reason}</code>",
+    "backup.restore.verify_failed": (
+        "⛔ <b>Backup verification failed</b>\nNo files were written:\n{problems}"
+    ),
+    "backup.restore.summary": (
+        "📦 <b>Backup verified</b>\n"
+        "Tier: {tier} · Files: {files} · Overwrite: {overwrite} · Size: {size}"
+        "{code_note}{sched_note}\n\n"
+        "Existing files will be backed up first. "
+        "<i>SHA-256 manifest detects corruption, not tampering; only restore zips you trust.</i>"
+    ),
+    "backup.restore.code_warning": (
+        "⚠️ Contains {count} executable code file(s); "
+        "you will get a separate second prompt after confirming."
+    ),
+    "backup.restore.schedules_note": (
+        "📋 Includes SCHEDULES.md (live jobs cannot be restored by file copy; recreate manually)."
+    ),
+    "backup.restore.btn.confirm": "✅ Confirm restore",
+    "backup.restore.btn.cancel": "❌ Cancel",
+    "backup.restore.cancelled": "Restore cancelled; no files were modified.",
+    "backup.restore.code_prompt": (
+        "⚠️ <b>Second confirmation — executable code files</b>\n"
+        "This backup contains these code files:\n{files}\n\n"
+        "Include and write these code files too?"
+    ),
+    "backup.restore.btn.include_code": "✅ Yes, include code files",
+    "backup.restore.btn.skip_code": "🛡 Non-code files only",
+    "backup.restore.done": (
+        "✅ <b>Restore complete</b>\n"
+        "Written: {written} file(s){skipped_note}\n"
+        "Pre-import backup: <code>{backup_dir}</code>"
+    ),
+    "backup.restore.skipped_code_note": " · Skipped code: {count} file(s)",
+    "backup.restore.rolled_back": (
+        "⚠️ <b>Write error — automatic rollback complete</b>\n"
+        "Changes were rolled back to keep previous files intact.\n"
+        "Reason: <code>{reason}</code>\n"
+        "Pre-import backup: <code>{backup_dir}</code>"
+    ),
+    "backup.restore.failed": (
+        "⛔ <b>Restore aborted</b>\nReason: <code>{reason}</code>\n{details}"
+    ),
+    "secret.reason.definite_credential": "exact credential shape",
+    "secret.reason.assignment_context": "password/token assignment",
+    "secret.reason.assignment_in_document_text": "password/token assignment in document text",
+    "secret.reason.credential_context": "with credential label/context",
+    "secret.reason.credential_context_in_binary": "credential shape with context inside binary doc",
+    "secret.reason.valid_jwt_structure": "valid JWT structure",
+    "secret.reason.binary_shape_no_context": (
+        "shape-only match in binary file without credential context"
+    ),
+    "secret.reason.binary_lone_header": "lone key header without body in binary file",
+    "secret.reason.custom_pattern_match": "custom secret-guard pattern match",
+    "backup.excluded_caption_note": (
+        "⚠️ {total} ambiguous file(s) excluded from backup (no values):\n{hits}"
+    ),
+    "backup.excluded_caption_short": (
+        "⚠️ {total} ambiguous file(s) excluded — see details in next message."
+    ),
+    "backup.excluded_report": (
+        "⚠️ <b>Files excluded from backup ({total} item(s))</b>\n"
+        "Backup completed without these files (file, pattern, and reason only):\n{hits}"
+    ),
 }
 
 CATALOGS: dict[Locale, dict[str, str]] = {
@@ -2712,6 +3169,14 @@ COMMAND_CATALOG: tuple[CommandMeta, ...] = (
         group="files_history",
         desc_fa="📤 خروجی گفت‌وگو",
         desc_en="📤 Export conversation",
+    ),
+    CommandMeta(
+        name="backup",
+        group="files_history",
+        desc_fa="💾 بکاپ حافظه",
+        desc_en="💾 Memory backup",
+        args_fa="[full|schedule|list]",
+        args_en="[full|schedule|list]",
     ),
     CommandMeta(
         name="saved",

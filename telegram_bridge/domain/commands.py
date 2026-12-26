@@ -11,6 +11,8 @@ from typing import Any
 
 from telegram_bridge.config import BridgeConfig
 from telegram_bridge.domain.approvals import ApprovalService
+from telegram_bridge.domain.backup import BackupService
+from telegram_bridge.domain.commands_backup import BackupCommands
 from telegram_bridge.domain.commands_digest import DigestCommands
 from telegram_bridge.domain.commands_history import HistoryCommands
 from telegram_bridge.domain.commands_modes import ModeCommands
@@ -62,6 +64,7 @@ PRIVATE_ONLY_COMMANDS: frozenset[str] = frozenset(
     {
         "/history",
         "/export",
+        "/backup",
         "/find",
         "/saved",
         "/bookmark",
@@ -124,6 +127,7 @@ class CommandHandler:
         muse_continuity: MuseContinuityService | None = None,
         scheduler: ScheduleService | None = None,
         semantic_index: LocalSemanticIndex | None = None,
+        backup: BackupService | None = None,
     ) -> None:
         self.config = config
         self.store = store
@@ -174,6 +178,15 @@ class CommandHandler:
             transport,
             secret_guard=thinking.streamer.secret_guard,
         )
+        self.backup = backup or BackupService(
+            config,
+            store,
+            transport,
+            self.language,
+            self.send_local,
+            send_media_fn=send_media_fn,
+            secret_guard=thinking.streamer.secret_guard,
+        )
         self.ctx = CommandContext(
             config=config,
             store=store,
@@ -195,6 +208,7 @@ class CommandHandler:
             updater=updater,
             scheduler=self.scheduler,
             semantic_index=self.semantic_index,
+            backup=self.backup,
         )
         self.updater = updater
         self.registry = CommandRegistry()
@@ -205,6 +219,7 @@ class CommandHandler:
         self.digest_cmds = DigestCommands(self.ctx)
         self.mode_cmds = ModeCommands(self.ctx)
         self.update_cmds = UpdateCommands(self.ctx)
+        self.backup_cmds = BackupCommands(self.ctx)
 
         for group in (
             self.status_cmds,
@@ -214,6 +229,7 @@ class CommandHandler:
             self.digest_cmds,
             self.mode_cmds,
             self.update_cmds,
+            self.backup_cmds,
         ):
             group.register(self.registry)
 

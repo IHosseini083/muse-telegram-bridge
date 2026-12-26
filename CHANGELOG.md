@@ -5,6 +5,27 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Owner-only Muse memory backup, schedule, & restore (`telegram_bridge/domain/backup.py`, `domain/commands_backup.py`):**
+  - Zero-token private commands `/backup` (instant vital tier), `/backup full`, `/backup schedule` (interval 6/12/24/48 h or custom N hours, daily, weekly, retention `keep-N`, notify-only toggle, tier toggle, off), and `/backup list` (paginated re-send and confirmed delete), plus natural-language schedule requests (e.g. «هر ۱۲ ساعت بکاپ بفرست») behind an explicit confirm button.
+  - Jalali + Gregorian dated filenames and captions (e.g. `muse-backup-1405-10-05_2026-12-26-1430.zip`), stdlib-only Solar Hijri conversion, strict timezone precedence (`user-set` → `detected` → honest `UTC` fallback), active timezone `(IANA, UTC±HH:MM)` offset labels, and `SCHEDULES.md` manifest with recreation commands.
+  - In-listener scheduler persisted under `settings.backup` (inherits owner timezone or falls back honestly to `UTC` if unset, never a hardcoded regional zone; syncs on `/timezone` changes; kill-switch `TG_NO_BACKUP=1`): interval counts from last successful backup, survives restarts, runs once on wake if overdue (marked late, never stacked), prunes older zips to `keep-N` (never deleting newest), and records secret-scan aborts without looping.
+  - Safe restore flow: sending a backup zip to the bot verifies zip limits (5000 entries, 10 MB/file, 200 MB total, duplicate rejection, zip-symlink rejection, compression-ratio check), exact allowlist + hard denylist, `MANIFEST.sha256` (covering `EXPORT.json`, `README.md`, `SCHEDULES.md`, and all data files), and `SecretGuard` named-pattern scanning (`NAMED_SECRET_PATTERNS`) before showing summary + confirm/cancel. Executable code files (`.py`, `.sh`, `.js`, etc.) require a second explicit confirmation listing them. Pre-import backup goes to `workspace/backup/pre-import-<timestamp>/`; writes are atomic with automatic rollback on failure.
+  - Per-chat flood-safety rate limiting (including 429 cooldown persistence and restore requests), concurrent backup coalescing (without consuming a rate-limit slot), and oversized (> 50 MB) vital-tier / split-zip delivery options.
+- **Live `/backup` progress edits & `/backup status` (`telegram_bridge/domain/backup.py`, `domain/commands_backup.py`, `entrypoints/gateway_media.py`, `presentation/i18n.py`):**
+  - Manual `/backup` / `/backup full` runs now send an immediate silent acknowledgement before scanning starts, edit that same message in place at real stage boundaries (`scanning` → `compressing` with file count → `uploading` with size → `done`, with elapsed time and zero invented percentages), show start time + active stage on coalesced duplicate requests, explicitly report whether any partial file remains on export failure, propagate quiet-hours `disable_notification=True` into `send_media` uploads, and dispatch asynchronously when `sync_bg=False`.
+  - New `/backup status` subcommand (and `bkp:status` refresh callback) reports idle/running stage (+ file count and elapsed), last successful backup timestamp/size/tier, active schedule + next run, and honest listener/Bot API reachability.
+
+### Fixed
+- **Smart context-aware backup secret scan & panel fixes (`telegram_bridge/domain/security.py`, `logging_utils.py`, `domain/backup.py`, `domain/commands_backup.py`, `presentation/i18n.py`):** Precision-tuned `NAMED_SECRET_PATTERNS`, magic-byte content classification (zero path allowlisting), definite secret hits aborting with zero value leakage, ambiguous shape-only binary hits excluding only that file with reported metadata, PDF internal-reference false-positive prevention, and backup panel state/stale-callback fixes.
+
+### Known Limits
+- Live Telegram Bot API backup document upload/download/progress-edit delivery requires live-gate verification before release/deploy.
+- Secret scanning routes through `SecretGuard` (`NAMED_SECRET_PATTERNS`) and checks known patterns only (not a guarantee against unrecognized secrets).
+- `MANIFEST.sha256` detects corruption, not tampering (no cryptographic signature); only restore trusted zips.
+
 ## [2.0.1] - 2026-12-25
 
 ### Removed

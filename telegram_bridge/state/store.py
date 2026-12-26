@@ -1164,6 +1164,32 @@ class StateStore:
 
             stored = self.update_dict(self.paths.settings, _migrate)
         merged.update(stored)
+        if "backup" in stored:
+            from telegram_bridge.config import (
+                DEFAULT_BACKUP_TIMEZONE,
+                normalize_backup_settings,
+            )
+
+            fb_tz = str(
+                merged.get("timezone")
+                or merged.get("detected_timezone")
+                or self.config.timezone
+                or DEFAULT_BACKUP_TIMEZONE
+            )
+            fb_src = (
+                "user_set"
+                if stored.get("timezone")
+                else (
+                    "detected"
+                    if (merged.get("detected_timezone") or self.config.timezone)
+                    else "fallback"
+                )
+            )
+            merged["backup"] = normalize_backup_settings(
+                stored.get("backup"),
+                fallback_tz=fb_tz,
+                fallback_source=fb_src,
+            )
         return merged
 
     def update_settings(self, patch: Mapping[str, Any]) -> dict[str, Any]:
@@ -1175,11 +1201,104 @@ class StateStore:
             merged = self.config.default_settings()
             merged.update(current)
             merged.update(patch)
+            if "backup" in patch:
+                from telegram_bridge.config import (
+                    DEFAULT_BACKUP_TIMEZONE,
+                    normalize_backup_settings,
+                )
+
+                raw_cur_backup = current.get("backup")
+                cur_backup = dict(raw_cur_backup) if isinstance(raw_cur_backup, Mapping) else {}
+                raw_patch_backup = patch.get("backup")
+                patch_backup = (
+                    dict(raw_patch_backup) if isinstance(raw_patch_backup, Mapping) else {}
+                )
+                if "timezone" in patch_backup and "timezone_source" not in patch_backup:
+                    patch_backup["timezone_source"] = "user_set"
+                fb_tz = str(
+                    merged.get("timezone")
+                    or merged.get("detected_timezone")
+                    or self.config.timezone
+                    or DEFAULT_BACKUP_TIMEZONE
+                )
+                fb_src = (
+                    "user_set"
+                    if (patch.get("timezone") or current.get("timezone"))
+                    else (
+                        "detected"
+                        if (merged.get("detected_timezone") or self.config.timezone)
+                        else "fallback"
+                    )
+                )
+                merged["backup"] = normalize_backup_settings(
+                    {**cur_backup, **patch_backup},
+                    fallback_tz=fb_tz,
+                    fallback_source=fb_src,
+                )
+            elif "timezone" in patch and isinstance(merged.get("backup"), Mapping):
+                from telegram_bridge.config import normalize_backup_settings
+
+                new_tz = str(patch["timezone"])
+                merged["backup"] = normalize_backup_settings(
+                    {**merged["backup"], "timezone": new_tz, "timezone_source": "user_set"},
+                    fallback_tz=new_tz,
+                    fallback_source="user_set",
+                )
             if "max_wakes_per_day" in patch:
                 merged["max_wakes_per_day_explicit"] = True
             return merged
 
         return self.update_dict(self.paths.settings, _apply)
+
+    def update_backup_settings(self, patch: Mapping[str, Any]) -> dict[str, Any]:
+        """Atomically merge and normalize a patch under `settings.backup`."""
+        from telegram_bridge.config import (
+            DEFAULT_BACKUP_TIMEZONE,
+            normalize_backup_settings,
+        )
+
+        result_box: list[dict[str, Any]] = [{}]
+
+        def _apply(current: dict[str, Any]) -> dict[str, Any]:
+            merged = self.config.default_settings()
+            merged.update(current)
+            cur_raw = current.get("backup")
+            cur_backup = dict(cur_raw) if isinstance(cur_raw, Mapping) else {}
+            patch_dict = dict(patch)
+            if "timezone" in patch_dict and "timezone_source" not in patch_dict:
+                patch_dict["timezone_source"] = "user_set"
+            fallback_tz = str(
+                patch_dict.get("timezone")
+                or cur_backup.get("timezone")
+                or merged.get("timezone")
+                or merged.get("detected_timezone")
+                or self.config.timezone
+                or DEFAULT_BACKUP_TIMEZONE
+            )
+            fallback_source = str(
+                patch_dict.get("timezone_source")
+                or cur_backup.get("timezone_source")
+                or (
+                    "user_set"
+                    if current.get("timezone")
+                    else (
+                        "detected"
+                        if (merged.get("detected_timezone") or self.config.timezone)
+                        else "fallback"
+                    )
+                )
+            )
+            updated_backup = normalize_backup_settings(
+                {**cur_backup, **patch_dict},
+                fallback_tz=fallback_tz,
+                fallback_source=fallback_source,
+            )
+            merged["backup"] = updated_backup
+            result_box[0] = dict(updated_backup)
+            return merged
+
+        self.update_dict(self.paths.settings, _apply)
+        return result_box[0]
 
     def set_voice_reply_mode(
         self, mode: str | None, *, chat_id: int | str | None = None
