@@ -420,6 +420,49 @@ To recover after fixing the underlying bug:
 
 ---
 
+## Release Process (In-Bot Updater & Manual Deploy)
+
+The in-bot `/update` service ([`telegram_bridge/domain/updater.py`](telegram_bridge/domain/updater.py)) verifies every release before installing: it downloads GitHub's immutable commit tarball (`api.github.com/repos/<owner>/<repo>/tarball/<40-hex-sha>`), matches its SHA-256 against the `SHA256SUMS.txt` release asset (`<64-hex-sha256>  <tag>.tar.gz`), and requires either a verified signature from the pinned signer or a GitHub SLSA Build Provenance Attestation from `.github/workflows/`.
+
+### Publishing a New Release (Automated)
+
+1. Bump the version in `pyproject.toml` and `telegram_bridge/__init__.py`, and add a matching `## [X.Y.Z] - YYYY-MM-DD` section to `CHANGELOG.md`.
+2. Verify all gates locally (`check_no_pii.py`, `ruff`, `mypy --strict`, `pytest`, `test_listener.py`) and merge to `main`.
+3. Create and push an annotated SemVer tag on `main`:
+   ```bash
+   git tag -a vX.Y.Z <commit-sha> -m "vX.Y.Z: short summary"
+   git push origin refs/tags/vX.Y.Z
+   ```
+4. Pushing `v*` triggers [`.github/workflows/release.yml`](.github/workflows/release.yml), which:
+   - resolves the tag to its immutable 40-hex commit SHA and fetches the exact commit tarball (`vX.Y.Z.tar.gz`) that `/update` downloads;
+   - runs [`scripts/release_assets.py`](scripts/release_assets.py) to validate archive safety/contents (no `.git`, caches, or local secrets), generate `SHA256SUMS.txt`, and extract the matching `CHANGELOG.md` notes;
+   - creates a GitHub Build Provenance Attestation via `actions/attest-build-provenance` for `vX.Y.Z.tar.gz`;
+   - publishes the GitHub Release (`vX.Y.Z.tar.gz` + `SHA256SUMS.txt`) using `--verify-tag` (never moves or recreates the tag);
+   - verifies end-to-end with `GitHubReleaseProvider().fetch_release_by_tag(...)` that digest extraction and attestation verification succeed.
+5. Once the workflow passes, `/update` and `/update apply` inside Telegram can verify and install `vX.Y.Z`.
+
+### Backfilling an Existing Tag
+
+To publish or re-attest a GitHub Release for an already-pushed tag without moving or recreating the tag:
+
+```bash
+gh workflow run release.yml -f tag=v2.1.0
+```
+
+### Manual Deploy (Always Supported)
+
+Manual deployment on the Muse VM remains supported at any time:
+
+```bash
+git fetch origin --tags
+git checkout vX.Y.Z
+python3 tests/test_listener.py
+systemctl stop telegram-listener
+bash bin/ensure-listener.sh
+```
+
+---
+
 ## Operations
 
 ```bash
