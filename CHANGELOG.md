@@ -17,14 +17,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Live `/backup` progress edits & `/backup status` (`telegram_bridge/domain/backup.py`, `domain/commands_backup.py`, `entrypoints/gateway_media.py`, `presentation/i18n.py`):**
   - Manual `/backup` / `/backup full` runs now send an immediate silent acknowledgement before scanning starts, edit that same message in place at real stage boundaries (`scanning` → `compressing` with file count → `uploading` with size → `done`, with elapsed time and zero invented percentages), show start time + active stage on coalesced duplicate requests, explicitly report whether any partial file remains on export failure, propagate quiet-hours `disable_notification=True` into `send_media` uploads, and dispatch asynchronously when `sync_bg=False`.
   - New `/backup status` subcommand (and `bkp:status` refresh callback) reports idle/running stage (+ file count and elapsed), last successful backup timestamp/size/tier, active schedule + next run, and honest listener/Bot API reachability.
+- **Transparent plain-language error explanations (`telegram_bridge/presentation/error_explain.py`, `presentation/i18n.py`, `domain/updater.py`, `domain/commands_update.py`, `domain/callbacks.py`, `domain/backup.py`, `domain/commands_backup.py`, `domain/router.py`, `domain/commands_history.py`):**
+  - Added `explain_error(raw, lang, service="", tz_name=None)` and `clean_error_detail(raw)` covering GitHub rate limits (with local `HH:MM` reset time from `X-RateLimit-Reset` without leaking internal tokens), generic rate limits, connection closed mid-flight, timeout, DNS, proxy 407, SSL/TLS, 409 conflict, 404, 401/403, 5xx, disk full, permission denied, 20 MB download / 50 MB upload limits, generic network, and honest unknown classification.
+  - Added `_describe_fetch_error()` in `updater.py` preserving `X-RateLimit-Reset` and `Retry-After` HTTP header metadata for both `check_for_update` and apply fetch paths.
+  - Wired `{explanation}` and cleaned technical detail across `update.check_failed`, `update.aborted`, `update.rolled_back`, `update.auto_rolled_back`, `update.rollback_failed`, `backup.failed`, `backup.send_failed`, `backup.restore.{download_failed,rolled_back,failed}`, `voice.{download_failed,forwarded_unavailable}`, and `topic.{failed_reason,action_failed}` with full `fa`/`en` placeholder parity.
+- **Persian zero-to-hundred tutorial (`docs/FA-TUTORIAL.md`, `README.md`):**
+  - Added a placeholder-only Persian setup, usage, update, troubleshooting (`409`/`407`/GitHub `403`/connection-closed), voice-lock, stop/delete, and security guide linked from `README.md`.
 
 ### Fixed
+- **External fresh-environment updater restart (`telegram_bridge/config.py`, `logging_utils.py`, `domain/updater.py`, `domain/commands_update.py`, `presentation/i18n.py`, `bin/ensure-listener.sh`):**
+  - Replaced `systemctl --user restart` and the no-op plain `ensure-listener.sh` fallback in `LocalUpdateRuntimeOps.restart_listener()` with an atomic `0600` `restart-request.json` marker (`listener_restart_requested`), preventing false success and stale egress-proxy credential inheritance (407 root cause).
+  - Updated `apply_update()` to skip premature health checks on `restart requested` outcomes, record `health_check_passed: false` and `restart_pending: true`, and return `applied_restart_pending` with localized `update.applied_restart_pending` prompting the owner to verify with `/status`.
+  - Added `--restart` (unknown arguments exit `2` with usage), marker consumption with 5 s grace and 60 s `.restart-attempt` throttle, and 25 s verification (new `MainPID != OLD_PID`, unit active, heartbeat `< 45 s`) to `bin/ensure-listener.sh`, clearing marker + stamp only on verified success.
 - **Smart context-aware backup secret scan & panel fixes (`telegram_bridge/domain/security.py`, `logging_utils.py`, `domain/backup.py`, `domain/commands_backup.py`, `presentation/i18n.py`):** Precision-tuned `NAMED_SECRET_PATTERNS`, magic-byte content classification (zero path allowlisting), definite secret hits aborting with zero value leakage, ambiguous shape-only binary hits excluding only that file with reported metadata, PDF internal-reference false-positive prevention, and backup panel state/stale-callback fixes.
 
 ### Known Limits
 - Live Telegram Bot API backup document upload/download/progress-edit delivery requires live-gate verification before release/deploy.
 - Secret scanning routes through `SecretGuard` (`NAMED_SECRET_PATTERNS`) and checks known patterns only (not a guarantee against unrecognized secrets).
 - `MANIFEST.sha256` detects corruption, not tampering (no cryptographic signature); only restore trusted zips.
+- External marker-based restart (`bin/ensure-listener.sh --restart` and marker consumption) was verified locally with repeated PID-change tests; the next real in-bot `/update` after release is the end-to-end proof.
 
 ## [2.1.1] - 2026-12-26
 
