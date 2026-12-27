@@ -35,6 +35,7 @@ from telegram_bridge.domain.semantic_search import SEMANTIC_SCOPES
 from telegram_bridge.errors import classify_api_error
 from telegram_bridge.logging_utils import get_logger, log_event, scrub_secrets
 from telegram_bridge.models import ButtonRows, InboxItem, InlineButton
+from telegram_bridge.presentation.error_explain import clean_error_detail, explain_error
 from telegram_bridge.presentation.error_ui import format_user_error
 from telegram_bridge.presentation.html_render import render_export_html
 from telegram_bridge.presentation.i18n import bidi_ltr, format_digits, t
@@ -1481,9 +1482,14 @@ class HistoryCommands:
         ):
             self.ctx.send_local(chat_id, t("topic.no_permission", lang))
         else:
-            reason_safe = bidi_ltr(html.escape((desc or "unknown error")[:140]))
+            raw_err = desc or "unknown error"
+            explanation = explain_error(raw_err, lang, service="telegram")
+            reason_safe = bidi_ltr(html.escape((clean_error_detail(raw_err) or "unknown error")[:140]))
             msg_key = "topic.failed_reason" if is_create else "topic.action_failed"
-            self.ctx.send_local(chat_id, t(msg_key, lang, reason=reason_safe))
+            self.ctx.send_local(
+                chat_id,
+                t(msg_key, lang, explanation=explanation, reason=reason_safe),
+            )
 
     def _resolve_topic_ref(self, chat_id: int | str, ref: str) -> int | None:
         parsed_tid = _parse_topic_int(ref)

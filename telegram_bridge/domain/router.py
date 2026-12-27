@@ -48,6 +48,7 @@ from telegram_bridge.logging_utils import (
     log_event,
 )
 from telegram_bridge.models import InboxItem, VoiceMeta, WorkerPrefs
+from telegram_bridge.presentation.error_explain import clean_error_detail, explain_error
 from telegram_bridge.presentation.i18n import bidi_ltr, t
 from telegram_bridge.presentation.keyboards import build_keyboard
 from telegram_bridge.state.metrics import MetricsStore
@@ -588,11 +589,13 @@ class UpdateRouter:
         *,
         forwarded: bool,
     ) -> None:
-        reason = bidi_ltr(str(err)[:80])
+        raw_err = str(err or "error")
+        explanation = explain_error(raw_err, lang, service="telegram")
+        reason = bidi_ltr(html.escape((clean_error_detail(raw_err) or "error")[:80]))
         err_key = "voice.forwarded_unavailable" if forwarded else "voice.download_failed"
         self.commands.send_local(
             chat_id,
-            t(err_key, lang, reason=reason),
+            t(err_key, lang, explanation=explanation, reason=reason),
             reply_to=message_id,
         )
 

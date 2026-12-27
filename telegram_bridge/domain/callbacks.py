@@ -60,6 +60,7 @@ from telegram_bridge.domain.voice import (
 from telegram_bridge.errors import ValidationError, classify_api_error
 from telegram_bridge.logging_utils import get_logger, log_event
 from telegram_bridge.models import ButtonRows, CallbackContext, DocumentMeta, InboxItem
+from telegram_bridge.presentation.error_explain import clean_error_detail, explain_error
 from telegram_bridge.presentation.error_ui import format_user_error
 from telegram_bridge.presentation.i18n import (
     LANGUAGE_MODES,
@@ -803,9 +804,15 @@ class CallbackHandler:
             return []
         updater = self.commands.updater
         if updater is None:
+            raw_err = "updater unavailable"
             self.commands.send_local(
                 chat_id,
-                t("update.check_failed", lang, error=bidi_ltr("updater unavailable")),
+                t(
+                    "update.check_failed",
+                    lang,
+                    explanation=explain_error(raw_err, lang, service="github"),
+                    error=bidi_ltr(html.escape(clean_error_detail(raw_err))),
+                ),
             )
             return []
         if tail.startswith("apply:"):
@@ -815,9 +822,20 @@ class CallbackHandler:
                 return []
             res = updater.check_for_update(source="manual")
             if not res.ok:
+                raw_err = res.error or "error"
+                _, owner_tz, _ = resolve_owner_timezone(
+                    self.store.get_settings(), self.config.timezone
+                )
                 self.commands.send_local(
                     chat_id,
-                    t("update.check_failed", lang, error=bidi_ltr(html.escape(res.error or "err"))),
+                    t(
+                        "update.check_failed",
+                        lang,
+                        explanation=explain_error(
+                            raw_err, lang, service="github", tz_name=owner_tz or None
+                        ),
+                        error=bidi_ltr(html.escape(clean_error_detail(raw_err) or "error")),
+                    ),
                 )
                 return []
             if not res.update_available:
@@ -882,7 +900,13 @@ class CallbackHandler:
                     expected_sha=expected_sha,
                     expected_digest=expected_digest,
                 )
-                self.commands.send_local(chat_id, format_update_outcome(outcome, lang, auto=False))
+                _, owner_tz, _ = resolve_owner_timezone(
+                    self.store.get_settings(), self.config.timezone
+                )
+                self.commands.send_local(
+                    chat_id,
+                    format_update_outcome(outcome, lang, auto=False, tz_name=owner_tz or None),
+                )
 
             if self.config.sync_bg:
                 _run_apply()

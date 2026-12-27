@@ -9,8 +9,10 @@ from typing import Any
 from telegram_bridge.domain.commands_registry import CommandContext, CommandRegistry
 from telegram_bridge.domain.updater import UpdateApplyResult, UpdateCheckResult
 from telegram_bridge.models import InboxItem
+from telegram_bridge.presentation.error_explain import clean_error_detail, explain_error
 from telegram_bridge.presentation.i18n import bidi_ltr, t
 from telegram_bridge.presentation.keyboards import build_update_buttons
+from telegram_bridge.tz import resolve_owner_timezone
 
 
 def format_update_outcome(
@@ -18,11 +20,15 @@ def format_update_outcome(
     lang: str,
     *,
     auto: bool = False,
+    tz_name: str | None = None,
 ) -> str:
     """Format an UpdateApplyResult into localized HTML without leaking secrets."""
     from_ver = bidi_ltr(html.escape(res.from_version))
     to_ver = bidi_ltr(html.escape(res.to_version))
-    err = bidi_ltr(html.escape(res.error or "unknown error"))
+    raw_err = res.error or "unknown error"
+    explanation = explain_error(raw_err, lang, service="github", tz_name=tz_name)
+    cleaned_err = clean_error_detail(raw_err) or "unknown error"
+    err = bidi_ltr(html.escape(cleaned_err))
     v_mode = bidi_ltr(html.escape(res.verification_mode or "unknown"))
     v_detail = bidi_ltr(html.escape((res.verification_detail or "")[:160]))
     if res.ok:
@@ -52,19 +58,33 @@ def format_update_outcome(
             verify_detail=v_detail,
         )
     if res.stage == "aborted_pre_swap":
-        return t("update.aborted", lang, from_ver=from_ver, error=err)
+        return t("update.aborted", lang, from_ver=from_ver, error=err, explanation=explanation)
     if res.stage == "rolled_back":
         key = "update.auto_rolled_back" if auto else "update.rolled_back"
-        return t(key, lang, from_ver=from_ver, to_ver=to_ver, error=err)
+        return t(
+            key,
+            lang,
+            from_ver=from_ver,
+            to_ver=to_ver,
+            error=err,
+            explanation=explanation,
+        )
     if res.stage == "rollback_failed":
-        return t("update.rollback_failed", lang, from_ver=from_ver, to_ver=to_ver, error=err)
+        return t(
+            "update.rollback_failed",
+            lang,
+            from_ver=from_ver,
+            to_ver=to_ver,
+            error=err,
+            explanation=explanation,
+        )
     if res.stage == "downgrade_refused":
         return t("update.downgrade_refused", lang, current=from_ver, target=to_ver)
     if res.stage == "unsigned_refused":
         if auto:
             return t("update.auto_unsigned_refused", lang, tag=to_ver, reason=err)
         return t("update.unsigned_refused", lang, reason=err)
-    return t("update.aborted", lang, from_ver=from_ver, error=err)
+    return t("update.aborted", lang, from_ver=from_ver, error=err, explanation=explanation)
 
 
 def format_update_available_text(
@@ -134,16 +154,33 @@ class UpdateCommands:
     ) -> list[InboxItem]:
         updater = self.ctx.updater
         if updater is None:
+            raw_err = "updater unavailable"
             self.ctx.send_local(
                 chat_id,
-                t("update.check_failed", lang, error=bidi_ltr("updater unavailable")),
+                t(
+                    "update.check_failed",
+                    lang,
+                    explanation=explain_error(raw_err, lang, service="github"),
+                    error=bidi_ltr(html.escape(clean_error_detail(raw_err))),
+                ),
             )
             return []
         res: UpdateCheckResult = updater.check_for_update(source="manual")
         if not res.ok:
+            raw_err = res.error or "error"
+            _, owner_tz, _ = resolve_owner_timezone(
+                self.ctx.store.get_settings(), self.ctx.config.timezone
+            )
             self.ctx.send_local(
                 chat_id,
-                t("update.check_failed", lang, error=bidi_ltr(html.escape(res.error or "error"))),
+                t(
+                    "update.check_failed",
+                    lang,
+                    explanation=explain_error(
+                        raw_err, lang, service="github", tz_name=owner_tz or None
+                    ),
+                    error=bidi_ltr(html.escape(clean_error_detail(raw_err) or "error")),
+                ),
             )
             return []
         if res.change_kind == "downgrade":

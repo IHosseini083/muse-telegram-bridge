@@ -89,6 +89,22 @@ _COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _CHECKSUM_LINE_RE = re.compile(r"^([0-9a-fA-F]{64})\s+\*?(\S+)\s*$")
 
+
+def _describe_fetch_error(exc: Exception) -> str:
+    """Format a scrubbed fetch error preserving rate-limit HTTP header metadata."""
+    meta: list[str] = []
+    if isinstance(exc, urllib.error.HTTPError) and exc.headers is not None:
+        raw_reset = str(exc.headers.get("X-RateLimit-Reset") or "").strip()
+        if raw_reset.isdigit() and int(raw_reset) > 0:
+            meta.append(f"rate_limit_reset={int(raw_reset)}")
+        raw_retry = str(exc.headers.get("Retry-After") or "").strip()
+        if raw_retry.isdigit() and int(raw_retry) > 0:
+            meta.append(f"retry_after={int(raw_retry)}")
+    suffix = f" ({', '.join(meta)})" if meta else ""
+    max_base = max(40, 240 - len(suffix))
+    base = scrub_secrets(str(exc))[:max_base]
+    return f"{base}{suffix}"
+
 VersionChangeKind = Literal["none", "patch", "minor", "major", "downgrade", "invalid"]
 VerifyMode = Literal["pytest", "compile_import", "sandbox_import", "failed"]
 
@@ -1462,7 +1478,7 @@ class UpdateService:
             )
             release = self.provider.fetch_latest_release(clean_repo)
         except Exception as exc:
-            err = scrub_secrets(str(exc))[:240]
+            err = _describe_fetch_error(exc)
             self._update_state(
                 lambda cur: {
                     **cur,
@@ -1678,7 +1694,7 @@ class UpdateService:
             )
             release = self.provider.fetch_release_by_tag(clean_repo, tag)
         except Exception as exc:
-            err = scrub_secrets(str(exc))[:240]
+            err = _describe_fetch_error(exc)
             return UpdateApplyResult(
                 ok=False, stage="fetch_failed", from_version=cur_ver, to_version=tag, error=err
             )
