@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.1.2] - 2026-12-27
+
 ### Added
 - **Owner-only Muse memory backup, schedule, & restore (`telegram_bridge/domain/backup.py`, `domain/commands_backup.py`):**
   - Zero-token private commands `/backup` (instant vital tier), `/backup full`, `/backup schedule` (interval 6/12/24/48 h or custom N hours, daily, weekly, retention `keep-N`, notify-only toggle, tier toggle, off), and `/backup list` (paginated re-send and confirmed delete), plus natural-language schedule requests (e.g. «هر ۱۲ ساعت بکاپ بفرست») behind an explicit confirm button.
