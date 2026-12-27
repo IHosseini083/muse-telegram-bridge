@@ -26,6 +26,15 @@ def format_update_outcome(
     v_mode = bidi_ltr(html.escape(res.verification_mode or "unknown"))
     v_detail = bidi_ltr(html.escape((res.verification_detail or "")[:160]))
     if res.ok:
+        if res.stage == "applied_restart_pending":
+            return t(
+                "update.applied_restart_pending",
+                lang,
+                from_ver=from_ver,
+                to_ver=to_ver,
+                verify_mode=v_mode,
+                verify_detail=v_detail,
+            )
         if auto:
             return t(
                 "update.auto_applied",

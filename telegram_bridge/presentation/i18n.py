@@ -690,6 +690,14 @@ FA_CATALOG: dict[str, str] = {
         "راستی‌آزمایی: {verify_mode} ({verify_detail})\n"
         "نسخه پشتیبان تا اولین تعامل موفق بعد از بررسی سلامت نگه داشته می‌شود."
     ),
+    "update.applied_restart_pending": (
+        "✅ <b>فایل‌های نسخه جدید نصب شدند (در انتظار راه‌اندازی مجدد)</b>\n"
+        "از {from_ver} به {to_ver}\n"
+        "راستی‌آزمایی: {verify_mode} ({verify_detail})\n"
+        f"سرویس شنونده تا چند لحظه دیگر با محیط تازه راه‌اندازی مجدد می‌شود؛ "
+        f"برای اطمینان از نسخه فعال، چند ثانیه دیگر {LRI}/status{PDI} را بزن.\n"
+        "نسخه پشتیبان تا تأیید سلامت نگه داشته می‌شود."
+    ),
     "update.aborted": (
         "⚠️ <b>به‌روزرسانی پیش از تغییر کد متوقف شد</b>\n"
         "نسخه فعلی ({from_ver}) دست‌نخورده ماند.\n"
@@ -2134,6 +2142,14 @@ EN_CATALOG: dict[str, str] = {
         "From {from_ver} to {to_ver}\n"
         "Verification: {verify_mode} ({verify_detail})\n"
         "Backup is retained until one post-update owner interaction confirms stability."
+    ),
+    "update.applied_restart_pending": (
+        "✅ <b>New version files installed (restart pending)</b>\n"
+        "From {from_ver} to {to_ver}\n"
+        "Verification: {verify_mode} ({verify_detail})\n"
+        "The listener will restart with a fresh environment in a few moments; "
+        "run /status shortly to verify the running version.\n"
+        "Backup is retained until health is confirmed."
     ),
     "update.aborted": (
         "⚠️ <b>Update aborted before swap</b>\n"

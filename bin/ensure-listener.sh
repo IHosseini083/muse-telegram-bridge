@@ -1,11 +1,35 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+FORCE_RESTART=0
+if [ "$#" -gt 1 ]; then
+  echo "usage: ensure-listener.sh [--restart]" >&2
+  exit 2
+elif [ "$#" -eq 1 ]; then
+  case "$1" in
+    --restart)
+      FORCE_RESTART=1
+      ;;
+    *)
+      echo "usage: ensure-listener.sh [--restart]" >&2
+      exit 2
+      ;;
+  esac
+fi
+
 UNIT="telegram-listener"
 STATE="${TG_STATE:-$HOME/hooks/state/telegram}"
 HB="$STATE/listener.heartbeat"
+MARKER="$STATE/restart-request.json"
+ATTEMPT_STAMP="$STATE/.restart-attempt"
 BIN="${TG_LISTENER_BIN:-$HOME/workspace/custom-connectors/custom.telegram-bot/bin/listener.py}"
 PYTHON_BIN="${TG_PYTHON:-/usr/bin/python3}"
+GRACE_S="${TG_RESTART_GRACE_S:-5}"
+THROTTLE_S="${TG_RESTART_THROTTLE_S:-60}"
+VERIFY_S="${TG_RESTART_VERIFY_S:-25}"
+[[ "$GRACE_S" =~ ^[0-9]+$ ]] || GRACE_S=5
+[[ "$THROTTLE_S" =~ ^[0-9]+$ ]] || THROTTLE_S=60
+[[ "$VERIFY_S" =~ ^[0-9]+$ ]] || VERIFY_S=25
 
 mkdir -p "$STATE"
 chmod 700 "$STATE" 2>/dev/null || true
@@ -25,8 +49,57 @@ if ! systemctl status >/dev/null 2>&1 && systemctl --user status >/dev/null 2>&1
   SYSTEMD_RUN=(systemd-run --user)
 fi
 
-if "${SYSTEMCTL[@]}" is-active --quiet "$UNIT"; then
-  now=$(date +%s)
+read_marker_ts() {
+  local raw=""
+  if command -v jq >/dev/null 2>&1; then
+    raw=$(jq -r '.requested_at // empty' "$MARKER" 2>/dev/null || true)
+  elif command -v "$PYTHON_BIN" >/dev/null 2>&1; then
+    raw=$("$PYTHON_BIN" -c 'import json,sys; d=json.load(open(sys.argv[1])); print(int(float(d.get("requested_at",0))))' "$MARKER" 2>/dev/null || true)
+  fi
+  raw="${raw%%.*}"
+  if [[ "$raw" =~ ^[0-9]+$ ]] && [ "$raw" -gt 0 ]; then
+    echo "$raw"
+    return
+  fi
+  stat -c %Y "$MARKER" 2>/dev/null || echo 0
+}
+
+write_stamp() {
+  local ts="$1"
+  local tmp="$ATTEMPT_STAMP.tmp.$$"
+  umask 077
+  printf '%s\n' "$ts" >"$tmp"
+  chmod 600 "$tmp" 2>/dev/null || true
+  mv -f "$tmp" "$ATTEMPT_STAMP"
+}
+
+DO_RESTART="$FORCE_RESTART"
+now=$(date +%s)
+
+if [ "$DO_RESTART" -eq 0 ] && [ -f "$MARKER" ] && [ ! -L "$MARKER" ]; then
+  last_attempt=$(cat "$ATTEMPT_STAMP" 2>/dev/null || echo 0)
+  [[ "$last_attempt" =~ ^[0-9]+$ ]] || last_attempt=0
+  if [ "$last_attempt" -gt 0 ] && [ $((now - last_attempt)) -lt "$THROTTLE_S" ]; then
+    # Recent restart attempt already ran inside throttle window; avoid loop.
+    DO_RESTART=0
+  else
+    req_ts=$(read_marker_ts)
+    [[ "$req_ts" =~ ^[0-9]+$ ]] || req_ts=0
+    if [ "$req_ts" -gt 0 ] && [ $((now - req_ts)) -ge "$GRACE_S" ]; then
+      DO_RESTART=1
+    elif [ "$req_ts" -eq 0 ]; then
+      DO_RESTART=1
+    fi
+  fi
+fi
+
+OLD_PID=0
+if [ "$DO_RESTART" -eq 1 ]; then
+  old_raw=$("${SYSTEMCTL[@]}" show -p MainPID --value "$UNIT" 2>/dev/null || echo 0)
+  [[ "$old_raw" =~ ^[0-9]+$ ]] && OLD_PID="$old_raw"
+  write_stamp "$now"
+  "${SYSTEMCTL[@]}" stop "$UNIT" || true
+elif "${SYSTEMCTL[@]}" is-active --quiet "$UNIT"; then
   hb=$(cat "$HB" 2>/dev/null || echo 0)
   [[ "$hb" =~ ^[0-9]+$ ]] || hb=0
   # Aligned watchdog budget (see telegram_bridge/config.py:BridgeTiming):
@@ -68,4 +141,31 @@ done
   -p StartLimitIntervalSec=0 -p KillMode=control-group -p TimeoutStopSec=10 \
   -p MemoryMax=200M -p WorkingDirectory="$HOME" \
   "${envargs[@]}" "$PYTHON_BIN" -u "$BIN"
-echo started
+
+if [ "$DO_RESTART" -eq 0 ]; then
+  echo started
+  exit 0
+fi
+
+# Verify forced/marker restart: NEW MainPID != OLD_PID, unit active, heartbeat < 45s.
+deadline=$(( $(date +%s) + VERIFY_S ))
+while true; do
+  cur_now=$(date +%s)
+  if "${SYSTEMCTL[@]}" is-active --quiet "$UNIT"; then
+    new_pid=$("${SYSTEMCTL[@]}" show -p MainPID --value "$UNIT" 2>/dev/null || echo 0)
+    [[ "$new_pid" =~ ^[0-9]+$ ]] || new_pid=0
+    hb=$(cat "$HB" 2>/dev/null || echo 0)
+    [[ "$hb" =~ ^[0-9]+$ ]] || hb=0
+    if [ "$new_pid" -gt 0 ] && [ "$new_pid" -ne "$OLD_PID" ] && [ "$hb" -gt 0 ] && [ $((cur_now - hb)) -lt 45 ]; then
+      rm -f "$MARKER" "$ATTEMPT_STAMP"
+      echo "restart verified pid=$new_pid"
+      exit 0
+    fi
+  fi
+  if [ "$cur_now" -ge "$deadline" ]; then
+    write_stamp "$cur_now"
+    echo "restart NOT verified" >&2
+    exit 1
+  fi
+  sleep 1
+done
