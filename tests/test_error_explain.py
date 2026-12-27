@@ -10,7 +10,6 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 import pytest
-
 from telegram_bridge.domain.commands_update import format_update_outcome
 from telegram_bridge.domain.updater import UpdateApplyResult, _describe_fetch_error
 from telegram_bridge.presentation.error_explain import clean_error_detail, explain_error
@@ -53,7 +52,8 @@ def test_github_rate_limit_reset_time_named_without_leaking_token() -> None:
     cleaned = clean_error_detail(raw)
     assert "rate_limit_reset=" not in cleaned
     assert "retry_after=" not in cleaned
-    assert "HTTP Error 403: rate limit exceeded" in cleaned
+    assert "()" not in cleaned
+    assert cleaned == "HTTP Error 403: rate limit exceeded"
 
     fa = explain_error(raw, "fa", service="github", tz_name="Europe/Istanbul")
     en = explain_error(raw, "en", service="github", tz_name="Europe/Istanbul")
@@ -97,8 +97,7 @@ def test_connection_closed_exact_acceptance_wording() -> None:
     fa = explain_error(raw, "fa", service="github")
     en = explain_error(raw, "en", service="github")
     assert (
-        fa
-        == "علت: سرور یا پروکسی وسط راه اتصال را بدون جواب بست. "
+        fa == "علت: سرور یا پروکسی وسط راه اتصال را بدون جواب بست. "
         "معمولاً موقتی است… چند دقیقه صبر کن و فقط یک بار دوباره امتحان کن."
     )
     assert "closed the connection mid-flight" in en

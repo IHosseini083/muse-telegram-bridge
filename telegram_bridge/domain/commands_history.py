@@ -1484,7 +1484,9 @@ class HistoryCommands:
         else:
             raw_err = desc or "unknown error"
             explanation = explain_error(raw_err, lang, service="telegram")
-            reason_safe = bidi_ltr(html.escape((clean_error_detail(raw_err) or "unknown error")[:140]))
+            reason_safe = bidi_ltr(
+                html.escape((clean_error_detail(raw_err) or "unknown error")[:140])
+            )
             msg_key = "topic.failed_reason" if is_create else "topic.action_failed"
             self.ctx.send_local(
                 chat_id,

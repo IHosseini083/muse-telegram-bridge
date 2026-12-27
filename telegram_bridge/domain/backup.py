@@ -2588,7 +2588,9 @@ class BackupService:
                             "backup.send_failed",
                             lang,
                             explanation=explain_error(raw_err, lang, service="telegram"),
-                            reason=bidi_ltr(html.escape(clean_error_detail(err_cls) or "upload_error")),
+                            reason=bidi_ltr(
+                                html.escape(clean_error_detail(err_cls) or "upload_error")
+                            ),
                         ),
                     )
                     _clear_split_markup()

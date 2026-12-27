@@ -12,7 +12,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-
 from telegram_bridge.config import DEFAULT_UPDATE_REPO, PINNED_UPDATE_SIGNER, BridgeConfig
 from telegram_bridge.domain.commands_update import format_update_outcome
 from telegram_bridge.domain.updater import (

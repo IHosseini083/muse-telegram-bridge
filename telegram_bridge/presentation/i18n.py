@@ -3146,7 +3146,9 @@ EN_CATALOG: dict[str, str] = {
         "and cannot be restored from Telegram."
     ),
     "backup.restore.download_failed": (
-        "❌ <b>Failed to download backup zip</b>\n{explanation}\nTechnical detail: <code>{reason}</code>"
+        "❌ <b>Failed to download backup zip</b>\n"
+        "{explanation}\n"
+        "Technical detail: <code>{reason}</code>"
     ),
     "backup.restore.verify_failed": (
         "⛔ <b>Backup verification failed</b>\nNo files were written:\n{problems}"
@@ -3189,7 +3191,9 @@ EN_CATALOG: dict[str, str] = {
         "Technical detail: <code>{reason}</code>"
     ),
     "backup.restore.failed": (
-        "⛔ <b>Restore aborted</b>\n{explanation}\n{details}\nTechnical detail: <code>{reason}</code>"
+        "⛔ <b>Restore aborted</b>\n"
+        "{explanation}\n{details}\n"
+        "Technical detail: <code>{reason}</code>"
     ),
     "secret.reason.definite_credential": "exact credential shape",
     "secret.reason.assignment_context": "password/token assignment",

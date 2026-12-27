@@ -21,6 +21,7 @@ def clean_error_detail(raw: str) -> str:
     """Strip internal metadata tokens and scrub secrets from displayed error details."""
     scrubbed = scrub_secrets(str(raw or ""))
     stripped = _META_TOKEN_RE.sub("", scrubbed)
+    stripped = re.sub(r"\(\s*[;,·|]*\s*\)", "", stripped)
     stripped = re.sub(r"[;,·|]\s*$", "", stripped.strip())
     stripped = re.sub(r"^\s*[;,·|]\s*", "", stripped)
     stripped = re.sub(r"\s{2,}", " ", stripped)
@@ -75,9 +76,15 @@ def explain_error(
         return t("err.explain.proxy_407", ui_lang)
 
     # 2. Telegram 409 getUpdates conflict
-    if re.search(r"\b409\b", low) or low.strip() == "conflict" or (
-        "conflict" in low
-        and any(tok in low for tok in ("getupdates", "terminated by other", "poller", "webhook"))
+    if (
+        re.search(r"\b409\b", low)
+        or low.strip() == "conflict"
+        or (
+            "conflict" in low
+            and any(
+                tok in low for tok in ("getupdates", "terminated by other", "poller", "webhook")
+            )
+        )
     ):
         return t("err.explain.conflict_409", ui_lang)
 
@@ -93,9 +100,13 @@ def explain_error(
         or _parse_int_match(_RETRY_AFTER_RE, text) is not None
     )
     is_github_rate_limit = is_rate_limit and (svc == "github" or "github" in low)
-    if not is_github_rate_limit and svc == "github" and re.search(r"\b403\b", low):
-        if "rate limit" in low or reset_epoch is not None:
-            is_github_rate_limit = True
+    if (
+        not is_github_rate_limit
+        and svc == "github"
+        and re.search(r"\b403\b", low)
+        and ("rate limit" in low or reset_epoch is not None)
+    ):
+        is_github_rate_limit = True
     if is_github_rate_limit:
         if reset_epoch is not None:
             hhmm = _format_reset_hhmm(reset_epoch, tz_name)

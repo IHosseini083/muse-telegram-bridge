@@ -105,6 +105,7 @@ def _describe_fetch_error(exc: Exception) -> str:
     base = scrub_secrets(str(exc))[:max_base]
     return f"{base}{suffix}"
 
+
 VersionChangeKind = Literal["none", "patch", "minor", "major", "downgrade", "invalid"]
 VerifyMode = Literal["pytest", "compile_import", "sandbox_import", "failed"]
 
