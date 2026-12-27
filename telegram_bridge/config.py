@@ -591,6 +591,10 @@ class BridgePaths:
         return self.state_dir / "update_backups"
 
     @property
+    def restart_request(self) -> Path:
+        return self.state_dir / "restart-request.json"
+
+    @property
     def onboarding(self) -> Path:
         return self.state_dir / "onboarding.json"
 

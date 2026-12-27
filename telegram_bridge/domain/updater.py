@@ -89,6 +89,23 @@ _COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _CHECKSUM_LINE_RE = re.compile(r"^([0-9a-fA-F]{64})\s+\*?(\S+)\s*$")
 
+
+def _describe_fetch_error(exc: Exception) -> str:
+    """Format a scrubbed fetch error preserving rate-limit HTTP header metadata."""
+    meta: list[str] = []
+    if isinstance(exc, urllib.error.HTTPError) and exc.headers is not None:
+        raw_reset = str(exc.headers.get("X-RateLimit-Reset") or "").strip()
+        if raw_reset.isdigit() and int(raw_reset) > 0:
+            meta.append(f"rate_limit_reset={int(raw_reset)}")
+        raw_retry = str(exc.headers.get("Retry-After") or "").strip()
+        if raw_retry.isdigit() and int(raw_retry) > 0:
+            meta.append(f"retry_after={int(raw_retry)}")
+    suffix = f" ({', '.join(meta)})" if meta else ""
+    max_base = max(40, 240 - len(suffix))
+    base = scrub_secrets(str(exc))[:max_base]
+    return f"{base}{suffix}"
+
+
 VersionChangeKind = Literal["none", "patch", "minor", "major", "downgrade", "invalid"]
 VerifyMode = Literal["pytest", "compile_import", "sandbox_import", "failed"]
 
@@ -1032,32 +1049,57 @@ class LocalUpdateRuntimeOps:
                 _safe_rmtree_within(sandbox_tmp, sandbox_tmp.parent)
 
     def restart_listener(self, install_dir: Path) -> tuple[bool, str]:
-        systemctl_bin = shutil.which("systemctl")
-        if systemctl_bin:
-            proc = subprocess.run(  # noqa: S603
-                [systemctl_bin, "--user", "restart", "telegram-listener"],
-                capture_output=True,
-                text=True,
-                timeout=30,
-                check=False,
+        """Request a fresh-environment restart via atomic 0600 restart-request marker.
+
+        Restarting from inside the updater inherits stale systemd egress-proxy
+        credentials. An external ensure-listener caller consumes this marker
+        with a fresh environment and verifies the new MainPID.
+        """
+        marker_path = self.store.paths.restart_request
+        pyproj_ver, init_ver, _ = _read_staged_versions(install_dir)
+        target_version = pyproj_ver or init_ver or ""
+        payload = {
+            "requested_at": self._clock(),
+            "install_dir": str(install_dir),
+            "target_version": target_version,
+            "reason": "update",
+        }
+        data = (json.dumps(payload, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
+        tmp_path = marker_path.parent / (
+            f".{marker_path.name}.tmp.{os.getpid()}.{threading.get_ident()}"
+        )
+        try:
+            marker_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            fd = os.open(
+                str(tmp_path),
+                os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+                0o600,
             )
-            if proc.returncode == 0:
-                return True, "systemctl restart ok"
-        script = install_dir / "bin" / "ensure-listener.sh"
-        bash_bin = shutil.which("bash")
-        if script.is_file() and not script.is_symlink() and bash_bin:
-            proc = subprocess.run(  # noqa: S603
-                [bash_bin, str(script)],
-                capture_output=True,
-                text=True,
-                timeout=30,
-                check=False,
-            )
-            if proc.returncode == 0:
-                return True, "ensure-listener.sh ok"
-            detail = scrub_secrets((proc.stdout + "\n" + proc.stderr).strip())[-200:]
-            return False, detail or f"ensure-listener exit {proc.returncode}"
-        return False, "no restart mechanism available"
+            try:
+                os.write(fd, data)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            if os.name == "posix":
+                with contextlib.suppress(OSError):
+                    os.chmod(tmp_path, 0o600)
+            os.replace(tmp_path, marker_path)
+            if os.name == "posix":
+                with contextlib.suppress(OSError):
+                    os.chmod(marker_path, 0o600)
+        except OSError as exc:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink(missing_ok=True)
+            detail = scrub_secrets(f"restart marker write failed: {exc}")[:200]
+            return False, detail
+        log_event(
+            _LOGGER,
+            logging.INFO,
+            "listener_restart_requested",
+            target_version=target_version,
+            reason="update",
+        )
+        return True, "restart requested (external ensure, fresh environment)"
 
     def run_health_check(self, timeout_s: float) -> HealthCheckResult:
         deadline = self._clock() + max(1.0, float(timeout_s))
@@ -1437,7 +1479,7 @@ class UpdateService:
             )
             release = self.provider.fetch_latest_release(clean_repo)
         except Exception as exc:
-            err = scrub_secrets(str(exc))[:240]
+            err = _describe_fetch_error(exc)
             self._update_state(
                 lambda cur: {
                     **cur,
@@ -1653,7 +1695,7 @@ class UpdateService:
             )
             release = self.provider.fetch_release_by_tag(clean_repo, tag)
         except Exception as exc:
-            err = scrub_secrets(str(exc))[:240]
+            err = _describe_fetch_error(exc)
             return UpdateApplyResult(
                 ok=False, stage="fetch_failed", from_version=cur_ver, to_version=tag, error=err
             )
@@ -1836,7 +1878,7 @@ class UpdateService:
                     now_ts=now_ts,
                 )
 
-            # Step 5: Restart listener.
+            # Step 5: Restart listener (external fresh-environment marker or inline ops).
             restart_ok, restart_detail = self.runtime_ops.restart_listener(install_dir)
             if not restart_ok:
                 return self._rollback_from_backup(
@@ -1846,6 +1888,58 @@ class UpdateService:
                     to_version=release.version,
                     reason=f"listener restart failed: {restart_detail}",
                     now_ts=now_ts,
+                )
+
+            restart_pending = restart_detail.startswith("restart requested")
+            if restart_pending:
+                # External ensure consumes the marker after a short grace period;
+                # probing now would only inspect the old running process.
+                self._update_state(
+                    lambda cur: {
+                        **cur,
+                        "last_update": {
+                            "ts": now_ts,
+                            "from_version": cur_ver,
+                            "to_version": release.version,
+                            "tag": release.tag,
+                            "commit_sha": release.commit_sha.strip().lower(),
+                            "sha256_digest": downloaded.computed_sha256.strip().lower(),
+                            "signer": downloaded.verified_signer,
+                            "auto": auto,
+                            "verification_mode": ver_res.mode,
+                            "verification_detail": scrub_secrets(ver_res.detail)[:200],
+                            "backup_path": str(backup_dir),
+                            "health_check_passed": False,
+                            "restart_pending": True,
+                            "owner_interaction_confirmed": False,
+                        },
+                        "retained_backup_path": str(backup_dir),
+                        "backup_owner_confirmed": False,
+                    }
+                )
+                if self.metrics is not None:
+                    self.metrics.inc("updates_applied")
+                log_event(
+                    _LOGGER,
+                    logging.INFO,
+                    "update_applied",
+                    from_version=cur_ver,
+                    to_version=release.version,
+                    verification_mode=ver_res.mode,
+                    auto=auto,
+                    restart_pending=True,
+                )
+                return UpdateApplyResult(
+                    ok=True,
+                    stage="applied_restart_pending",
+                    from_version=cur_ver,
+                    to_version=release.version,
+                    verification_mode=ver_res.mode,
+                    verification_detail=ver_res.detail,
+                    backup_path=str(backup_dir),
+                    commit_sha=release.commit_sha.strip().lower(),
+                    sha256_digest=downloaded.computed_sha256.strip().lower(),
+                    signer=downloaded.verified_signer,
                 )
 
             # Step 6: Bounded health check.

@@ -37,6 +37,7 @@ from telegram_bridge.domain.commands_registry import (
 )
 from telegram_bridge.logging_utils import get_logger, log_event
 from telegram_bridge.models import ButtonRows, InboxItem
+from telegram_bridge.presentation.error_explain import clean_error_detail, explain_error
 from telegram_bridge.presentation.i18n import bidi_ltr, format_digits, t
 from telegram_bridge.presentation.keyboards import build_keyboard
 from telegram_bridge.state.store import StateStore
@@ -791,13 +792,15 @@ class BackupCommands:
             )
             return
         if res.rolled_back:
+            raw_err = res.error or "error"
             self._edit_or_send(
                 chat_id,
                 msg_id,
                 t(
                     "backup.restore.rolled_back",
                     lang,
-                    reason=bidi_ltr(html.escape(res.error[:120])),
+                    explanation=explain_error(raw_err, lang),
+                    reason=bidi_ltr(html.escape((clean_error_detail(raw_err) or "error")[:120])),
                     backup_dir=bidi_ltr(html.escape(str(res.pre_import_dir or "—"))),
                 ),
                 [],
@@ -806,13 +809,15 @@ class BackupCommands:
         details = "\n".join(
             f"• <code>{bidi_ltr(html.escape(p[:100]))}</code>" for p in res.problems[:8]
         )
+        raw_err = res.error or "error"
         self._edit_or_send(
             chat_id,
             msg_id,
             t(
                 "backup.restore.failed",
                 lang,
-                reason=bidi_ltr(html.escape(res.error[:120])),
+                explanation=explain_error(raw_err, lang),
+                reason=bidi_ltr(html.escape((clean_error_detail(raw_err) or "error")[:120])),
                 details=details,
             ),
             [],

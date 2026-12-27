@@ -301,6 +301,88 @@ FA_CATALOG: dict[str, str] = {
     "err.unknown.what": "خطای غیرمنتظره‌ای هنگام انجام عملیات رخ داد.",
     "err.unknown.next": f"با {LRI}/diag{PDI} جزئیات را ببین یا دوباره تلاش کن.",
     "err.btn.retry": "🔄 تلاش دوباره",
+    "err.explain.github_rate_limit": (
+        "علت: سقف درخواست گیت‌هاب برای آی‌پی خروجی مشترک ما پر شده است "
+        "(بدون لاگین فقط ۶۰ درخواست در ساعت). این خطا از ربات یا نسخه‌ی تو نیست. "
+        "حدود یک ساعت صبر کن و تا آن موقع پشت سر هم تلاش نکن."
+    ),
+    "err.explain.github_rate_limit_reset": (
+        "علت: سقف درخواست گیت‌هاب برای آی‌پی خروجی مشترک ما پر شده است "
+        "(بدون لاگین فقط ۶۰ درخواست در ساعت). این خطا از ربات یا نسخه‌ی تو نیست. "
+        "سقف حدود ساعت {reset_time} ریست می‌شود؛ تا آن موقع پشت سر هم تلاش نکن."
+    ),
+    "err.explain.rate_limit": (
+        "علت: تعداد درخواست‌ها در زمان کوتاه زیاد بوده و سرویس موقتاً محدودیت گذاشته است. "
+        "چند دقیقه صبر کن و پشت سر هم تلاش نکن."
+    ),
+    "err.explain.conn_closed": (
+        "علت: سرور یا پروکسی وسط راه اتصال را بدون جواب بست. "
+        "معمولاً موقتی است… چند دقیقه صبر کن و فقط یک بار دوباره امتحان کن."
+    ),
+    "err.explain.timeout": (
+        "علت: پاسخ از سرور در زمان مجاز نرسید (کندی شبکه یا شلوغی موقتی سرور). "
+        "چند لحظه صبر کن و یک بار دیگر امتحان کن."
+    ),
+    "err.explain.dns": (
+        f"علت: نام دامنه سرور پیدا نشد ({LRI}DNS{PDI}). "
+        f"این مشکل معمولاً از شبکه موقت ماشین {LRI}Muse{PDI} است؛ "
+        f"چند دقیقه دیگر امتحان کن یا با {LRI}/doctor{PDI} بررسی کن."
+    ),
+    "err.explain.proxy_407": (
+        f"علت: اعتبارنامه پروکسی خروجی ({LRI}HTTP 407{PDI}) منقضی یا قدیمی شده است. "
+        f"معمولاً پس از راه‌اندازی مجدد شنونده با محیط تازه برطرف می‌شود؛ "
+        f"اگر تکرار شد به {LRI}Muse{PDI} بگو سرویس شنونده را با محیط تازه ری‌استارت کند."
+    ),
+    "err.explain.ssl": (
+        f"علت: برقراری اتصال امن ({LRI}SSL/TLS{PDI}) یا تأیید گواهی سرور ناموفق بود. "
+        f"ممکن است اختلال موقت شبکه/پروکسی یا تنظیم گواهی باشد؛ "
+        f"چند دقیقه بعد امتحان کن و اگر تکرار شد با {LRI}/doctor{PDI} بررسی کن."
+    ),
+    "err.explain.conflict_409": (
+        f"علت: تداخل هم‌زمانی ({LRI}409 Conflict{PDI}) — "
+        f"احتمالاً یک شنونده دوم هم هم‌زمان پیام‌ها را می‌خواند یا وب‌هوک فعال است. "
+        f"مطمئن شو فقط یک سرویس {LRI}listener{PDI} در حال اجراست."
+    ),
+    "err.explain.not_found_404": (
+        f"علت: فایل، نسخه یا آدرس موردنظر پیدا نشد ({LRI}404{PDI}). "
+        "ممکن است حذف شده باشد یا آدرس/تگ هنوز منتشر نشده باشد؛ "
+        "مورد را دوباره بررسی کن."
+    ),
+    "err.explain.auth_401_403": (
+        f"علت: سرور اجازه دسترسی نداد ({LRI}401/403{PDI}) — "
+        "توکن یا مجوز معتبر نیست یا دسترسی محدود شده است. "
+        f"اتصال توکن را فقط از فرم امن {LRI}Muse{PDI} بررسی کن "
+        "(اگر برای گیت‌هاب است ممکن است سقف درخواست پر شده باشد)."
+    ),
+    "err.explain.server_5xx": (
+        f"علت: سرور مقابل دچار خطای داخلی موقت شد ({LRI}5xx{PDI}). "
+        "این خطا از سمت تو یا تنظیمات ربات نیست؛ چند دقیقه صبر کن و دوباره امتحان کن."
+    ),
+    "err.explain.disk_full": (
+        "علت: فضای دیسک ماشین پر شده است و فایل جدید قابل ذخیره نبود. "
+        f"فایل‌های اضافی یا بکاپ‌های قدیمی را پاک کن و با {LRI}/doctor{PDI} وضعیت را ببین."
+    ),
+    "err.explain.permission_denied": (
+        "علت: دسترسی خواندن یا نوشتن روی فایل یا پوشه مجاز نیست. "
+        f"اگر تکرار شد، این پیام را برای {LRI}Muse{PDI} بفرست تا مجوز پوشه را بررسی کند."
+    ),
+    "err.explain.file_too_large_download": (
+        f"علت: حجم فایل از سقف دانلود ربات تلگرام ({LRI}20 MB{PDI}) بیشتر است. "
+        "فایل کوچک‌تر بفرست یا آن را به چند بخش تقسیم کن."
+    ),
+    "err.explain.file_too_large_upload": (
+        f"علت: حجم فایل از سقف آپلود ربات تلگرام ({LRI}50 MB{PDI}) بیشتر است. "
+        "نسخه کم‌حجم‌تر (مثلاً ضروری) بساز یا فایل را بخش‌بندی کن."
+    ),
+    "err.explain.network": (
+        "علت: خطای ارتباط شبکه رخ داد و اتصال به سرور کامل نشد. "
+        "معمولاً موقتی است؛ چند دقیقه صبر کن و یک بار دیگر امتحان کن."
+    ),
+    "err.explain.unknown": (
+        "علت: دلیل دقیق این خطا مشخص نیست (خطای ناشناخته). "
+        f"اگر دوباره تکرار شد، همین پیام را برای {LRI}Muse{PDI} بفرست یا دستور "
+        f"{LRI}/doctor{PDI} را اجرا کن."
+    ),
     # Heartbeat & adaptive sleep
     "hb.title": (
         "💓 <b>وضعیت ضربان و بیداری</b>\n"
@@ -611,8 +693,18 @@ FA_CATALOG: dict[str, str] = {
     "voice.ready.yes": "آماده ✅",
     "voice.ready.no": "ناموفق ⚠️ ({reason})",
     "voice.usage": f"قالب: <code>{LRI}/voice status|on|off|reply off|auto|always{PDI}</code>",
-    "voice.download_failed": "⚠️ دانلود فایل صوتی انجام نشد ({reason}).",
-    "voice.forwarded_unavailable": ("⚠️ دریافت این پیام صوتی فورواردشده ممکن نبود ({reason})."),
+    "voice.download_failed": (
+        "⚠️ <b>دانلود فایل صوتی انجام نشد</b>\n"
+        "{explanation}\n"
+        "فایل صوتی به صف پردازش اضافه نشد.\n"
+        "جزئیات فنی: <code>{reason}</code>"
+    ),
+    "voice.forwarded_unavailable": (
+        "⚠️ <b>دریافت این پیام صوتی فورواردشده ممکن نبود</b>\n"
+        "{explanation}\n"
+        "فایل صوتی به صف پردازش اضافه نشد.\n"
+        "جزئیات فنی: <code>{reason}</code>"
+    ),
     # Answer actions, suggestions, timer, file fallback, reactions, inline
     "action.regen": "🔄 دوباره",
     "action.short": "✂️ کوتاه‌تر",
@@ -673,7 +765,12 @@ FA_CATALOG: dict[str, str] = {
         "مراحل امن: دانلود از کامیت ثابت ← بررسی امضا و هش ← بررسی ایستا در محیط محدود ← "
         "پشتیبان‌گیری ← جایگزینی ← راه‌اندازی مجدد ← بررسی سلامت (با بازگشت خودکار در صورت خطا)."
     ),
-    "update.check_failed": "⚠️ بررسی به‌روزرسانی ناموفق بود: {error}",
+    "update.check_failed": (
+        "⚠️ <b>بررسی به‌روزرسانی ناموفق بود</b>\n"
+        "{explanation}\n"
+        "نسخه فعلی دست‌نخورده ماند.\n"
+        "جزئیات فنی: <code>{error}</code>"
+    ),
     "update.confirm_expired": (
         "⚠️ این دکمه تأیید منقضی یا نامعتبر است. لطفاً دوباره دستور {cmd} را اجرا کن."
     ),
@@ -690,20 +787,31 @@ FA_CATALOG: dict[str, str] = {
         "راستی‌آزمایی: {verify_mode} ({verify_detail})\n"
         "نسخه پشتیبان تا اولین تعامل موفق بعد از بررسی سلامت نگه داشته می‌شود."
     ),
+    "update.applied_restart_pending": (
+        "✅ <b>فایل‌های نسخه جدید نصب شدند (در انتظار راه‌اندازی مجدد)</b>\n"
+        "از {from_ver} به {to_ver}\n"
+        "راستی‌آزمایی: {verify_mode} ({verify_detail})\n"
+        f"سرویس شنونده تا چند لحظه دیگر با محیط تازه راه‌اندازی مجدد می‌شود؛ "
+        f"برای اطمینان از نسخه فعال، چند ثانیه دیگر {LRI}/status{PDI} را بزن.\n"
+        "نسخه پشتیبان تا تأیید سلامت نگه داشته می‌شود."
+    ),
     "update.aborted": (
         "⚠️ <b>به‌روزرسانی پیش از تغییر کد متوقف شد</b>\n"
+        "{explanation}\n"
         "نسخه فعلی ({from_ver}) دست‌نخورده ماند.\n"
-        "دلیل: {error}"
+        "جزئیات فنی: <code>{error}</code>"
     ),
     "update.rolled_back": (
         "↩️ <b>به‌روزرسانی ناموفق بود و خودکار به نسخه قبل بازگشت داده شد</b>\n"
+        "{explanation}\n"
         "نسخه فعال: {from_ver} (هدف: {to_ver})\n"
-        "دلیل: {error}"
+        "جزئیات فنی: <code>{error}</code>"
     ),
     "update.rollback_failed": (
         "🔴 <b>خطای بحرانی در بازگشت خودکار</b>\n"
+        "{explanation}\n"
         "نسخه قبلی: {from_ver} · هدف: {to_ver}\n"
-        "جزئیات: {error}"
+        "جزئیات فنی: <code>{error}</code>"
     ),
     "update.auto_notify": (
         "⬆️ <b>به‌روزرسانی جدید پیدا شد</b>\n"
@@ -718,8 +826,9 @@ FA_CATALOG: dict[str, str] = {
     ),
     "update.auto_rolled_back": (
         "↩️ <b>به‌روزرسانی خودکار شکست خورد و بازگشت داده شد</b>\n"
+        "{explanation}\n"
         "نسخه فعال: {from_ver} (هدف: {to_ver})\n"
-        "دلیل: {error}"
+        "جزئیات فنی: <code>{error}</code>"
     ),
     "update.cancelled": "❌ به‌روزرسانی لغو شد.",
     "update.dismissed": "👌 باشه، فعلاً بررسی شد.",
@@ -933,7 +1042,9 @@ FA_CATALOG: dict[str, str] = {
     "cmd.new.grants_revoked_n": "🔐 {count} مجوز نشست قبلی لغو شد.",
     "cmd.new.grants_reset": "🔐 مجوزهای نشست قبلی پاک شدند.",
     "topic.no_permission": "🗂 ربات اجازه ساخت موضوع در این چت را ندارد.",
-    "topic.failed_reason": "🗂 ساخت موضوع انجام نشد: {reason}",
+    "topic.failed_reason": (
+        "🗂 <b>ساخت موضوع انجام نشد</b>\n{explanation}\nجزئیات فنی: <code>{reason}</code>"
+    ),
     "inline.placeholder": "⏳ {mode} — در حال انجام…",
     "export.caption_detail": "📤 <b>خروجی گفت‌وگو</b> · {count} پیام ({date_range})",
     "export.date_empty": "بدون پیام",
@@ -1055,7 +1166,9 @@ FA_CATALOG: dict[str, str] = {
     "topic.reopened": "🔓 موضوع {label} دوباره باز شد.",
     "topic.already_closed": "🔒 موضوع {label} از قبل بسته بود.",
     "topic.already_open": "🔓 موضوع {label} از قبل باز بود.",
-    "topic.action_failed": "🗂 انجام تغییر روی موضوع ممکن نشد: {reason}",
+    "topic.action_failed": (
+        "🗂 <b>انجام تغییر روی موضوع ممکن نشد</b>\n{explanation}\nجزئیات فنی: <code>{reason}</code>"
+    ),
     "topic.need_thread": (
         "🗂 این دستور را داخل یک موضوع بزن یا شناسه یا نام موضوع را بنویس "
         f"(مثلاً <code>{LRI}/topic close 42{PDI}</code>)."
@@ -1311,7 +1424,10 @@ FA_CATALOG: dict[str, str] = {
         "درخواست جدید با همان اجرا یکی شد."
     ),
     "backup.rate_limited": "⏳ لطفاً چند لحظه صبر کن و دوباره درخواست بکاپ بده.",
-    "backup.failed": "❌ ساخت بکاپ ناموفق بود: <code>{reason}</code>\n{partial_note}",
+    "backup.failed": (
+        "❌ <b>ساخت بکاپ ناموفق بود</b>\n{explanation}\n{partial_note}\n"
+        "جزئیات فنی: <code>{reason}</code>"
+    ),
     "backup.failed.no_partial": "فایل ناقصی روی دیسک باقی نمانده است.",
     "backup.failed.partial_present": "⚠️ فایل ناقص روی دیسک باقی مانده است؛ لطفاً بررسی کن.",
     "backup.stage.starting": "آماده‌سازی",
@@ -1358,7 +1474,9 @@ FA_CATALOG: dict[str, str] = {
     "backup.status.reach.stale": "🔴 ضربان سرویس کهنه یا نامشخص است",
     "backup.tz.fallback_suffix": "پیش‌فرض",
     "backup.send_failed": (
-        "❌ فایل بکاپ ساخته و ذخیره شد، اما ارسال آن به تلگرام ناموفق بود: <code>{reason}</code>"
+        "❌ <b>فایل بکاپ ساخته و ذخیره شد، اما ارسال آن به تلگرام ناموفق بود</b>\n"
+        "{explanation}\n"
+        "جزئیات فنی: <code>{reason}</code>"
     ),
     "backup.usage": (
         f"استفاده:\n• {LRI}/backup{PDI} — بکاپ ضروری فوری\n"
@@ -1462,7 +1580,9 @@ FA_CATALOG: dict[str, str] = {
         "⚠️ حجم فایل ({size}) از سقف دانلود ربات تلگرام ({limit}) بیشتر است "
         "و نمی‌توان آن را از تلگرام بازیابی کرد."
     ),
-    "backup.restore.download_failed": "❌ دانلود فایل بکاپ ناموفق بود: <code>{reason}</code>",
+    "backup.restore.download_failed": (
+        "❌ <b>دانلود فایل بکاپ ناموفق بود</b>\n{explanation}\nجزئیات فنی: <code>{reason}</code>"
+    ),
     "backup.restore.verify_failed": (
         "⛔ <b>بررسی فایل بکاپ ناموفق بود</b>\nهیچ فایلی نوشته نشد:\n{problems}"
     ),
@@ -1500,12 +1620,13 @@ FA_CATALOG: dict[str, str] = {
     "backup.restore.skipped_code_note": " · ردشده (کد اجرایی): {count} فایل",
     "backup.restore.rolled_back": (
         "⚠️ <b>خطا هنگام نوشتن — بازگشت خودکار انجام شد</b>\n"
+        "{explanation}\n"
         "تغییرات برگردانده شدند تا فایل‌های قبلی سالم بمانند.\n"
-        "دلیل: <code>{reason}</code>\n"
-        "بکاپ قبلی: <code>{backup_dir}</code>"
+        "بکاپ قبلی: <code>{backup_dir}</code>\n"
+        "جزئیات فنی: <code>{reason}</code>"
     ),
     "backup.restore.failed": (
-        "⛔ <b>بازیابی انجام نشد</b>\nدلیل: <code>{reason}</code>\n{details}"
+        "⛔ <b>بازیابی انجام نشد</b>\n{explanation}\n{details}\nجزئیات فنی: <code>{reason}</code>"
     ),
     "secret.reason.definite_credential": "الگوی دقیق اعتبارنامه",
     "secret.reason.assignment_context": "انتساب رمز یا توکن",
@@ -1742,6 +1863,84 @@ EN_CATALOG: dict[str, str] = {
     "err.unknown.what": "An unexpected error occurred.",
     "err.unknown.next": "Check /diag for details or retry.",
     "err.btn.retry": "🔄 Retry",
+    "err.explain.github_rate_limit": (
+        "Cause: GitHub's rate limit for our shared egress IP has been reached "
+        "(60 requests/hour unauthenticated). This is not caused by the bot or your version. "
+        "Wait about an hour and do not retry repeatedly."
+    ),
+    "err.explain.github_rate_limit_reset": (
+        "Cause: GitHub's rate limit for our shared egress IP has been reached "
+        "(60 requests/hour unauthenticated). This is not caused by the bot or your version. "
+        "It resets around {reset_time}; do not retry repeatedly until then."
+    ),
+    "err.explain.rate_limit": (
+        "Cause: Too many requests were sent in a short time and the service temporarily "
+        "rate-limited access. Wait a few minutes and avoid retrying repeatedly."
+    ),
+    "err.explain.conn_closed": (
+        "Cause: The server or proxy closed the connection mid-flight without a response. "
+        "This is usually temporary — wait a few minutes and try once more."
+    ),
+    "err.explain.timeout": (
+        "Cause: The server did not respond within the allowed time "
+        "(temporary slowness or congestion). Wait a moment and try once more."
+    ),
+    "err.explain.dns": (
+        "Cause: The server hostname could not be resolved (DNS). "
+        "This is usually a temporary Muse VM network issue — try again in a few minutes "
+        "or run /doctor."
+    ),
+    "err.explain.proxy_407": (
+        "Cause: The egress proxy credential (HTTP 407) is stale or expired. "
+        "Restarting the listener with a fresh environment usually fixes this — "
+        "if it repeats, ask Muse to restart the listener cleanly."
+    ),
+    "err.explain.ssl": (
+        "Cause: Establishing a secure SSL/TLS connection or verifying the certificate failed. "
+        "This may be a temporary network/proxy or certificate issue — try again shortly "
+        "or run /doctor if it repeats."
+    ),
+    "err.explain.conflict_409": (
+        "Cause: Update consumer conflict (409 Conflict) — another listener instance may be "
+        "running or a webhook may be active. Verify only one listener process is running."
+    ),
+    "err.explain.not_found_404": (
+        "Cause: The requested file, release, or endpoint was not found (404). "
+        "It may have been removed or not published yet — double-check and try again later."
+    ),
+    "err.explain.auth_401_403": (
+        "Cause: The server refused access (401/403) — credentials or permissions were rejected. "
+        "Verify the bot token only through Muse's secure form "
+        "(for GitHub, this can also mean the rate limit was hit)."
+    ),
+    "err.explain.server_5xx": (
+        "Cause: The remote server returned a temporary internal error (5xx). "
+        "This is not your fault or the bot's settings — wait a few minutes and try again."
+    ),
+    "err.explain.disk_full": (
+        "Cause: Disk space on the machine is full, so the file could not be saved. "
+        "Free up space or delete old backups and check /doctor."
+    ),
+    "err.explain.permission_denied": (
+        "Cause: Read/write permission was denied on the target file or directory. "
+        "If this repeats, send this message to Muse so folder permissions can be checked."
+    ),
+    "err.explain.file_too_large_download": (
+        "Cause: The file exceeds Telegram's 20 MB bot download limit. "
+        "Send a smaller file or split it into parts."
+    ),
+    "err.explain.file_too_large_upload": (
+        "Cause: The file exceeds Telegram's 50 MB bot upload limit. "
+        "Create a smaller archive (e.g. vital tier) or split it into parts."
+    ),
+    "err.explain.network": (
+        "Cause: A network error interrupted the connection to the server. "
+        "This is usually temporary — wait a few minutes and try once more."
+    ),
+    "err.explain.unknown": (
+        "Cause: The exact cause of this error is unknown. "
+        "If it repeats, send this message to Muse or run /doctor."
+    ),
     # Heartbeat & adaptive sleep
     "hb.title": (
         "💓 <b>Heartbeat &amp; Wake Status</b>\n"
@@ -2057,8 +2256,18 @@ EN_CATALOG: dict[str, str] = {
     "voice.ready.yes": "ready ✅",
     "voice.ready.no": "unavailable ⚠️ ({reason})",
     "voice.usage": "Usage: <code>/voice status|on|off|reply off|auto|always</code>",
-    "voice.download_failed": "⚠️ Could not download the voice file ({reason}).",
-    "voice.forwarded_unavailable": ("⚠️ Could not fetch this forwarded voice message ({reason})."),
+    "voice.download_failed": (
+        "⚠️ <b>Could not download the voice file</b>\n"
+        "{explanation}\n"
+        "The voice message was not queued.\n"
+        "Technical detail: <code>{reason}</code>"
+    ),
+    "voice.forwarded_unavailable": (
+        "⚠️ <b>Could not fetch this forwarded voice message</b>\n"
+        "{explanation}\n"
+        "The voice message was not queued.\n"
+        "Technical detail: <code>{reason}</code>"
+    ),
     # Answer actions, suggestions, timer, file fallback, reactions, inline
     "action.regen": "🔄 Again",
     "action.short": "✂️ Shorter",
@@ -2118,7 +2327,12 @@ EN_CATALOG: dict[str, str] = {
         "sandboxed static check → backup → swap → restart → health check "
         "(auto-rollback on any failure)."
     ),
-    "update.check_failed": "⚠️ Update check failed: {error}",
+    "update.check_failed": (
+        "⚠️ <b>Update check failed</b>\n"
+        "{explanation}\n"
+        "Your current version was left untouched.\n"
+        "Technical detail: <code>{error}</code>"
+    ),
     "update.confirm_expired": (
         "⚠️ This confirmation button is expired or invalid. Please run {cmd} again."
     ),
@@ -2135,20 +2349,31 @@ EN_CATALOG: dict[str, str] = {
         "Verification: {verify_mode} ({verify_detail})\n"
         "Backup is retained until one post-update owner interaction confirms stability."
     ),
+    "update.applied_restart_pending": (
+        "✅ <b>New version files installed (restart pending)</b>\n"
+        "From {from_ver} to {to_ver}\n"
+        "Verification: {verify_mode} ({verify_detail})\n"
+        "The listener will restart with a fresh environment in a few moments; "
+        "run /status shortly to verify the running version.\n"
+        "Backup is retained until health is confirmed."
+    ),
     "update.aborted": (
         "⚠️ <b>Update aborted before swap</b>\n"
+        "{explanation}\n"
         "Running version ({from_ver}) was left untouched.\n"
-        "Reason: {error}"
+        "Technical detail: <code>{error}</code>"
     ),
     "update.rolled_back": (
         "↩️ <b>Update failed and rolled back automatically</b>\n"
+        "{explanation}\n"
         "Active version: {from_ver} (attempted: {to_ver})\n"
-        "Reason: {error}"
+        "Technical detail: <code>{error}</code>"
     ),
     "update.rollback_failed": (
         "🔴 <b>Critical rollback failure</b>\n"
+        "{explanation}\n"
         "Previous version: {from_ver} · Attempted: {to_ver}\n"
-        "Details: {error}"
+        "Technical detail: <code>{error}</code>"
     ),
     "update.auto_notify": (
         "⬆️ <b>New release found</b>\n"
@@ -2161,8 +2386,9 @@ EN_CATALOG: dict[str, str] = {
     ),
     "update.auto_rolled_back": (
         "↩️ <b>Auto-update failed and rolled back</b>\n"
+        "{explanation}\n"
         "Active version: {from_ver} (attempted: {to_ver})\n"
-        "Reason: {error}"
+        "Technical detail: <code>{error}</code>"
     ),
     "update.cancelled": "❌ Update cancelled.",
     "update.dismissed": "👌 Dismissed for now.",
@@ -2377,7 +2603,9 @@ EN_CATALOG: dict[str, str] = {
     "cmd.new.grants_revoked_n": "🔐 Revoked {count} previous session grant(s).",
     "cmd.new.grants_reset": "🔐 Previous session grants cleared.",
     "topic.no_permission": "🗂 The bot doesn't have permission to create topics in this chat.",
-    "topic.failed_reason": "🗂 Topic creation failed: {reason}",
+    "topic.failed_reason": (
+        "🗂 <b>Topic creation failed</b>\n{explanation}\nTechnical detail: <code>{reason}</code>"
+    ),
     "inline.placeholder": "⏳ {mode} — working on it…",
     "export.caption_detail": "📤 <b>Conversation Export</b> · {count} messages ({date_range})",
     "export.date_empty": "no messages",
@@ -2501,7 +2729,9 @@ EN_CATALOG: dict[str, str] = {
     "topic.reopened": "🔓 Topic {label} reopened.",
     "topic.already_closed": "🔒 Topic {label} was already closed.",
     "topic.already_open": "🔓 Topic {label} was already open.",
-    "topic.action_failed": "🗂 Could not update topic: {reason}",
+    "topic.action_failed": (
+        "🗂 <b>Could not update topic</b>\n{explanation}\nTechnical detail: <code>{reason}</code>"
+    ),
     "topic.need_thread": (
         "🗂 Run this inside a topic or pass a topic ID or name (e.g. <code>/topic close 42</code>)."
     ),
@@ -2754,7 +2984,10 @@ EN_CATALOG: dict[str, str] = {
         "Your request was coalesced into it."
     ),
     "backup.rate_limited": "⏳ Please wait a moment before requesting another backup.",
-    "backup.failed": "❌ Backup failed: <code>{reason}</code>\n{partial_note}",
+    "backup.failed": (
+        "❌ <b>Backup failed</b>\n{explanation}\n{partial_note}\n"
+        "Technical detail: <code>{reason}</code>"
+    ),
     "backup.failed.no_partial": "No partial file remains on disk.",
     "backup.failed.partial_present": "⚠️ A partial file may remain on disk; please check.",
     "backup.stage.starting": "Starting",
@@ -2804,7 +3037,9 @@ EN_CATALOG: dict[str, str] = {
     "backup.status.reach.stale": "🔴 Listener heartbeat is stale or unknown",
     "backup.tz.fallback_suffix": "fallback",
     "backup.send_failed": (
-        "❌ Backup was created and saved locally, but Telegram upload failed: <code>{reason}</code>"
+        "❌ <b>Backup was created and saved locally, but Telegram upload failed</b>\n"
+        "{explanation}\n"
+        "Technical detail: <code>{reason}</code>"
     ),
     "backup.usage": (
         "Usage:\n• /backup — instant vital backup\n"
@@ -2910,7 +3145,11 @@ EN_CATALOG: dict[str, str] = {
         "⚠️ File size ({size}) exceeds Telegram bot download limit ({limit}) "
         "and cannot be restored from Telegram."
     ),
-    "backup.restore.download_failed": "❌ Failed to download backup zip: <code>{reason}</code>",
+    "backup.restore.download_failed": (
+        "❌ <b>Failed to download backup zip</b>\n"
+        "{explanation}\n"
+        "Technical detail: <code>{reason}</code>"
+    ),
     "backup.restore.verify_failed": (
         "⛔ <b>Backup verification failed</b>\nNo files were written:\n{problems}"
     ),
@@ -2946,12 +3185,15 @@ EN_CATALOG: dict[str, str] = {
     "backup.restore.skipped_code_note": " · Skipped code: {count} file(s)",
     "backup.restore.rolled_back": (
         "⚠️ <b>Write error — automatic rollback complete</b>\n"
+        "{explanation}\n"
         "Changes were rolled back to keep previous files intact.\n"
-        "Reason: <code>{reason}</code>\n"
-        "Pre-import backup: <code>{backup_dir}</code>"
+        "Pre-import backup: <code>{backup_dir}</code>\n"
+        "Technical detail: <code>{reason}</code>"
     ),
     "backup.restore.failed": (
-        "⛔ <b>Restore aborted</b>\nReason: <code>{reason}</code>\n{details}"
+        "⛔ <b>Restore aborted</b>\n"
+        "{explanation}\n{details}\n"
+        "Technical detail: <code>{reason}</code>"
     ),
     "secret.reason.definite_credential": "exact credential shape",
     "secret.reason.assignment_context": "password/token assignment",

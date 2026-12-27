@@ -1,8 +1,8 @@
 """Baseline integrity regression tests against known-good tag v2.0.1 (b339207).
 
-Verifies that ensure-listener, daemon lifecycle, proxy/transport handling, error
-classification, and updater restart mechanics remain strictly identical to v2.0.1
-outside the explicit 3-line backup registration/tick hooks in ListenerDaemon.
+Verifies that daemon lifecycle, proxy/transport handling, error classification,
+and excluded PR #32/#33 tokens stay strictly constrained to v2.0.1 outside the
+explicit backup hooks and the intentional marker-based updater restart contract.
 """
 
 from __future__ import annotations
@@ -18,7 +18,6 @@ from telegram_bridge.entrypoints.daemon import ListenerDaemon
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 _BYTE_IDENTICAL_V201_FILES: tuple[str, ...] = (
-    "bin/ensure-listener.sh",
     "bin/listener.py",
     "bin/tg.py",
     "hooks/telegram-inbox.sh",
@@ -93,7 +92,7 @@ def test_excluded_pr32_33_files_and_symbols_absent() -> None:
 
 
 def test_ensure_listener_script_matches_v201_contract() -> None:
-    """bin/ensure-listener.sh stays pure bash systemd-run wrapper matching v2.0.1."""
+    """bin/ensure-listener.sh stays pure bash systemd-run wrapper with marker-restart contract."""
     script_path = REPO_ROOT / "bin" / "ensure-listener.sh"
     script_text = script_path.read_text(encoding="utf-8")
     assert "systemd-run" in script_text
@@ -101,10 +100,16 @@ def test_ensure_listener_script_matches_v201_contract() -> None:
     assert "RestartPreventExitStatus=78" in script_text
     assert "ensure_listener.py" not in script_text
     assert "EnvironmentFile" not in script_text
+    assert "--force-recreate" not in script_text
+    assert "--restart" in script_text
+    assert "restart-request.json" in script_text
+    assert ".restart-attempt" in script_text
+    assert "restart verified pid=" in script_text
+    assert "restart NOT verified" in script_text
 
     v201_bytes = _git_show_v201("bin/ensure-listener.sh")
     if v201_bytes is not None:
-        assert script_path.read_bytes() == v201_bytes
+        assert script_path.read_bytes() != v201_bytes
 
 
 def test_core_listener_and_transport_files_byte_identical_to_v201() -> None:
@@ -145,7 +150,7 @@ def test_daemon_diff_vs_v201_limited_to_backup_hooks_only() -> None:
 
 
 def test_updater_restart_listener_identical_to_v201() -> None:
-    """LocalUpdateRuntimeOps.restart_listener must match v2.0.1 (no --force-recreate)."""
+    """LocalUpdateRuntimeOps.restart_listener intentionally diverges to marker-based restart."""
     v201_bytes = _git_show_v201("telegram_bridge/domain/updater.py")
     cur_text = (REPO_ROOT / "telegram_bridge" / "domain" / "updater.py").read_text(encoding="utf-8")
 
@@ -160,6 +165,10 @@ def test_updater_restart_listener_identical_to_v201() -> None:
 
     cur_dump = _extract_method_ast(cur_text)
     assert "--force-recreate" not in cur_dump
+    assert "EnvironmentFile" not in cur_dump
+    assert "--user" not in cur_dump
+    assert "restart_request" in cur_dump
+    assert "listener_restart_requested" in cur_dump
     if v201_bytes is not None:
         v201_dump = _extract_method_ast(v201_bytes.decode("utf-8"))
-        assert cur_dump == v201_dump
+        assert cur_dump != v201_dump

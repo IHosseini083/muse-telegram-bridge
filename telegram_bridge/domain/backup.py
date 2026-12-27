@@ -53,6 +53,7 @@ from telegram_bridge.domain.security import (
 from telegram_bridge.errors import classify_api_error
 from telegram_bridge.logging_utils import get_logger, log_event, scrub_secrets
 from telegram_bridge.models import ButtonRows
+from telegram_bridge.presentation.error_explain import clean_error_detail, explain_error
 from telegram_bridge.presentation.i18n import bidi_ltr, format_digits, t, to_persian_digits
 from telegram_bridge.presentation.keyboards import build_keyboard
 from telegram_bridge.state.locking import ensure_private_dir, set_private_mode, try_file_lock
@@ -2301,10 +2302,12 @@ class BackupService:
                     else "backup.failed.no_partial",
                     ui_lang,
                 )
+                raw_err = exp.error or "error"
                 fail_txt = t(
                     "backup.failed",
                     ui_lang,
-                    reason=bidi_ltr(html.escape(exp.error[:120])),
+                    explanation=explain_error(raw_err, ui_lang),
+                    reason=bidi_ltr(html.escape((clean_error_detail(raw_err) or "error")[:120])),
                     partial_note=partial_note,
                 )
                 if scheduled:
@@ -2470,7 +2473,13 @@ class BackupService:
                 self._handle_upload_429(chat_id, res, current_ts)
                 err_cls = str(res.get("error_class") or classify_api_error(res).value)
                 log_event(_LOGGER, logging.WARNING, "backup_failed", error_class=err_cls)
-                sf_txt = t("backup.send_failed", ui_lang, reason=bidi_ltr(html.escape(err_cls)))
+                raw_err = str(res.get("description") or err_cls)
+                sf_txt = t(
+                    "backup.send_failed",
+                    ui_lang,
+                    explanation=explain_error(raw_err, ui_lang, service="telegram"),
+                    reason=bidi_ltr(html.escape(clean_error_detail(err_cls) or "upload_error")),
+                )
                 if scheduled:
                     self._send_local(chat_id, sf_txt, silent=True)
                 else:
@@ -2571,21 +2580,32 @@ class BackupService:
                 res = self._upload_document(chat_id, part_path, cap)
                 if not res.get("ok"):
                     self._handle_upload_429(chat_id, res, self._clock())
+                    err_cls = str(res.get("error_class") or "upload_error")
+                    raw_err = str(res.get("description") or err_cls)
                     self._send_local(
                         chat_id,
-                        t("backup.send_failed", lang, reason=bidi_ltr(str(res.get("error_class")))),
+                        t(
+                            "backup.send_failed",
+                            lang,
+                            explanation=explain_error(raw_err, lang, service="telegram"),
+                            reason=bidi_ltr(
+                                html.escape(clean_error_detail(err_cls) or "upload_error")
+                            ),
+                        ),
                     )
                     _clear_split_markup()
                     return False
             _clear_split_markup()
             return True
         except Exception as exc:
+            raw_err = str(exc) or "error"
             self._send_local(
                 chat_id,
                 t(
                     "backup.failed",
                     lang,
-                    reason=bidi_ltr(html.escape(str(exc)[:120])),
+                    explanation=explain_error(raw_err, lang),
+                    reason=bidi_ltr(html.escape((clean_error_detail(raw_err) or "error")[:120])),
                     partial_note=t("backup.failed.no_partial", lang),
                 ),
             )
@@ -2636,12 +2656,15 @@ class BackupService:
         res = self._upload_document(chat_id, target.path, cap)
         if not res.get("ok"):
             self._handle_upload_429(chat_id, res, now_ts)
+            err_cls = str(res.get("error_class") or "upload_error")
+            raw_err = str(res.get("description") or err_cls)
             self._send_local(
                 chat_id,
                 t(
                     "backup.send_failed",
                     lang,
-                    reason=bidi_ltr(html.escape(str(res.get("error_class") or "upload_error"))),
+                    explanation=explain_error(raw_err, lang, service="telegram"),
+                    reason=bidi_ltr(html.escape(clean_error_detail(err_cls) or "upload_error")),
                 ),
             )
             return False
@@ -2887,12 +2910,14 @@ class BackupService:
             with contextlib.suppress(OSError):
                 staging_path.unlink(missing_ok=True)
             if explicit_backup:
-                err_txt = scrub_secrets(str(dl_res.get("description") or "download_failed"))[:120]
+                raw_err = str(dl_res.get("description") or "download_failed")
+                err_txt = scrub_secrets(clean_error_detail(raw_err) or "download_failed")[:120]
                 self._send_local(
                     chat_id,
                     t(
                         "backup.restore.download_failed",
                         lang,
+                        explanation=explain_error(raw_err, lang, service="telegram"),
                         reason=bidi_ltr(html.escape(err_txt)),
                     ),
                     reply_to=msg_id,
