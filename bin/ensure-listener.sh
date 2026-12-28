@@ -14,6 +14,12 @@
 # listener alive as a detached child inheriting the caller's
 # environment, restarts it when the heartbeat goes stale, and consumes
 # the updater's restart-request marker with grace + throttle.
+#
+# Discovery scope: TG_LISTENER_MATCH (default: "python3 -u .*listener.py")
+# is the pgrep -f pattern used by both the adopt scan and the stray-kill
+# scan. Callers (such as automated tests running on a live host) can set
+# TG_LISTENER_MATCH to their own listener path so discovery never sees,
+# adopts, or kills an unrelated listener. Production default is unchanged.
 set -euo pipefail
 
 FORCE_RESTART=0
@@ -34,6 +40,7 @@ ATTEMPT_STAMP="$STATE/.restart-attempt"
 PIDFILE="$STATE/listener.pid"
 BIN="${TG_LISTENER_BIN:-$HOME/workspace/custom-connectors/custom.telegram-bot/bin/listener.py}"
 PYTHON_BIN="${TG_PYTHON:-/usr/bin/python3}"
+LISTENER_MATCH="${TG_LISTENER_MATCH:-python3 -u .*listener.py}"
 GRACE_S="${TG_RESTART_GRACE_S:-5}"
 THROTTLE_S="${TG_RESTART_THROTTLE_S:-60}"
 VERIFY_S="${TG_RESTART_VERIFY_S:-25}"
@@ -137,7 +144,7 @@ CUR_PID=$(listener_pid)
 # Adopt a healthy listener we did not spawn (e.g. started manually):
 # if pidfile is empty but heartbeat is fresh, adopt only a real python listener.
 if [ "$CUR_PID" -eq 0 ] && [ "$(heartbeat_age)" -lt 45 ]; then
-  for cand in $(pgrep -f "python3 -u .*listener.py" || true); do
+  for cand in $(pgrep -f "$LISTENER_MATCH" || true); do
     [ "$cand" = "$$" ] && continue
     [ "$cand" = "$PPID" ] && continue
     exe=$(readlink "/proc/$cand/exe" 2>/dev/null || echo "")
@@ -164,7 +171,7 @@ write_stamp "$now"
 stop_listener "$CUR_PID"
 # Also stop any stray listener not in the pidfile (singleton discipline:
 # a second getUpdates consumer causes 409 conflicts).
-for stray in $(pgrep -f "python3 -u .*listener.py" || true); do
+for stray in $(pgrep -f "$LISTENER_MATCH" || true); do
   # Only real python listeners, never a shell whose command line merely
   # mentions the pattern (and never ourselves or our parent).
   [ "$stray" = "$$" ] && continue
