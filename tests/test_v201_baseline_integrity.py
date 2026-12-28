@@ -92,14 +92,21 @@ def test_excluded_pr32_33_files_and_symbols_absent() -> None:
 
 
 def test_ensure_listener_script_matches_v201_contract() -> None:
-    """bin/ensure-listener.sh stays pure bash systemd-run wrapper with marker-restart contract."""
+    """bin/ensure-listener.sh intentionally diverges post-v2.0.1 to hook-supervised process mode."""
     script_path = REPO_ROOT / "bin" / "ensure-listener.sh"
     script_text = script_path.read_text(encoding="utf-8")
-    assert "systemd-run" in script_text
-    assert "WatchdogSec=30" in script_text
-    assert "RestartPreventExitStatus=78" in script_text
-    assert "ensure_listener.py" not in script_text
+    assert "setsid nohup" in script_text
+    assert "exec 9>&-" in script_text
+    assert "listener.pid" in script_text
+    assert "/proc/$pid/cmdline" in script_text
+    assert 'readlink "/proc/$stray/exe"' in script_text
+    assert "systemctl stop telegram-listener" in script_text
+    assert "systemd-run" not in script_text
     assert "EnvironmentFile" not in script_text
+    assert "--setenv" not in script_text
+    assert "WatchdogSec=30" not in script_text
+    assert "RestartPreventExitStatus=78" not in script_text
+    assert "ensure_listener.py" not in script_text
     assert "--force-recreate" not in script_text
     assert "--restart" in script_text
     assert "restart-request.json" in script_text

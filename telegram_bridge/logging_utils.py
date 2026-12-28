@@ -89,6 +89,7 @@ EVENT_TAXONOMY: frozenset[str] = frozenset(
         "topic_closed_handoff",
         "continue_in_private",
         "muse_continuity_synced",
+        "muse_sync_partial",
         "muse_artifact_sent",
         "saved_promoted_to_muse",
         "thread_app_link_updated",

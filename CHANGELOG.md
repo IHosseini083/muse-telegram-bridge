@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Hook-supervised listener replacing `systemd` (`bin/ensure-listener.sh`, `tests/test_updater_restart.py`, `tests/test_v201_baseline_integrity.py`, `tests/test_phase4b_reliability.py`, `README.md`, `docs/FA-TUTORIAL.md`):**
+  - Root cause (proven live): the Muse egress proxy credential is bound to the agent process tree rather than a portable secret. Running `bin/listener.py` under `systemd` triggers `407 Proxy Authentication Required` and tunnel timeouts within minutes even with a fresh env copy, whereas spawning the listener as a detached child of the `telegram-inbox` hook/agent environment stays connected with zero proxy errors.
+  - Rewrote `bin/ensure-listener.sh` as a pure bash process supervisor (`setsid nohup`, closed lock FD `exec 9>&-`, `0600` `listener.pid` with `/proc/<pid>/cmdline` pid-reuse guard, healthy manual-listener adoption, `/proc/<pid>/exe` python-only stray cleanup, best-effort `systemctl stop telegram-listener` to block legacy `409` conflicts, unchanged `restart-request.json` grace/throttle/verify contract, and zero credentials written to disk).
+- **`/muse` partial-sync completeness guard (`telegram_bridge/domain/muse_continuity.py`, `telegram_bridge/logging_utils.py`, `tests/test_phase6b4_muse_continuity.py`):**
+  - Guarded `MuseContinuityService.sync_snapshot()` so that if a previously populated section (`spaces`, `goals`, or `artifacts`) arrives empty (`[]`) while other sections in the payload are non-empty, the previous items are preserved and `muse_sync_partial` is logged instead of overwriting the section with empty.
+
 ## [2.1.2] - 2026-12-27
 
 ### Added

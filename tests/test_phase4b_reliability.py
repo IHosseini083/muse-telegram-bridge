@@ -455,8 +455,9 @@ def test_item13_locking_reentrant_timeout_and_state_edges(
         encoding="utf-8"
     )
     assert "flock -w 15" in sh_text
-    assert "RestartPreventExitStatus=78" in sh_text
-    assert "ActiveEnterTimestamp" in sh_text
+    assert "exec 9>&-" in sh_text
+    assert "listener.pid" in sh_text
+    assert "systemd-run" not in sh_text
     assert 'tmp_hb="$HB.tmp.$$"' not in sh_text
 
 

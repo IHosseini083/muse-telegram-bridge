@@ -332,9 +332,12 @@ class MuseContinuityService:
                         }
 
         current_ts = now if now is not None else time.time()
+        preserved_sections: list[str] = []
 
         def _apply(cur: dict[str, Any]) -> dict[str, Any]:
+            preserved_sections.clear()
             out = dict(cur)
+            incoming: dict[str, list[dict[str, Any]]] = {}
             if isinstance(payload.get("spaces"), list):
                 sp_list: list[dict[str, Any]] = []
                 for row in payload["spaces"][:MAX_SPACES]:
@@ -342,7 +345,7 @@ class MuseContinuityService:
                         norm = self._normalize_space(row, current_ts)
                         if norm is not None:
                             sp_list.append(dict(norm))
-                out["spaces"] = sp_list
+                incoming["spaces"] = sp_list
             if isinstance(payload.get("goals"), list):
                 g_list: list[dict[str, Any]] = []
                 for row in payload["goals"][:MAX_GOALS]:
@@ -350,7 +353,7 @@ class MuseContinuityService:
                         norm_g = self._normalize_goal(row, current_ts)
                         if norm_g is not None:
                             g_list.append(dict(norm_g))
-                out["goals"] = g_list
+                incoming["goals"] = g_list
             if isinstance(payload.get("artifacts"), list):
                 a_list: list[dict[str, Any]] = []
                 for row in payload["artifacts"][:MAX_ARTIFACTS]:
@@ -358,7 +361,9 @@ class MuseContinuityService:
                         norm_a = self._normalize_artifact(row, current_ts)
                         if norm_a is not None:
                             a_list.append(dict(norm_a))
-                out["artifacts"] = a_list
+                incoming["artifacts"] = a_list
+
+            links_added = False
             if isinstance(payload.get("thread_links"), Mapping):
                 links = (
                     dict(out["thread_links"])
@@ -377,12 +382,39 @@ class MuseContinuityService:
                         "label": _clean_str(v.get("label"), 80),
                         "updated_at": current_ts,
                     }
+                    links_added = True
                 out["thread_links"] = dict(list(links.items())[-MAX_THREAD_LINKS:])
+
+            # Guard against partial worker sync payloads that omit a section as []
+            # while other sections are populated: preserve previous non-empty items.
+            for section, items in incoming.items():
+                prev_items = cur.get(section)
+                prev_non_empty = isinstance(prev_items, list) and len(prev_items) > 0
+                other_non_empty = links_added or any(
+                    len(other_items) > 0
+                    for other_sec, other_items in incoming.items()
+                    if other_sec != section
+                )
+                if not items and prev_non_empty and other_non_empty:
+                    preserved_sections.append(section)
+                    continue
+                out[section] = items
+
             out["last_synced_at"] = current_ts
             return out
 
         self.store.update_dict(self.store.paths.muse_continuity, _apply)
         snap = self.status_snapshot()
+        if preserved_sections:
+            log_event(
+                _LOGGER,
+                logging.WARNING,
+                "muse_sync_partial",
+                preserved_sections=list(preserved_sections),
+                spaces=snap["spaces"],
+                goals=snap["goals"],
+                artifacts=snap["artifacts"],
+            )
         log_event(
             _LOGGER,
             logging.INFO,
