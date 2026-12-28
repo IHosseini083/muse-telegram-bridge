@@ -7,6 +7,7 @@ import contextlib
 import fcntl
 import json
 import os
+import re
 import signal
 import stat
 import subprocess
@@ -34,6 +35,11 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 ENSURE_SCRIPT = REPO_ROOT / "bin" / "ensure-listener.sh"
 UPDATER_PY = REPO_ROOT / "telegram_bridge" / "domain" / "updater.py"
 TEST_PYTHON = "/usr/bin/python3" if Path("/usr/bin/python3").exists() else sys.executable
+
+
+def _listener_match(listener_path: Path) -> str:
+    """Build a pgrep -f regex scoped strictly to one temporary listener path."""
+    return f"python3 -u {re.escape(str(listener_path))}"
 
 
 def _make_config(tmp_path: Path) -> tuple[BridgeConfig, StateStore, FakeTransport]:
@@ -345,6 +351,7 @@ def test_ensure_listener_static_supervisor_contract() -> None:
     assert "listener.pid" in text
     assert "/proc/$pid/cmdline" in text
     assert "listener.py" in text
+    assert "TG_LISTENER_MATCH" in text
     assert 'readlink "/proc/$stray/exe"' in text
     assert "*python*" in text
     assert "systemctl stop telegram-listener" in text
@@ -374,6 +381,7 @@ def test_ensure_listener_restart_verifies_new_pid_inherits_env_and_closes_lock_f
             "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
             "TG_STATE": str(state_dir),
             "TG_LISTENER_BIN": str(fake_listener),
+            "TG_LISTENER_MATCH": _listener_match(fake_listener),
             "TG_PYTHON": TEST_PYTHON,
             "TG_RESTART_VERIFY_S": "5",
         }
@@ -458,6 +466,7 @@ def test_ensure_listener_pid_reuse_guard(tmp_path: Path) -> None:
             "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
             "TG_STATE": str(state_dir),
             "TG_LISTENER_BIN": str(fake_listener),
+            "TG_LISTENER_MATCH": _listener_match(fake_listener),
             "TG_PYTHON": TEST_PYTHON,
             "TG_RESTART_VERIFY_S": "5",
         }
@@ -494,15 +503,16 @@ def test_ensure_listener_stray_kill_python_exe_guard(tmp_path: Path) -> None:
             "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
             "TG_STATE": str(state_dir),
             "TG_LISTENER_BIN": str(fake_listener),
+            "TG_LISTENER_MATCH": _listener_match(fake_listener),
             "TG_PYTHON": TEST_PYTHON,
             "TG_RESTART_VERIFY_S": "5",
         }
         # Stray real python listener (not recorded in pidfile).
         stray_py = subprocess.Popen([TEST_PYTHON, "-u", str(fake_listener)], env=env)  # noqa: S603
         procs.append(stray_py)
-        # Decoy shell mentioning the pgrep pattern in its cmdline (exe is bash, not python).
-        decoy_sh = subprocess.Popen(
-            ["bash", "-c", "sleep 30 # python3 -u /fake/listener.py"],  # noqa: S607
+        # Decoy shell matching the pgrep pattern in its cmdline (exe is bash, not python).
+        decoy_sh = subprocess.Popen(  # noqa: S603
+            ["bash", "-c", f"sleep 30 # python3 -u {fake_listener}"],  # noqa: S607
             env=env,
         )
         procs.append(decoy_sh)
@@ -545,12 +555,13 @@ def test_ensure_listener_adopts_healthy_manual_python_listener(tmp_path: Path) -
             "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
             "TG_STATE": str(state_dir),
             "TG_LISTENER_BIN": str(fake_listener),
+            "TG_LISTENER_MATCH": _listener_match(fake_listener),
             "TG_PYTHON": TEST_PYTHON,
             "TG_RESTART_VERIFY_S": "5",
         }
         # Decoy shell started first; adopt must skip it and adopt the real python listener.
-        decoy_sh = subprocess.Popen(
-            ["bash", "-c", "sleep 30 # python3 -u /decoy/listener.py"],  # noqa: S607
+        decoy_sh = subprocess.Popen(  # noqa: S603
+            ["bash", "-c", f"sleep 30 # python3 -u {fake_listener}"],  # noqa: S607
             env=env,
         )
         procs.append(decoy_sh)
@@ -595,6 +606,7 @@ def test_ensure_listener_marker_grace_throttle_verify_and_failure(tmp_path: Path
             "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
             "TG_STATE": str(state_dir),
             "TG_LISTENER_BIN": str(fake_listener),
+            "TG_LISTENER_MATCH": _listener_match(fake_listener),
             "TG_PYTHON": TEST_PYTHON,
             "TG_RESTART_GRACE_S": "5",
             "TG_RESTART_THROTTLE_S": "60",
@@ -694,5 +706,80 @@ def test_ensure_listener_marker_grace_throttle_verify_and_failure(tmp_path: Path
         assert not marker.exists()
         assert not (state_dir / ".restart-attempt").exists()
         assert _pid_alive(new_pid)
+    finally:
+        _cleanup_processes(procs, state_dir)
+
+
+def test_ensure_listener_scoped_match_ignores_foreign_listener(tmp_path: Path) -> None:
+    """Scoped TG_LISTENER_MATCH never sees, adopts, or kills a foreign listener.py process."""
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    foreign_state = tmp_path / "foreign_state"
+    foreign_state.mkdir()
+    bin_dir = tmp_path / "bin"
+    _write_fake_systemctl(bin_dir, tmp_path / "systemctl.log")
+    fake_listener = _write_fake_listener(tmp_path / "app")
+    foreign_listener = _write_fake_listener(tmp_path / "foreign_prod")
+
+    procs: list[subprocess.Popen[Any]] = []
+    try:
+        foreign_env = {**os.environ, "TG_STATE": str(foreign_state)}
+        foreign_py = subprocess.Popen(  # noqa: S603
+            [TEST_PYTHON, "-u", str(foreign_listener)],
+            env=foreign_env,
+        )
+        procs.append(foreign_py)
+        time.sleep(0.3)
+        assert foreign_py.poll() is None
+
+        env = {
+            **os.environ,
+            "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+            "TG_STATE": str(state_dir),
+            "TG_LISTENER_BIN": str(fake_listener),
+            "TG_LISTENER_MATCH": _listener_match(fake_listener),
+            "TG_PYTHON": TEST_PYTHON,
+            "TG_RESTART_VERIFY_S": "5",
+        }
+
+        # 1. --restart spawns our own listener and leaves the foreign listener untouched.
+        proc = subprocess.run(  # noqa: S603
+            ["bash", str(ENSURE_SCRIPT), "--restart"],  # noqa: S607
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+            env=env,
+        )
+        assert proc.returncode == 0, proc.stderr
+        own_pid = _read_pidfile(state_dir)
+        assert own_pid > 0
+        assert own_pid != foreign_py.pid
+        assert f"restart verified pid={own_pid}" in proc.stdout
+        cmdline = Path(f"/proc/{own_pid}/cmdline").read_bytes().decode("utf-8", errors="replace")
+        assert str(fake_listener) in cmdline
+        assert foreign_py.poll() is None
+
+        # 2. Adopt path (empty pidfile + fresh heartbeat) must NOT adopt the foreign listener.
+        _kill_pid_wait(own_pid)
+        (state_dir / "listener.pid").unlink(missing_ok=True)
+        (state_dir / "listener.heartbeat").write_text(str(int(time.time())), encoding="utf-8")
+        proc_adopt = subprocess.run(  # noqa: S603
+            ["bash", str(ENSURE_SCRIPT)],  # noqa: S607
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+            env=env,
+        )
+        assert proc_adopt.returncode == 0, proc_adopt.stderr
+        restarted_pid = _read_pidfile(state_dir)
+        assert restarted_pid > 0
+        assert restarted_pid != foreign_py.pid
+        cmdline2 = (
+            Path(f"/proc/{restarted_pid}/cmdline").read_bytes().decode("utf-8", errors="replace")
+        )
+        assert str(fake_listener) in cmdline2
+        assert foreign_py.poll() is None
     finally:
         _cleanup_processes(procs, state_dir)
