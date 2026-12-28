@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.1.3] - 2026-12-28
+
 ### Fixed
 - **Hook-supervised listener replacing `systemd` (`bin/ensure-listener.sh`, `tests/test_updater_restart.py`, `tests/test_v201_baseline_integrity.py`, `tests/test_phase4b_reliability.py`, `README.md`, `docs/FA-TUTORIAL.md`):**
   - Root cause (proven live): the Muse egress proxy credential is bound to the agent process tree rather than a portable secret. Running `bin/listener.py` under `systemd` triggers `407 Proxy Authentication Required` and tunnel timeouts within minutes even with a fresh env copy, whereas spawning the listener as a detached child of the `telegram-inbox` hook/agent environment stays connected with zero proxy errors.
