@@ -1,4 +1,19 @@
 #!/usr/bin/env bash
+# ensure-listener.sh — supervisor for the Telegram bridge listener.
+#
+# Why not systemd: the egress proxy credential is bound to the agent
+# process tree. A listener started by systemd (even with a fresh
+# tmpfs env-file copy of the credential) gets 407 Proxy Authentication
+# Required within minutes, while a listener spawned as a child of the
+# agent/hook environment connects immediately and stays connected
+# (verified live 2026-12-28: foreground child handled /help x3 and
+# profile_synced ok; systemd child 407 on every profile sync).
+#
+# So the hook (telegram-inbox, poll 5s, agent environment) is the
+# supervisor: every run calls this script; it keeps exactly one
+# listener alive as a detached child inheriting the caller's
+# environment, restarts it when the heartbeat goes stale, and consumes
+# the updater's restart-request marker with grace + throttle.
 set -euo pipefail
 
 FORCE_RESTART=0
@@ -7,21 +22,16 @@ if [ "$#" -gt 1 ]; then
   exit 2
 elif [ "$#" -eq 1 ]; then
   case "$1" in
-    --restart)
-      FORCE_RESTART=1
-      ;;
-    *)
-      echo "usage: ensure-listener.sh [--restart]" >&2
-      exit 2
-      ;;
+    --restart) FORCE_RESTART=1 ;;
+    *) echo "usage: ensure-listener.sh [--restart]" >&2; exit 2 ;;
   esac
 fi
 
-UNIT="telegram-listener"
 STATE="${TG_STATE:-$HOME/hooks/state/telegram}"
 HB="$STATE/listener.heartbeat"
 MARKER="$STATE/restart-request.json"
 ATTEMPT_STAMP="$STATE/.restart-attempt"
+PIDFILE="$STATE/listener.pid"
 BIN="${TG_LISTENER_BIN:-$HOME/workspace/custom-connectors/custom.telegram-bot/bin/listener.py}"
 PYTHON_BIN="${TG_PYTHON:-/usr/bin/python3}"
 GRACE_S="${TG_RESTART_GRACE_S:-5}"
@@ -34,20 +44,32 @@ VERIFY_S="${TG_RESTART_VERIFY_S:-25}"
 mkdir -p "$STATE"
 chmod 700 "$STATE" 2>/dev/null || true
 
-# Serialize concurrent ensure-listener invocations across cron/hooks.
+# Serialize concurrent ensure invocations (hook poll + cron probe).
 exec 9>"$STATE/ensure-listener.lock"
 chmod 600 "$STATE/ensure-listener.lock" 2>/dev/null || true
 if command -v flock >/dev/null 2>&1; then
   flock -w 15 9 || { echo "lock busy" >&2; exit 1; }
 fi
 
-# Detect whether system bus or user bus is available.
-SYSTEMCTL=(systemctl)
-SYSTEMD_RUN=(systemd-run)
-if ! systemctl status >/dev/null 2>&1 && systemctl --user status >/dev/null 2>&1; then
-  SYSTEMCTL=(systemctl --user)
-  SYSTEMD_RUN=(systemd-run --user)
-fi
+listener_pid() {
+  local pid=""
+  [ -f "$PIDFILE" ] && pid=$(cat "$PIDFILE" 2>/dev/null || echo "")
+  [[ "$pid" =~ ^[0-9]+$ ]] || { echo 0; return; }
+  # Must be alive and actually our listener (guards pid reuse).
+  if kill -0 "$pid" 2>/dev/null && grep -qa "listener.py" "/proc/$pid/cmdline" 2>/dev/null; then
+    echo "$pid"
+  else
+    echo 0
+  fi
+}
+
+heartbeat_age() {
+  local hb now
+  hb=$(cat "$HB" 2>/dev/null || echo 0)
+  [[ "$hb" =~ ^[0-9]+$ ]] || hb=0
+  now=$(date +%s)
+  if [ "$hb" -gt 0 ]; then echo $((now - hb)); else echo 999999; fi
+}
 
 read_marker_ts() {
   local raw=""
@@ -58,19 +80,37 @@ read_marker_ts() {
   fi
   raw="${raw%%.*}"
   if [[ "$raw" =~ ^[0-9]+$ ]] && [ "$raw" -gt 0 ]; then
-    echo "$raw"
-    return
+    echo "$raw"; return
   fi
   stat -c %Y "$MARKER" 2>/dev/null || echo 0
 }
 
 write_stamp() {
-  local ts="$1"
   local tmp="$ATTEMPT_STAMP.tmp.$$"
   umask 077
-  printf '%s\n' "$ts" >"$tmp"
+  printf '%s\n' "$1" >"$tmp"
   chmod 600 "$tmp" 2>/dev/null || true
   mv -f "$tmp" "$ATTEMPT_STAMP"
+}
+
+stop_listener() {
+  local pid="$1"
+  [ "$pid" -gt 0 ] || return 0
+  kill -TERM "$pid" 2>/dev/null || true
+  for _ in $(seq 1 20); do
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 0.5
+  done
+  kill -KILL "$pid" 2>/dev/null || true
+  rm -f "$PIDFILE"
+}
+
+start_listener() {
+  # Detached child of the caller: inherits the agent/hook environment
+  # (including the egress proxy credential) — the whole point.
+  # Close the ensure lock fd in the child so it never holds the lock.
+  ( exec 9>&-; setsid nohup "$PYTHON_BIN" -u "$BIN" >>"$STATE/listener-stdout.log" 2>&1 < /dev/null & echo $! >"$PIDFILE" )
+  chmod 600 "$PIDFILE" "$STATE/listener-stdout.log" 2>/dev/null || true
 }
 
 DO_RESTART="$FORCE_RESTART"
@@ -80,7 +120,6 @@ if [ "$DO_RESTART" -eq 0 ] && [ -f "$MARKER" ] && [ ! -L "$MARKER" ]; then
   last_attempt=$(cat "$ATTEMPT_STAMP" 2>/dev/null || echo 0)
   [[ "$last_attempt" =~ ^[0-9]+$ ]] || last_attempt=0
   if [ "$last_attempt" -gt 0 ] && [ $((now - last_attempt)) -lt "$THROTTLE_S" ]; then
-    # Recent restart attempt already ran inside throttle window; avoid loop.
     DO_RESTART=0
   else
     req_ts=$(read_marker_ts)
@@ -93,74 +132,59 @@ if [ "$DO_RESTART" -eq 0 ] && [ -f "$MARKER" ] && [ ! -L "$MARKER" ]; then
   fi
 fi
 
-OLD_PID=0
-if [ "$DO_RESTART" -eq 1 ]; then
-  old_raw=$("${SYSTEMCTL[@]}" show -p MainPID --value "$UNIT" 2>/dev/null || echo 0)
-  [[ "$old_raw" =~ ^[0-9]+$ ]] && OLD_PID="$old_raw"
-  write_stamp "$now"
-  "${SYSTEMCTL[@]}" stop "$UNIT" || true
-elif "${SYSTEMCTL[@]}" is-active --quiet "$UNIT"; then
-  hb=$(cat "$HB" 2>/dev/null || echo 0)
-  [[ "$hb" =~ ^[0-9]+$ ]] || hb=0
-  # Aligned watchdog budget (see telegram_bridge/config.py:BridgeTiming):
-  #   poll_timeout=50s < poll_http=65s < loop_hb_stale=90s;
-  #   dedicated tg-watchdog pings sd_notify + listener.heartbeat every 10s
-  #   (1/3 of systemd WatchdogSec=30s; <45s check avoids false restarts).
-  if [ $((now - hb)) -lt 45 ]; then
-    exit 0
-  fi
-  # Startup grace: do not kill a freshly started unit before its first heartbeat write.
-  active_since_raw=$("${SYSTEMCTL[@]}" show -p ActiveEnterTimestamp --value "$UNIT" 2>/dev/null || echo "")
-  if [ -n "$active_since_raw" ]; then
-    active_since=$(date -d "$active_since_raw" +%s 2>/dev/null || echo 0)
-    if [[ "$active_since" =~ ^[0-9]+$ ]] && [ "$active_since" -gt 0 ] && [ $((now - active_since)) -lt 15 ]; then
-      exit 0
-    fi
-  fi
-  "${SYSTEMCTL[@]}" stop "$UNIT" || true
+CUR_PID=$(listener_pid)
+
+# Adopt a healthy listener we did not spawn (e.g. started manually):
+# if pidfile is empty but heartbeat is fresh, adopt only a real python listener.
+if [ "$CUR_PID" -eq 0 ] && [ "$(heartbeat_age)" -lt 45 ]; then
+  for cand in $(pgrep -f "python3 -u .*listener.py" || true); do
+    [ "$cand" = "$$" ] && continue
+    [ "$cand" = "$PPID" ] && continue
+    exe=$(readlink "/proc/$cand/exe" 2>/dev/null || echo "")
+    case "$exe" in
+      *python*)
+        CUR_PID="$cand"
+        printf '%s\n' "$CUR_PID" >"$PIDFILE"
+        chmod 600 "$PIDFILE" 2>/dev/null || true
+        break
+        ;;
+    esac
+  done
 fi
-"${SYSTEMCTL[@]}" reset-failed "$UNIT" >/dev/null 2>&1 || true
-
-# Pass runtime network/CA/credential-daemon environment variables BY NAME ONLY.
-# Values stay strictly in memory and are never written to disk or logged.
-envargs=(--setenv="HOME=$HOME")
-for v in no_proxy NO_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY all_proxy ALL_PROXY \
-         SSL_CERT_FILE REQUESTS_CA_BUNDLE CURL_CA_BUNDLE AWS_CA_BUNDLE GIT_SSL_CAINFO \
-         NODE_EXTRA_CA_CERTS JARVIS_AUTHD_SOCK JARVIS_DAEMON_EGRESS_APPROVAL_SOCK \
-         JARVIS_EGRESS_APPROVAL_ADMIN_SOCK JARVIS_EGRESS_APPROVAL_EVENTS_SOCK \
-         JARVIS_SENTINEL_HTTP_API_SOCKET HATCH_API_SOCKET \
-         TG_CONFIG TG_STATE TG_OWNER_ID TG_BOT_ID TG_BOT_USERNAME TG_TIMEZONE TG_HOST TG_CRED TG_NO_STREAM TG_NO_RICH TG_NO_EPHEMERAL TG_NO_VOICE; do
-  if [ -n "${!v:-}" ]; then
-    envargs+=(--setenv="$v")
-  fi
-done
-
-"${SYSTEMD_RUN[@]}" --quiet --unit="$UNIT" --collect \
-  -p Restart=always -p RestartSec=1 -p RestartPreventExitStatus=78 \
-  -p WatchdogSec=30 -p NotifyAccess=main \
-  -p StartLimitIntervalSec=0 -p KillMode=control-group -p TimeoutStopSec=10 \
-  -p MemoryMax=200M -p WorkingDirectory="$HOME" \
-  "${envargs[@]}" "$PYTHON_BIN" -u "$BIN"
 
 if [ "$DO_RESTART" -eq 0 ]; then
-  echo started
-  exit 0
+  if [ "$CUR_PID" -gt 0 ] && [ "$(heartbeat_age)" -lt 45 ]; then
+    exit 0
+  fi
+  # Dead or stale heartbeat: (re)start.
+  DO_RESTART=1
 fi
 
-# Verify forced/marker restart: NEW MainPID != OLD_PID, unit active, heartbeat < 45s.
+write_stamp "$now"
+stop_listener "$CUR_PID"
+# Also stop any stray listener not in the pidfile (singleton discipline:
+# a second getUpdates consumer causes 409 conflicts).
+for stray in $(pgrep -f "python3 -u .*listener.py" || true); do
+  # Only real python listeners, never a shell whose command line merely
+  # mentions the pattern (and never ourselves or our parent).
+  [ "$stray" = "$$" ] && continue
+  [ "$stray" = "$PPID" ] && continue
+  exe=$(readlink "/proc/$stray/exe" 2>/dev/null || echo "")
+  case "$exe" in *python*) stop_listener "$stray" ;; esac
+done
+# A systemd unit from the old design must not revive a second listener.
+systemctl stop telegram-listener >/dev/null 2>&1 || true
+
+start_listener
+
 deadline=$(( $(date +%s) + VERIFY_S ))
 while true; do
   cur_now=$(date +%s)
-  if "${SYSTEMCTL[@]}" is-active --quiet "$UNIT"; then
-    new_pid=$("${SYSTEMCTL[@]}" show -p MainPID --value "$UNIT" 2>/dev/null || echo 0)
-    [[ "$new_pid" =~ ^[0-9]+$ ]] || new_pid=0
-    hb=$(cat "$HB" 2>/dev/null || echo 0)
-    [[ "$hb" =~ ^[0-9]+$ ]] || hb=0
-    if [ "$new_pid" -gt 0 ] && [ "$new_pid" -ne "$OLD_PID" ] && [ "$hb" -gt 0 ] && [ $((cur_now - hb)) -lt 45 ]; then
-      rm -f "$MARKER" "$ATTEMPT_STAMP"
-      echo "restart verified pid=$new_pid"
-      exit 0
-    fi
+  alive=$(listener_pid)
+  if [ "$alive" -gt 0 ] && [ "$alive" -ne "$CUR_PID" ] && [ "$(heartbeat_age)" -lt 45 ]; then
+    rm -f "$MARKER" "$ATTEMPT_STAMP"
+    echo "restart verified pid=$alive"
+    exit 0
   fi
   if [ "$cur_now" -ge "$deadline" ]; then
     write_stamp "$cur_now"
