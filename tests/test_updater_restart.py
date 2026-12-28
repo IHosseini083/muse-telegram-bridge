@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import ast
+import contextlib
+import fcntl
 import json
 import os
+import signal
 import stat
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -29,6 +33,7 @@ from tests.conftest import FAKE_BOT_ID, FAKE_BOT_USERNAME, FAKE_OWNER_ID, FakeTr
 REPO_ROOT = Path(__file__).resolve().parents[1]
 ENSURE_SCRIPT = REPO_ROOT / "bin" / "ensure-listener.sh"
 UPDATER_PY = REPO_ROOT / "telegram_bridge" / "domain" / "updater.py"
+TEST_PYTHON = "/usr/bin/python3" if Path("/usr/bin/python3").exists() else sys.executable
 
 
 def _make_config(tmp_path: Path) -> tuple[BridgeConfig, StateStore, FakeTransport]:
@@ -61,63 +66,115 @@ def _write_fake_tree(root: Path, version: str) -> None:
     (pkg / "__init__.py").write_text(f'__version__ = "{version}"\n', encoding="utf-8")
 
 
-def _write_fake_systemd(bin_dir: Path, state_dir: Path) -> None:
-    """Install fake systemctl and systemd-run binaries driven by files in state_dir."""
+def _write_fake_systemctl(bin_dir: Path, calls_log: Path) -> None:
+    """Install a stub systemctl binary that logs calls without touching host systemd."""
     bin_dir.mkdir(parents=True, exist_ok=True)
     systemctl = bin_dir / "systemctl"
     systemctl.write_text(
-        """#!/usr/bin/env bash
+        f"""#!/usr/bin/env bash
 set -euo pipefail
-SF="${FAKE_SYSTEMD_DIR:?}"
-if [ "${1:-}" = "--user" ]; then
-  shift
-fi
-cmd="${1:-}"
-shift || true
-case "$cmd" in
-  status)
-    [ "${FAKE_SYSTEM_BUS_OK:-1}" = "1" ]
-    ;;
-  is-active)
-    [ -f "$SF/active" ] && [ "$(cat "$SF/active")" = "1" ]
-    ;;
-  show)
-    if [ -f "$SF/pid" ]; then cat "$SF/pid"; else echo 0; fi
-    ;;
-  stop)
-    echo "stop" >> "$SF/calls.log"
-    echo 0 > "$SF/active"
-    ;;
-  reset-failed)
-    echo "reset-failed" >> "$SF/calls.log"
-    ;;
-  *)
-    exit 0
-    ;;
-esac
+printf 'systemctl %s\\n' "$*" >> {str(calls_log)!r}
+exit 0
 """,
         encoding="utf-8",
     )
     systemctl.chmod(0o755)
 
-    systemd_run = bin_dir / "systemd-run"
-    systemd_run.write_text(
-        """#!/usr/bin/env bash
-set -euo pipefail
-SF="${FAKE_SYSTEMD_DIR:?}"
-echo "systemd-run" >> "$SF/calls.log"
-if [ "${FAKE_START_FAIL_VERIFY:-0}" != "1" ]; then
-  echo 1 > "$SF/active"
-  next_pid="${FAKE_NEXT_PID:-2222}"
-  echo "$next_pid" > "$SF/pid"
-  if [ "${FAKE_WRITE_HB:-1}" = "1" ]; then
-    date +%s > "${TG_STATE}/listener.heartbeat"
-  fi
-fi
+
+def _write_fake_listener(dest_dir: Path) -> Path:
+    """Write a minimal stdlib listener.py test double controlled via env vars."""
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    script = dest_dir / "listener.py"
+    script.write_text(
+        """import os
+import pathlib
+import signal
+import sys
+import time
+
+state_dir = pathlib.Path(os.environ["TG_STATE"])
+env_val = os.environ.get("TG_TEST_INHERITED_ENV", "")
+if env_val:
+    (state_dir / "spawned_env.txt").write_text(
+        f"{os.getpid()}:{env_val}\\n", encoding="utf-8"
+    )
+
+if os.environ.get("FAKE_EXIT_IMMEDIATELY") == "1":
+    sys.exit(1)
+
+running = True
+
+
+def _stop(_signum, _frame):
+    global running
+    running = False
+
+
+signal.signal(signal.SIGTERM, _stop)
+hb_path = state_dir / "listener.heartbeat"
+while running:
+    if os.environ.get("FAKE_WRITE_HB", "1") == "1":
+        hb_path.write_text(str(int(time.time())), encoding="utf-8")
+    time.sleep(0.2)
 """,
         encoding="utf-8",
     )
-    systemd_run.chmod(0o755)
+    script.chmod(0o755)
+    return script
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
+
+
+def _kill_pid_wait(pid: int, timeout_s: float = 3.0) -> None:
+    if pid <= 0:
+        return
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        return
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if not _pid_alive(pid):
+            return
+        time.sleep(0.05)
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except OSError:
+        return
+
+
+def _read_pidfile(state_dir: Path) -> int:
+    pidfile = state_dir / "listener.pid"
+    if not pidfile.is_file():
+        return 0
+    raw = pidfile.read_text(encoding="utf-8").strip()
+    return int(raw) if raw.isdigit() else 0
+
+
+def _cleanup_processes(
+    procs: list[subprocess.Popen[Any]],
+    state_dir: Path | None = None,
+) -> None:
+    if state_dir is not None:
+        pid = _read_pidfile(state_dir)
+        if pid > 0:
+            _kill_pid_wait(pid)
+    for proc in procs:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=2)
 
 
 def test_restart_listener_writes_atomic_0600_marker_no_litter(tmp_path: Path) -> None:
@@ -281,126 +338,361 @@ def test_ensure_listener_unknown_arg_exits_2(tmp_path: Path) -> None:
     assert "usage:" in proc.stderr.lower()
 
 
-def test_ensure_listener_restart_verifies_new_pid_and_clears_marker(tmp_path: Path) -> None:
+def test_ensure_listener_static_supervisor_contract() -> None:
+    text = ENSURE_SCRIPT.read_text(encoding="utf-8")
+    assert "setsid nohup" in text
+    assert "exec 9>&-" in text
+    assert "listener.pid" in text
+    assert "/proc/$pid/cmdline" in text
+    assert "listener.py" in text
+    assert 'readlink "/proc/$stray/exe"' in text
+    assert "*python*" in text
+    assert "systemctl stop telegram-listener" in text
+    assert "restart-request.json" in text
+    assert ".restart-attempt" in text
+    assert "restart verified pid=" in text
+    assert "restart NOT verified" in text
+    assert "systemd-run" not in text
+    assert "EnvironmentFile" not in text
+    assert "--setenv" not in text
+
+
+def test_ensure_listener_restart_verifies_new_pid_inherits_env_and_closes_lock_fd(
+    tmp_path: Path,
+) -> None:
     state_dir = tmp_path / "state"
     state_dir.mkdir()
-    fake_sys = tmp_path / "fakesys"
-    fake_sys.mkdir()
     bin_dir = tmp_path / "bin"
-    _write_fake_systemd(bin_dir, fake_sys)
+    calls_log = tmp_path / "systemctl.log"
+    _write_fake_systemctl(bin_dir, calls_log)
+    fake_listener = _write_fake_listener(tmp_path / "app")
 
-    (fake_sys / "active").write_text("1", encoding="utf-8")
-    (fake_sys / "pid").write_text("1111", encoding="utf-8")
-    (state_dir / "listener.heartbeat").write_text(str(int(time.time())), encoding="utf-8")
-    marker = state_dir / "restart-request.json"
-    marker.write_text(json.dumps({"requested_at": int(time.time()) - 10}), encoding="utf-8")
+    procs: list[subprocess.Popen[Any]] = []
+    try:
+        base_env = {
+            **os.environ,
+            "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+            "TG_STATE": str(state_dir),
+            "TG_LISTENER_BIN": str(fake_listener),
+            "TG_PYTHON": TEST_PYTHON,
+            "TG_RESTART_VERIFY_S": "5",
+        }
+        old_proc = subprocess.Popen([TEST_PYTHON, "-u", str(fake_listener)], env=base_env)  # noqa: S603
+        procs.append(old_proc)
+        old_pid = old_proc.pid
+        (state_dir / "listener.pid").write_text(f"{old_pid}\n", encoding="utf-8")
+        (state_dir / "listener.heartbeat").write_text(str(int(time.time())), encoding="utf-8")
+        marker = state_dir / "restart-request.json"
+        marker.write_text(json.dumps({"requested_at": int(time.time()) - 10}), encoding="utf-8")
 
-    env = {
-        **os.environ,
-        "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
-        "TG_STATE": str(state_dir),
-        "FAKE_SYSTEMD_DIR": str(fake_sys),
-        "FAKE_NEXT_PID": "2222",
-        "TG_RESTART_VERIFY_S": "3",
-    }
-    proc = subprocess.run(  # noqa: S603
-        ["bash", str(ENSURE_SCRIPT), "--restart"],  # noqa: S607
-        capture_output=True,
-        text=True,
-        timeout=15,
-        check=False,
-        env=env,
-    )
-    assert proc.returncode == 0
-    assert "restart verified pid=2222" in proc.stdout
-    assert not marker.exists()
-    assert not (state_dir / ".restart-attempt").exists()
-    calls = (fake_sys / "calls.log").read_text(encoding="utf-8")
-    assert "stop" in calls
-    assert "systemd-run" in calls
+        restart_env = {**base_env, "TG_TEST_INHERITED_ENV": "hook-tree-memory-only"}
+        proc = subprocess.run(  # noqa: S603
+            ["bash", str(ENSURE_SCRIPT), "--restart"],  # noqa: S607
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+            env=restart_env,
+        )
+        assert proc.returncode == 0, proc.stderr
+        new_pid = _read_pidfile(state_dir)
+        assert new_pid > 0
+        assert new_pid != old_pid
+        assert f"restart verified pid={new_pid}" in proc.stdout
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            old_proc.wait(timeout=2)
+        assert old_proc.poll() is not None
+        assert _pid_alive(new_pid)
+        assert not marker.exists()
+        assert not (state_dir / ".restart-attempt").exists()
+
+        # Pidfile and stdout log are 0600, and env was inherited in memory only.
+        assert stat.S_IMODE((state_dir / "listener.pid").lstat().st_mode) == 0o600
+        assert stat.S_IMODE((state_dir / "listener-stdout.log").lstat().st_mode) == 0o600
+        env_file = state_dir / "spawned_env.txt"
+        deadline = time.monotonic() + 3.0
+        while not env_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert env_file.read_text(encoding="utf-8").strip() == f"{new_pid}:hook-tree-memory-only"
+        assert "systemctl stop telegram-listener" in calls_log.read_text(encoding="utf-8")
+
+        # Lock-fd close guard: detached child must not hold ensure-listener.lock.
+        lock_path = state_dir / "ensure-listener.lock"
+        with lock_path.open("r+b") as lock_fh:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+        # Plain ensure while healthy is a strict no-op (keeps exact same PID).
+        noop = subprocess.run(  # noqa: S603
+            ["bash", str(ENSURE_SCRIPT)],  # noqa: S607
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+            env=base_env,
+        )
+        assert noop.returncode == 0
+        assert noop.stdout == ""
+        assert _read_pidfile(state_dir) == new_pid
+        assert _pid_alive(new_pid)
+    finally:
+        _cleanup_processes(procs, state_dir)
+
+
+def test_ensure_listener_pid_reuse_guard(tmp_path: Path) -> None:
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    bin_dir = tmp_path / "bin"
+    _write_fake_systemctl(bin_dir, tmp_path / "systemctl.log")
+    fake_listener = _write_fake_listener(tmp_path / "app")
+
+    procs: list[subprocess.Popen[Any]] = []
+    try:
+        unrelated = subprocess.Popen(["sleep", "30"])  # noqa: S607
+        procs.append(unrelated)
+        (state_dir / "listener.pid").write_text(f"{unrelated.pid}\n", encoding="utf-8")
+        (state_dir / "listener.heartbeat").write_text(str(int(time.time())), encoding="utf-8")
+
+        env = {
+            **os.environ,
+            "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+            "TG_STATE": str(state_dir),
+            "TG_LISTENER_BIN": str(fake_listener),
+            "TG_PYTHON": TEST_PYTHON,
+            "TG_RESTART_VERIFY_S": "5",
+        }
+        proc = subprocess.run(  # noqa: S603
+            ["bash", str(ENSURE_SCRIPT)],  # noqa: S607
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+            env=env,
+        )
+        assert proc.returncode == 0, proc.stderr
+        new_pid = _read_pidfile(state_dir)
+        assert new_pid > 0
+        assert new_pid != unrelated.pid
+        assert f"restart verified pid={new_pid}" in proc.stdout
+        assert unrelated.poll() is None  # Non-listener PID was never killed.
+        assert _pid_alive(new_pid)
+    finally:
+        _cleanup_processes(procs, state_dir)
+
+
+def test_ensure_listener_stray_kill_python_exe_guard(tmp_path: Path) -> None:
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    bin_dir = tmp_path / "bin"
+    _write_fake_systemctl(bin_dir, tmp_path / "systemctl.log")
+    fake_listener = _write_fake_listener(tmp_path / "app")
+
+    procs: list[subprocess.Popen[Any]] = []
+    try:
+        env = {
+            **os.environ,
+            "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+            "TG_STATE": str(state_dir),
+            "TG_LISTENER_BIN": str(fake_listener),
+            "TG_PYTHON": TEST_PYTHON,
+            "TG_RESTART_VERIFY_S": "5",
+        }
+        # Stray real python listener (not recorded in pidfile).
+        stray_py = subprocess.Popen([TEST_PYTHON, "-u", str(fake_listener)], env=env)  # noqa: S603
+        procs.append(stray_py)
+        # Decoy shell mentioning the pgrep pattern in its cmdline (exe is bash, not python).
+        decoy_sh = subprocess.Popen(
+            ["bash", "-c", "sleep 30 # python3 -u /fake/listener.py"],  # noqa: S607
+            env=env,
+        )
+        procs.append(decoy_sh)
+        time.sleep(0.3)
+
+        proc = subprocess.run(  # noqa: S603
+            ["bash", str(ENSURE_SCRIPT), "--restart"],  # noqa: S607
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+            env=env,
+        )
+        assert proc.returncode == 0, proc.stderr
+        new_pid = _read_pidfile(state_dir)
+        assert new_pid > 0
+        assert new_pid != stray_py.pid
+        assert f"restart verified pid={new_pid}" in proc.stdout
+        # Reap stray_py if it exited to avoid zombie appearing alive.
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            stray_py.wait(timeout=2)
+        assert stray_py.poll() is not None  # Real stray python listener was killed.
+        assert decoy_sh.poll() is None  # Non-python shell was NOT killed.
+        assert _pid_alive(new_pid)
+    finally:
+        _cleanup_processes(procs, state_dir)
+
+
+def test_ensure_listener_adopts_healthy_manual_python_listener(tmp_path: Path) -> None:
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    bin_dir = tmp_path / "bin"
+    _write_fake_systemctl(bin_dir, tmp_path / "systemctl.log")
+    fake_listener = _write_fake_listener(tmp_path / "app")
+
+    procs: list[subprocess.Popen[Any]] = []
+    try:
+        env = {
+            **os.environ,
+            "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+            "TG_STATE": str(state_dir),
+            "TG_LISTENER_BIN": str(fake_listener),
+            "TG_PYTHON": TEST_PYTHON,
+            "TG_RESTART_VERIFY_S": "5",
+        }
+        # Decoy shell started first; adopt must skip it and adopt the real python listener.
+        decoy_sh = subprocess.Popen(
+            ["bash", "-c", "sleep 30 # python3 -u /decoy/listener.py"],  # noqa: S607
+            env=env,
+        )
+        procs.append(decoy_sh)
+        manual_py = subprocess.Popen([TEST_PYTHON, "-u", str(fake_listener)], env=env)  # noqa: S603
+        procs.append(manual_py)
+
+        # Wait briefly for manual_py to write a fresh heartbeat.
+        deadline = time.monotonic() + 3.0
+        while not (state_dir / "listener.heartbeat").exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert (state_dir / "listener.heartbeat").exists()
+        assert not (state_dir / "listener.pid").exists()
+
+        proc = subprocess.run(  # noqa: S603
+            ["bash", str(ENSURE_SCRIPT)],  # noqa: S607
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+            env=env,
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert proc.stdout == ""
+        assert _read_pidfile(state_dir) == manual_py.pid
+        assert stat.S_IMODE((state_dir / "listener.pid").lstat().st_mode) == 0o600
+        assert manual_py.poll() is None
+    finally:
+        _cleanup_processes(procs, state_dir)
 
 
 def test_ensure_listener_marker_grace_throttle_verify_and_failure(tmp_path: Path) -> None:
     state_dir = tmp_path / "state"
     state_dir.mkdir()
-    fake_sys = tmp_path / "fakesys"
-    fake_sys.mkdir()
     bin_dir = tmp_path / "bin"
-    _write_fake_systemd(bin_dir, fake_sys)
+    _write_fake_systemctl(bin_dir, tmp_path / "systemctl.log")
+    fake_listener = _write_fake_listener(tmp_path / "app")
 
-    now = int(time.time())
-    (fake_sys / "active").write_text("1", encoding="utf-8")
-    (fake_sys / "pid").write_text("1111", encoding="utf-8")
-    (state_dir / "listener.heartbeat").write_text(str(now), encoding="utf-8")
-    marker = state_dir / "restart-request.json"
+    procs: list[subprocess.Popen[Any]] = []
+    try:
+        base_env = {
+            **os.environ,
+            "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+            "TG_STATE": str(state_dir),
+            "TG_LISTENER_BIN": str(fake_listener),
+            "TG_PYTHON": TEST_PYTHON,
+            "TG_RESTART_GRACE_S": "5",
+            "TG_RESTART_THROTTLE_S": "60",
+            "TG_RESTART_VERIFY_S": "2",
+        }
+        initial = subprocess.Popen([TEST_PYTHON, "-u", str(fake_listener)], env=base_env)  # noqa: S603
+        procs.append(initial)
+        old_pid = initial.pid
+        (state_dir / "listener.pid").write_text(f"{old_pid}\n", encoding="utf-8")
+        now = int(time.time())
+        (state_dir / "listener.heartbeat").write_text(str(now), encoding="utf-8")
+        marker = state_dir / "restart-request.json"
 
-    base_env = {
-        **os.environ,
-        "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
-        "TG_STATE": str(state_dir),
-        "FAKE_SYSTEMD_DIR": str(fake_sys),
-        "TG_RESTART_GRACE_S": "5",
-        "TG_RESTART_THROTTLE_S": "60",
-        "TG_RESTART_VERIFY_S": "1",
-    }
+        # 0. Symlink marker is refused (no restart).
+        real_target = tmp_path / "external_marker.json"
+        real_target.write_text(json.dumps({"requested_at": now - 30}), encoding="utf-8")
+        marker.symlink_to(real_target)
+        p_sym = subprocess.run(  # noqa: S603
+            ["bash", str(ENSURE_SCRIPT)],  # noqa: S607
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+            env=base_env,
+        )
+        assert p_sym.returncode == 0
+        assert _read_pidfile(state_dir) == old_pid
+        assert initial.poll() is None
+        marker.unlink()
 
-    # 1. Within 5s grace window -> does NOT force restart yet.
-    marker.write_text(json.dumps({"requested_at": now}), encoding="utf-8")
-    p_grace = subprocess.run(  # noqa: S603
-        ["bash", str(ENSURE_SCRIPT)],  # noqa: S607
-        capture_output=True,
-        text=True,
-        timeout=10,
-        check=False,
-        env=base_env,
-    )
-    assert p_grace.returncode == 0
-    assert marker.exists()
-    assert not (fake_sys / "calls.log").exists()
+        # 1. Within 5s grace window -> does NOT force restart yet.
+        marker.write_text(json.dumps({"requested_at": int(time.time())}), encoding="utf-8")
+        p_grace = subprocess.run(  # noqa: S603
+            ["bash", str(ENSURE_SCRIPT)],  # noqa: S607
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+            env=base_env,
+        )
+        assert p_grace.returncode == 0
+        assert marker.exists()
+        assert _read_pidfile(state_dir) == old_pid
 
-    # 2. Past grace, inside 60s throttle -> does NOT restart loop.
-    marker.write_text(json.dumps({"requested_at": now - 10}), encoding="utf-8")
-    (state_dir / ".restart-attempt").write_text(str(now - 5), encoding="utf-8")
-    p_thr = subprocess.run(  # noqa: S603
-        ["bash", str(ENSURE_SCRIPT)],  # noqa: S607
-        capture_output=True,
-        text=True,
-        timeout=10,
-        check=False,
-        env=base_env,
-    )
-    assert p_thr.returncode == 0
-    assert marker.exists()
-    assert not (fake_sys / "calls.log").exists()
+        # 2. Past grace, inside 60s throttle -> does NOT restart loop.
+        marker.write_text(json.dumps({"requested_at": now - 10}), encoding="utf-8")
+        (state_dir / ".restart-attempt").write_text(str(int(time.time()) - 5), encoding="utf-8")
+        p_thr = subprocess.run(  # noqa: S603
+            ["bash", str(ENSURE_SCRIPT)],  # noqa: S607
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+            env=base_env,
+        )
+        assert p_thr.returncode == 0
+        assert marker.exists()
+        assert _read_pidfile(state_dir) == old_pid
 
-    # 3. Past grace & throttle, verify fails -> keeps marker, stamps attempt, exits 1.
-    (state_dir / ".restart-attempt").unlink()
-    fail_env = {**base_env, "FAKE_START_FAIL_VERIFY": "1"}
-    p_fail = subprocess.run(  # noqa: S603
-        ["bash", str(ENSURE_SCRIPT)],  # noqa: S607
-        capture_output=True,
-        text=True,
-        timeout=10,
-        check=False,
-        env=fail_env,
-    )
-    assert p_fail.returncode == 1
-    assert "restart NOT verified" in p_fail.stderr
-    assert marker.exists()
-    assert (state_dir / ".restart-attempt").exists()
+        # 3. Past grace & throttle, verify fails -> keeps marker, stamps attempt, exits 1.
+        (state_dir / ".restart-attempt").unlink()
+        fail_env = {
+            **base_env,
+            "TG_PYTHON": str(tmp_path / "missing-python3"),
+            "TG_RESTART_VERIFY_S": "1",
+        }
+        p_fail = subprocess.run(  # noqa: S603
+            ["bash", str(ENSURE_SCRIPT)],  # noqa: S607
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+            env=fail_env,
+        )
+        assert p_fail.returncode == 1
+        assert "restart NOT verified" in p_fail.stderr
+        assert marker.exists()
+        assert (state_dir / ".restart-attempt").exists()
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            initial.wait(timeout=2)
 
-    # 4. After throttle expires, verify succeeds -> clears marker & stamp, exits 0.
-    (state_dir / ".restart-attempt").write_text(str(now - 120), encoding="utf-8")
-    ok_env = {**base_env, "FAKE_NEXT_PID": "3333"}
-    p_ok = subprocess.run(  # noqa: S603
-        ["bash", str(ENSURE_SCRIPT)],  # noqa: S607
-        capture_output=True,
-        text=True,
-        timeout=10,
-        check=False,
-        env=ok_env,
-    )
-    assert p_ok.returncode == 0
-    assert "restart verified pid=3333" in p_ok.stdout
-    assert not marker.exists()
-    assert not (state_dir / ".restart-attempt").exists()
+        # 4. After throttle expires, verify succeeds -> clears marker & stamp, exits 0.
+        (state_dir / ".restart-attempt").write_text(str(now - 120), encoding="utf-8")
+        p_ok = subprocess.run(  # noqa: S603
+            ["bash", str(ENSURE_SCRIPT)],  # noqa: S607
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+            env=base_env,
+        )
+        assert p_ok.returncode == 0, p_ok.stderr
+        new_pid = _read_pidfile(state_dir)
+        assert new_pid > 0
+        assert new_pid != old_pid
+        assert f"restart verified pid={new_pid}" in p_ok.stdout
+        assert not marker.exists()
+        assert not (state_dir / ".restart-attempt").exists()
+        assert _pid_alive(new_pid)
+    finally:
+        _cleanup_processes(procs, state_dir)

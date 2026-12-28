@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import logging
 import time
 from pathlib import Path
 from typing import Any
 
+import pytest
 from telegram_bridge.entrypoints.gateway_cli import build_arg_parser, dispatch_cli
 from telegram_bridge.presentation.i18n import LRI, PDI, t
 from tests.conftest import FAKE_BOT_USERNAME, FAKE_OWNER_ID, FAKE_STRANGER_ID, BridgeEnv
@@ -431,3 +433,55 @@ def test_saved_promote_to_muse_and_group_fences_and_bilingual_smoke(
             m == "sendMessage" and t("callback.stale", lang) in p["text"]
             for m, p in bridge_env.transport.calls
         )
+
+
+def test_muse_sync_partial_preserves_non_empty_sections(
+    bridge_env: BridgeEnv, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Partial sync with empty goals and non-empty spaces preserves goals and logs warning."""
+    mc = bridge_env.daemon.commands.muse_continuity
+    first = mc.sync_snapshot(
+        {
+            "spaces": [{"id": "sp1", "title": "Research"}],
+            "goals": [
+                {"id": "g1", "title": "Ship proxy fix", "status": "active"},
+                {"id": "g2", "title": "Write docs", "status": "active"},
+            ],
+            "artifacts": [{"id": "a1", "title": "Report", "kind": "document"}],
+        }
+    )
+    assert first["ok"] is True
+    assert first["spaces"] == 1
+    assert first["goals"] == 2
+    assert first["artifacts"] == 1
+
+    # Worker omits goals as [] while spaces are populated -> goals must be preserved.
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        partial = mc.sync_snapshot(
+            {
+                "spaces": [
+                    {"id": "sp1", "title": "Research"},
+                    {"id": "sp2", "title": "Ops"},
+                ],
+                "goals": [],
+                "artifacts": [{"id": "a1", "title": "Report", "kind": "document"}],
+            }
+        )
+    assert partial["ok"] is True
+    assert partial["spaces"] == 2
+    assert partial["goals"] == 2
+    assert partial["artifacts"] == 1
+    state = mc.get_state()
+    assert [g["id"] for g in state["goals"]] == ["g1", "g2"]
+    assert any("muse_sync_partial" in rec.getMessage() for rec in caplog.records)
+
+    # Explicit full clear (all sections empty) is still honored without partial warning.
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        cleared = mc.sync_snapshot({"spaces": [], "goals": [], "artifacts": []})
+    assert cleared["ok"] is True
+    assert cleared["spaces"] == 0
+    assert cleared["goals"] == 0
+    assert cleared["artifacts"] == 0
+    assert not any("muse_sync_partial" in rec.getMessage() for rec in caplog.records)
