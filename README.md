@@ -29,7 +29,7 @@ Private, owner-only Telegram bridge for Muse. Relays owner Telegram messages int
 - **Privacy & local storage:** Conversation history (`history.jsonl`), inbox queue, reminders, settings, language state, bookmarks, exports, and logs are stored **locally on your Muse machine** under `~/hooks/state/telegram/` (`0700` directory, `0600` files; overrideable via `TG_STATE` or `config.local.json`), with short-lived temporary attachments in the system temp directory (`/tmp/tg_*`, auto-deleted after 24 h). Nothing is sent anywhere except `api.telegram.org` (Telegram Bot API) and Muse's normal operation.
 - **Support & updates:** Report bugs or issues in this repository — Meta/Muse and Telegram do not support this project. You can check and apply published releases safely via `/update` (and opt-in wake checks in `/settings`, off by default), or update manually by pulling, running the test suite, and redeploying (`bash bin/ensure-listener.sh --restart`).
 - **Heartbeat probe provisioning & honesty:** Because the wake probe is an external Muse-side scheduled job, enabling `/heartbeat` (or re-arming after 12 h dormancy) records a durable *provisioning pending* state; disabling sets *pending removal*. On the next wake, the worker creates/verifies (or removes) the schedule and records the result via `bin/tg.py probe-provisioned` / `probe-removed` (`probe-status` to inspect). Cron liveness (`probe.cron.heartbeat`) is tracked separately from the last real executed probe (`last_probe_ts` / `probe.heartbeat`), so repeated skips never fake active freshness. `/heartbeat`, `/status`, and `/doctor` plainly distinguish: (a) active + verified, (b) skipped (cron alive, showing last real probe time and active skip reason), (c) provisioning pending, and (d) stale/stopped — broken (with one owner alert and automatic re-provisioning request on the next wake). **Automatic wake from sleep remains unproven until a controlled live wake test passes; when Muse is asleep, the bot does not reply until Muse wakes.**
-- **Safe self-update & external fresh-environment restart:** `/update` is pinned to `IHosseini083/muse-telegram-bridge` (custom `update_repo` requires explicit `"allow_custom_update_repo": true` in `config.local.json`, never env alone) and downloads tarballs exclusively by immutable 40-hex commit SHA from `api.github.com`. Releases must carry a SHA-256 checksum manifest asset plus a verified commit/tag signature from the pinned signer (`IHosseini083`) or a GitHub DSSE in-toto attestation from the pinned workflow prefix (verified over TLS with stdlib-only GitHub API metadata). Unsigned/untrusted releases are refused on both manual `/update apply` and `auto_apply: true`. Confirmation buttons bind an opaque single-use token to `(chat_id, message_id, commit_sha, sha256_digest)` with a 10-minute TTL and display SHA, digest, signer, and changelog. Extraction enforces uncompressed/per-file/file-count quotas, rejects special entries and `0o7002` mode bits, uses `filter="data"`, and cleans staging on failure. Pre-swap verification runs **only** static AST parsing plus an isolated read-only import subprocess (`python -I -B`, minimal env, resource limits, blocked sockets) — staged `tests/` are never executed. After swapping code, the updater does **not** restart systemd from inside the old unit (which would inherit stale egress-proxy credentials); instead it writes an atomic `0600` `restart-request.json` marker and returns `applied_restart_pending` so an external fresh-environment `bin/ensure-listener.sh` caller consumes the marker (5 s grace, 60 s throttle), forces a stop+start, verifies a new `MainPID` + active unit + fresh heartbeat within 25 s, and only then clears the marker. Backups (`0700`, symlink-safe, expanded secret exclusions) are retained until health check **and** one post-update owner interaction succeed, then pruned automatically. Major-version upgrades never auto-apply, downgrades are never automatic, and network failures during auto-checks are logged quietly without owner spam. Public GitHub release downloads use an allowlisted HTTPS host redirect handler with zero credentials; `TelegramClient` keeps strict `_NoRedirectHandler` unchanged so bot token surrogates can never redirect.
+- **Safe self-update & external fresh-environment restart:** `/update` is pinned to `IHosseini083/muse-telegram-bridge` (custom `update_repo` requires explicit `"allow_custom_update_repo": true` in `config.local.json`, never env alone) and downloads tarballs exclusively by immutable 40-hex commit SHA from `api.github.com`. Releases must carry a SHA-256 checksum manifest asset plus a verified commit/tag signature from the pinned signer (`IHosseini083`) or a GitHub DSSE in-toto attestation from the pinned workflow prefix (verified over TLS with stdlib-only GitHub API metadata). Unsigned/untrusted releases are refused on both manual `/update apply` and `auto_apply: true`. Confirmation buttons bind an opaque single-use token to `(chat_id, message_id, commit_sha, sha256_digest)` with a 10-minute TTL and display SHA, digest, signer, and changelog. Extraction enforces uncompressed/per-file/file-count quotas, rejects special entries and `0o7002` mode bits, uses `filter="data"`, and cleans staging on failure. Pre-swap verification runs **only** static AST parsing plus an isolated read-only import subprocess (`python -I -B`, minimal env, resource limits, blocked sockets) — staged `tests/` are never executed. After swapping code, the updater does **not** restart from inside the old listener process; instead it writes an atomic `0600` `restart-request.json` marker and returns `applied_restart_pending` so `bin/ensure-listener.sh` (invoked by the `telegram-inbox` hook in the agent environment) consumes the marker (5 s grace, 60 s throttle), stops the old listener (and any legacy `telegram-listener` systemd unit), spawns a detached child inheriting the caller's environment in memory only, verifies a new live PID + fresh heartbeat within 25 s, and only then clears the marker. Backups (`0700`, symlink-safe, expanded secret exclusions) are retained until health check **and** one post-update owner interaction succeed, then pruned automatically. Major-version upgrades never auto-apply, downgrades are never automatic, and network failures during auto-checks are logged quietly without owner spam. Public GitHub release downloads use an allowlisted HTTPS host redirect handler with zero credentials; `TelegramClient` keeps strict `_NoRedirectHandler` unchanged so bot token surrogates can never redirect.
 
 ---
 
@@ -119,7 +119,7 @@ Dependencies point strictly inward with zero circular imports:
 | **Transport** | `transport/protocol.py`, `transport/client.py` | `TelegramTransport` & `CredentialProvider` Protocols, persistent HTTPS keep-alive pool (separate `getUpdates` connection, strict 3xx refusal), short-TTL surrogate cache, hard `chat_ok` guard, quiet hours, aggregated `api_error_summary` logging (`circuit_rejected` at `DEBUG`), 429 `retry_after` retry, 50 MB upload / 20 MB streaming download caps, error scrubbing |
 | **Domain** | `domain/security.py`, `language.py`, `streaming.py`, `ephemeral.py`, `bot_settings.py`, `probe105.py`, `reminders.py`, `approvals.py`, `thinking.py`, `commands.py`, `callbacks.py`, `router.py`, `voice.py` | Owner firewall, secret guard, stdlib language detection, `sendMessageDraft`/`sendRichMessageDraft` streamer & in-process `<= 2`/s limiter (persisting only 429 cooldowns), callback/group ephemeral helper, `BotFullInfo`/dry-run `setMySettings` sync, outbound `probe-105`, reminders, approvals, lock-free-network thinking lifecycle, commands/callbacks, hardened album collector, async `tg-voice` worker, queue-first routing |
 | **Entrypoints** | `entrypoints/gateway.py`, `entrypoints/daemon.py` | High-level `TelegramGateway` + CLI parser (incl. local `drain-inbox`) and `ListenerDaemon` (guarded `getUpdates`, hash/TTL-gated profile sync & deferred startup maintenance after first poll, decoupled ordered `tg-dispatch`, dedicated `10 s` `tg-watchdog`, bounded `8 s` health API calls, `_thinker`, `sd_notify`, crash-safe `SIGTERM` album flush) |
-| **Bin / Hooks** | `bin/tg.py`, `bin/listener.py`, `bin/ensure-listener.sh`, `hooks/telegram-inbox.sh` | Thin backward-compatible CLI/daemon facades, systemd watchdog starter, and thin platform hook delegating inbox draining to `bin/tg.py drain-inbox` |
+| **Bin / Hooks** | `bin/tg.py`, `bin/listener.py`, `bin/ensure-listener.sh`, `hooks/telegram-inbox.sh` | Thin backward-compatible CLI/daemon facades, hook-supervised detached listener supervisor (`setsid nohup`, pidfile + pid-reuse guard, python-only stray cleanup, marker restart), and thin platform hook delegating inbox draining to `bin/tg.py drain-inbox` |
 
 ---
 
@@ -135,7 +135,7 @@ Dependencies point strictly inward with zero circular imports:
 8. **Group/Inline Data Fence:** In groups and inline mode the worker answers with public/general information only; personal memory, files, and connector data are never sent there unless the owner explicitly confirms in that moment.
 9. **Input, Config & File Safety:** Strict `https://` validation for `secure-link` and every inline keyboard URL button, hostname/allowlist pinning for `api_host` and `update_repo` (custom overrides require explicit `config.local.json` entries, never env alone), `credential_id` syntax validation, non-symlinked `0700` `state_dir` and non-world-writable `install_dir` checks in `validate_runtime()`, symlink-resolved CLI path fencing (`--allow-outside-workspace` / `--overwrite`, unconditional denylist for credentials and internal state), `ffprobe --` option-injection guard, transport API method allowlist + per-method payload schema validation, path-traversal rejection on `getFile` downloads and temp files, multipart filename sanitization, HTML language attribute sanitization, 50 MB upload / 20 MB download caps, and `0700`/`0600` POSIX permissions on state files (including atomic `0600` creation of `inbox.archive.jsonl`).
 
-**State location & data controls:** Runtime state (history, queues, grants) lives in `~/hooks/state/telegram/`, outside `~/workspace`. Muse's data export packages the chat transcript and workspace files, and Reset deletes chat history/files/active tasks; coverage of this state directory by export/reset/forget is **not guaranteed**. To wipe bridge state manually: stop the listener (`systemctl stop telegram-listener`), then `rm -rf ~/hooks/state/telegram` (this also removes local config stored there — re-create it before restarting).
+**State location & data controls:** Runtime state (history, queues, grants) lives in `~/hooks/state/telegram/`, outside `~/workspace`. Muse's data export packages the chat transcript and workspace files, and Reset deletes chat history/files/active tasks; coverage of this state directory by export/reset/forget is **not guaranteed**. To wipe bridge state manually: disable the `telegram-inbox` hook, stop the supervised listener (`[ -f ~/hooks/state/telegram/listener.pid ] && kill -TERM "$(cat ~/hooks/state/telegram/listener.pid)"`), then `rm -rf ~/hooks/state/telegram` (this also removes local config stored there — re-create it before restarting).
 
 **Listener health:** `/diag` shows listener/loop heartbeat ages. For proactive detection, schedule a periodic Muse check (e.g. an hourly cron) that verifies the listener heartbeat is fresh and reports failure in the Muse app; the bridge itself cannot report its own death over Telegram.
 
@@ -145,7 +145,7 @@ Dependencies point strictly inward with zero circular imports:
 
 ### Runtime Requirements
 - Python **3.11+** (zero third-party runtime dependencies; stdlib only).
-- Linux VM with `systemd` (`systemctl` / `systemd-run`), `flock`, and `jq` for `ensure-listener.sh` and `hooks/telegram-inbox.sh`.
+- Linux VM with `bash`, `flock`, `setsid`, `nohup`, `pgrep`, and `jq` for `ensure-listener.sh` and `hooks/telegram-inbox.sh` (**do not** run the listener under `systemd` — see [Operations](#operations) for the egress proxy root cause).
 - Registered Muse credential connection `custom.telegram-bot` (`api.telegram.org`, `url_path_segment:/bot{}`).
 
 ### Local Configuration (Required — Fail-Closed Defaults)
@@ -305,7 +305,8 @@ Implemented in [telegram_bridge/domain/language.py](telegram_bridge/domain/langu
 | `draft_rate.json` | `draft_rate.json.lock` | `listener.py` & `tg.py` (shared per-chat `<= 2`/s draft rate limiter & `429` cooldown) |
 | `pending.json`, `cancel.json`, `approvals.json`, `grants.json`, `reminders.json`, `settings.json`, `language.json`, `saved.json`, `prompts.json`, `modes.json`, `photo_menu.json`, `quick_menu.json`, `transcripts.json`, `suggestions.json`, `allowed_chats.json`, `nudged.json`, `dashboard.json`, `digest.json` | `<file>.lock` | Atomic `locked_json_update` (`tmp.<pid>.<tid>` + `fsync` + `os.replace`) |
 | `offset` | `offset.lock` | `listener.py` only |
-| `loop.heartbeat`, `listener.heartbeat` | atomic replace | `listener.py` (`loop.heartbeat` from poll thread; `listener.heartbeat` + `sd_notify` from dedicated `10 s` `tg-watchdog` inside `WatchdogSec=30s` / `ensure-listener.sh < 45s` budget; `50 s` poll < `65 s` HTTP < `90 s` stale < `95 s × 3` wedge) |
+| `loop.heartbeat`, `listener.heartbeat` | atomic replace | `listener.py` (`loop.heartbeat` from poll thread; `listener.heartbeat` from dedicated `10 s` `tg-watchdog` inside `ensure-listener.sh < 45s` supervision budget; `50 s` poll < `65 s` HTTP < `90 s` stale < `95 s × 3` wedge) |
+| `listener.pid`, `listener-stdout.log`, `restart-request.json`, `.restart-attempt` | `ensure-listener.lock` (`flock -w 15`) | `bin/ensure-listener.sh` (`0600` pidfile verified against `/proc/<pid>/cmdline`, detached child stdout/stderr log, updater restart-request marker with 5 s grace + 60 s attempt throttle) |
 | `muse.heartbeat`, `probe.heartbeat`, `probe.cron.heartbeat` | atomic replace | `tg.py drain-inbox --touch-muse-heartbeat` via `telegram-inbox.sh` (`muse.heartbeat` on worker wake; records wake batch if ≥ 2 user items drained from unverified/asleep state and clears asleep-ack cooldown), `tg.py heartbeat-probe` (`probe.cron.heartbeat` on every cron check including skipped runs; `probe.heartbeat` only on real executed probes and verified provisioning) |
 | `muse_presence.json` | `muse_presence.json.lock` | Verified Muse-side timestamps, global short-description sync state, one-time busy-ack tip latch, pending wake-batch summary, quiet-mode asleep-ack cooldown |
 | `tool_progress.jsonl` | `tool_progress.jsonl.lock` | Scrubbed tool/phase progress audit log (used by `log` verbosity mode; locked rotation) |
@@ -401,14 +402,14 @@ To recover after fixing the underlying bug:
 
 ## Upgrade & Rollback (State Schema v1)
 
-- **Before upgrading from `v1.1.0` to `v1.2.0`:** Back up your runtime state directory first:
+- **Before upgrading from `v1.1.0` to `v1.2.0`:** Disable the `telegram-inbox` hook, stop the listener, and back up your runtime state directory first:
   ```bash
-  systemctl stop telegram-listener
+  [ -f ~/hooks/state/telegram/listener.pid ] && kill -TERM "$(cat ~/hooks/state/telegram/listener.pid)"
   cp -a ~/hooks/state/telegram ~/hooks/state/telegram.bak.v110
   ```
 - **Schema compatibility (`_schema_version: 1`):** `v1.2.0` transparently migrates legacy unversioned (`v0`) JSON state files into the `{"_schema_version": 1, "data": ...}` envelope. If a state file ever carries a **newer** schema version (`> 1`), the bridge refuses to start (`FutureSchemaError`) rather than quarantining or resetting settings/grants.
 - **Rolling back from `v1.2.0` to `v1.1.0`:** `v1.1.0` does **not** understand `_schema_version: 1` envelopes. Before downgrading code to `v1.1.0`:
-  1. Stop the listener (`systemctl stop telegram-listener`).
+  1. Disable the `telegram-inbox` hook and stop the listener (`[ -f ~/hooks/state/telegram/listener.pid ] && kill -TERM "$(cat ~/hooks/state/telegram/listener.pid)"`).
   2. Restore your pre-upgrade backup (`rm -rf ~/hooks/state/telegram && cp -a ~/hooks/state/telegram.bak.v110 ~/hooks/state/telegram`), **or** unwrap each v1 JSON file's `.data` field into plain v0 JSON before restarting `v1.1.0`:
      ```bash
      python3 -c 'import json, pathlib
@@ -464,21 +465,32 @@ bash bin/ensure-listener.sh --restart
 
 ## Operations
 
+### Hook-Supervised Listener Model (Why Not `systemd`)
+
+On Muse, the egress proxy credential is bound to the agent process tree — it is **not** a portable secret. Running `bin/listener.py` under `systemd` produces `407 Proxy Authentication Required` errors and tunnel timeouts within minutes even when started with a fresh env copy and egress sockets, whereas a listener spawned as a detached child of the agent/hook environment stays connected with zero proxy errors.
+
+Accordingly, **never run the listener under `systemd` on this platform**:
+- The `telegram-inbox` hook (5 s poll, running inside the agent environment) is the supervisor and calls `bin/ensure-listener.sh` on every run.
+- `bin/ensure-listener.sh` serializes via `flock` on `$STATE/ensure-listener.lock` (closing FD 9 in the child so the listener never holds the lock), tracks the live listener in `$STATE/listener.pid` (`0600`) with a `/proc/<pid>/cmdline` pid-reuse guard, adopts a healthy manually started Python listener if the pidfile is missing, cleans up stray Python listeners (verifying `/proc/<pid>/exe` is Python so shells are never killed) and best-effort stops any legacy `telegram-listener` systemd unit to prevent `409 Conflict` duplicates, and spawns the listener with `setsid nohup` inheriting the caller's environment in memory only (no credential values on disk, ever).
+- Updater restarts (`restart-request.json`) are consumed by `ensure-listener.sh` with a 5 s grace window, 60 s retry throttle (`.restart-attempt`), and 25 s verification (new live PID != old PID and heartbeat `< 45` s).
+
 ```bash
-# Start or ensure the supervised listener is healthy
+# Start or ensure the hook-supervised listener is healthy (no-op if alive + heartbeat < 45s)
 bash bin/ensure-listener.sh
 
-# Check systemd status and logs
-systemctl status telegram-listener
-journalctl -u telegram-listener -n 50 --no-pager
+# Inspect listener PID, stdout log, and structured bridge log
+cat ~/hooks/state/telegram/listener.pid
+tail -n 50 ~/hooks/state/telegram/listener-stdout.log
+tail -n 50 ~/hooks/state/telegram/bridge.log
 
 # Restart safely after updates (run tests first!)
 python3 tests/test_listener.py
 bash bin/ensure-listener.sh --restart
 
-# Pause the bridge completely
-systemctl stop telegram-listener
-# Also disable the `telegram-inbox` hook in Muse.
+# Pause the bridge completely:
+# 1. Disable the `telegram-inbox` hook in Muse first (so it does not respawn the listener).
+# 2. Stop the supervised listener process:
+[ -f ~/hooks/state/telegram/listener.pid ] && kill -TERM "$(cat ~/hooks/state/telegram/listener.pid)"
 ```
 
 ---
